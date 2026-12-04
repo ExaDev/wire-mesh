@@ -1,5 +1,6 @@
 //! Domain logic: depends only on the port traits and the wire types, never on an adapter or a global/platform API, so runtime and storage stay swappable composition concerns at the edges.
 
+pub mod advert_extension_policy;
 pub mod coordinator_election;
 pub mod cose;
 pub mod data_sync;
@@ -10,6 +11,7 @@ pub mod gossip_directory;
 pub mod gossip_extensions;
 pub mod group_key;
 pub mod handshake;
+pub mod hub_mailbox;
 pub mod identity_key;
 pub mod mint;
 pub mod path_trace;
@@ -17,6 +19,7 @@ pub mod peer_advert;
 pub mod predicates;
 pub mod relay_channels;
 pub mod relay_client;
+pub mod relay_hub;
 pub mod revocation;
 pub mod room;
 pub mod room_path;
@@ -29,12 +32,20 @@ pub mod shard_manifest;
 pub mod tokens;
 pub mod topology;
 
+pub use advert_extension_policy::{
+    check_advert_extensions, AdvertExtensionPolicy, AdvertExtensionVerdict, ExtensionValidator,
+};
 pub use coordinator_election::{
     is_supersedable_term, ClaimRefusal, CoordinatorClaim, CoordinatorElection, EvaluationOutcome,
 };
 pub use handshake::{negotiate, NegotiationResult, SUPPORTED_PROTOCOL_VERSION};
+pub use hub_mailbox::{is_data_frame, HubMailbox, MailboxLimits, MailboxRefusalReason};
 pub use peer_advert::{
     sign_peer_advert, verify_peer_advert, PeerAdvertRejection, PeerAdvertVerdict,
+};
+pub use relay_hub::{
+    AdvertRefusal, HubConnection, MailboxRefusal, RelayConnectionRestore, RelayConnectionState,
+    RelayHub, RelayHubOptions,
 };
 pub use revocation::{
     RevocationCheck, RevocationError, RevocationStore, RevocationUnavailable, RevocationView,

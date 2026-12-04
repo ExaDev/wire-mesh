@@ -1,0 +1,359 @@
+//! The announcer role of a relay hub (`spec/discovery.cddl` mailboxes,
+//! `spec/data-domain.cddl`), mirrored from
+//! `ts/packages/core/src/domain/hub-mailbox.ts`.
+//!
+//! A `HubMailbox` holds other devices' `core/data` logs while those devices
+//! are offline so peers reconnecting later can catch up from the hub. Only the
+//! device that owns a log (verified via its gossiped advert on the connection)
+//! may append to it (`data-have` / `data-entries`), while any registered peer
+//! may read from it (`data-request`). Three configurable bounds prevent
+//! unbounded growth: max log count, max total bytes per log, and max single
+//! entry size.
+
+use std::sync::Arc;
+
+use wire_mesh_wire::data::{DataEntriesFrame, DataHaveFrame};
+use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_wire::Frame;
+
+use crate::domain::data_sync::{
+    handle_data_entries, handle_data_have, handle_data_request, head_seq_for, DataEntriesOutcome,
+};
+use crate::domain::room_path::device_id_to_hex;
+use crate::ports::{CoreError, KeyValueStorage};
+
+const LOG_COUNT_KEY: &str = "mailbox/log-count";
+
+fn log_bytes_key(peer: &DeviceId) -> String {
+    format!("mailbox/{}/bytes", device_id_to_hex(peer))
+}
+
+fn encode_count(value: usize) -> Vec<u8> {
+    value.to_string().into_bytes()
+}
+
+async fn read_count(storage: &dyn KeyValueStorage, key: &str) -> Result<usize, CoreError> {
+    let Some(raw) = storage.get(key).await? else {
+        return Ok(0);
+    };
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| CoreError::Storage(format!("mailbox counter at {key} is not valid UTF-8")))?;
+    text.parse::<usize>()
+        .map_err(|_| CoreError::Storage(format!("mailbox counter at {key} is not an integer")))
+}
+
+/// Capacity bounds for a [`HubMailbox`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MailboxLimits {
+    /// How many devices' logs the mailbox will hold at once.
+    pub max_logs: usize,
+    /// How many bytes of entries one log may hold in total.
+    pub max_log_bytes: usize,
+    /// How large one entry may be.
+    pub max_entry_bytes: usize,
+    /// Maximum number of entries returned per `data-entries` response.
+    pub read_batch: u64,
+}
+
+impl Default for MailboxLimits {
+    fn default() -> Self {
+        Self {
+            max_logs: 1_000,
+            max_log_bytes: 16 * 1024 * 1024,
+            max_entry_bytes: 1024 * 1024,
+            read_batch: 64,
+        }
+    }
+}
+
+/// Reason a mailbox refused an incoming `core/data` frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailboxRefusalReason {
+    NotTheOwner,
+    UnregisteredSender,
+    LogLimit,
+    SizeLimit,
+    EntryLimit,
+    Gap,
+}
+
+/// Whether `frame` is one of the `core/data` frames a mailbox handles.
+#[must_use]
+pub fn is_data_frame(frame: &Frame) -> bool {
+    matches!(
+        frame,
+        Frame::DataHave(_) | Frame::DataRequest(_) | Frame::DataEntries(_)
+    )
+}
+
+/// A quota-bounded store-and-forward `core/data` replicator for a relay hub.
+#[derive(Clone)]
+pub struct HubMailbox {
+    storage: Arc<dyn KeyValueStorage>,
+    limits: MailboxLimits,
+}
+
+impl core::fmt::Debug for HubMailbox {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HubMailbox")
+            .field("limits", &self.limits)
+            .finish()
+    }
+}
+
+impl HubMailbox {
+    /// Creates a new mailbox backed by `storage` enforcing `limits`.
+    #[must_use]
+    pub fn new(storage: Arc<dyn KeyValueStorage>, limits: MailboxLimits) -> Self {
+        Self { storage, limits }
+    }
+
+    /// Handles one incoming `core/data` frame (`DataHave`, `DataRequest`, or
+    /// `DataEntries`). Returns `Ok(None)` for non-data frames, writes, or
+    /// refused frames; invokes `on_refused` on refusal.
+    ///
+    /// # Errors
+    ///
+    /// Propagates storage I/O failures from `KeyValueStorage`.
+    pub async fn handle(
+        &self,
+        sender: Option<&DeviceId>,
+        frame: &Frame,
+        mut on_refused: impl FnMut(MailboxRefusalReason),
+    ) -> Result<Option<Frame>, CoreError> {
+        let Some(sender) = sender else {
+            if is_data_frame(frame) {
+                on_refused(MailboxRefusalReason::UnregisteredSender);
+            }
+            return Ok(None);
+        };
+        match frame {
+            Frame::DataHave(have) => self.handle_have(sender, have, &mut on_refused).await,
+            Frame::DataEntries(entries) => {
+                self.handle_entries(sender, entries, &mut on_refused).await
+            }
+            Frame::DataRequest(request) => handle_data_request(
+                self.storage.as_ref(),
+                request,
+                self.limits.read_batch,
+            )
+            .await
+            .map(|opt| opt.map(Frame::DataEntries)),
+            _ => Ok(None),
+        }
+    }
+
+    async fn handle_have(
+        &self,
+        sender: &DeviceId,
+        frame: &DataHaveFrame,
+        on_refused: &mut impl FnMut(MailboxRefusalReason),
+    ) -> Result<Option<Frame>, CoreError> {
+        if sender != &frame.peer {
+            on_refused(MailboxRefusalReason::NotTheOwner);
+            return Ok(None);
+        }
+        if head_seq_for(self.storage.as_ref(), &frame.peer).await? == 0
+            && read_count(self.storage.as_ref(), LOG_COUNT_KEY).await? >= self.limits.max_logs
+        {
+            on_refused(MailboxRefusalReason::LogLimit);
+            return Ok(None);
+        }
+        handle_data_have(self.storage.as_ref(), frame)
+            .await
+            .map(|opt| opt.map(Frame::DataRequest))
+    }
+
+    async fn handle_entries(
+        &self,
+        sender: &DeviceId,
+        frame: &DataEntriesFrame,
+        on_refused: &mut impl FnMut(MailboxRefusalReason),
+    ) -> Result<Option<Frame>, CoreError> {
+        if sender != &frame.peer {
+            on_refused(MailboxRefusalReason::NotTheOwner);
+            return Ok(None);
+        }
+        if frame
+            .entries
+            .iter()
+            .any(|entry| entry.len() > self.limits.max_entry_bytes)
+        {
+            on_refused(MailboxRefusalReason::SizeLimit);
+            return Ok(None);
+        }
+        let held = read_count(self.storage.as_ref(), &log_bytes_key(&frame.peer)).await?;
+        let added: usize = frame.entries.iter().map(Vec::len).sum();
+        if held.saturating_add(added) > self.limits.max_log_bytes {
+            on_refused(MailboxRefusalReason::EntryLimit);
+            return Ok(None);
+        }
+        let is_new_log = head_seq_for(self.storage.as_ref(), &frame.peer).await? == 0;
+        if is_new_log
+            && read_count(self.storage.as_ref(), LOG_COUNT_KEY).await? >= self.limits.max_logs
+        {
+            on_refused(MailboxRefusalReason::LogLimit);
+            return Ok(None);
+        }
+        let outcome = handle_data_entries(self.storage.as_ref(), frame).await?;
+        if outcome != DataEntriesOutcome::Applied {
+            on_refused(MailboxRefusalReason::Gap);
+            return Ok(None);
+        }
+        self.storage
+            .set(
+                &log_bytes_key(&frame.peer),
+                encode_count(held.saturating_add(added)),
+            )
+            .await?;
+        if is_new_log && !frame.entries.is_empty() {
+            let count = read_count(self.storage.as_ref(), LOG_COUNT_KEY).await?;
+            self.storage
+                .set(LOG_COUNT_KEY, encode_count(count + 1))
+                .await?;
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::memory_storage::MemoryStorage;
+    use wire_mesh_wire::data::DataRequestFrame;
+
+    fn dev(byte: u8) -> DeviceId {
+        DeviceId([byte; 32])
+    }
+
+    #[tokio::test]
+    async fn enforces_owner_and_quotas_and_serves_reads() {
+        let storage = Arc::new(MemoryStorage::new());
+        let mailbox = HubMailbox::new(
+            storage,
+            MailboxLimits {
+                max_logs: 1,
+                max_log_bytes: 10,
+                max_entry_bytes: 6,
+                read_batch: 4,
+            },
+        );
+        let alice = dev(1);
+        let bob = dev(2);
+
+        // Unregistered sender is refused.
+        let mut refused = Vec::new();
+        let reply = mailbox
+            .handle(
+                None,
+                &Frame::DataHave(DataHaveFrame {
+                    peer: alice,
+                    head_seq: 1,
+                }),
+                |r| refused.push(r),
+            )
+            .await
+            .expect("handle");
+        assert!(reply.is_none());
+        assert_eq!(refused, vec![MailboxRefusalReason::UnregisteredSender]);
+
+        // Bob cannot write to Alice's log.
+        refused.clear();
+        mailbox
+            .handle(
+                Some(&bob),
+                &Frame::DataEntries(DataEntriesFrame {
+                    peer: alice,
+                    from_seq: 0,
+                    entries: vec![b"hi".to_vec()],
+                }),
+                |r| refused.push(r),
+            )
+            .await
+            .expect("handle");
+        assert_eq!(refused, vec![MailboxRefusalReason::NotTheOwner]);
+
+        // Entry exceeding max_entry_bytes is refused as SizeLimit.
+        refused.clear();
+        mailbox
+            .handle(
+                Some(&alice),
+                &Frame::DataEntries(DataEntriesFrame {
+                    peer: alice,
+                    from_seq: 0,
+                    entries: vec![vec![0xaa; 7]],
+                }),
+                |r| refused.push(r),
+            )
+            .await
+            .expect("handle");
+        assert_eq!(refused, vec![MailboxRefusalReason::SizeLimit]);
+
+        // Alice writes two valid 5-byte entries (total 10 == max_log_bytes).
+        refused.clear();
+        mailbox
+            .handle(
+                Some(&alice),
+                &Frame::DataEntries(DataEntriesFrame {
+                    peer: alice,
+                    from_seq: 0,
+                    entries: vec![b"hello".to_vec(), b"world".to_vec()],
+                }),
+                |r| refused.push(r),
+            )
+            .await
+            .expect("handle");
+        assert!(refused.is_empty());
+
+        // Next entry exceeds max_log_bytes -> EntryLimit.
+        mailbox
+            .handle(
+                Some(&alice),
+                &Frame::DataEntries(DataEntriesFrame {
+                    peer: alice,
+                    from_seq: 2,
+                    entries: vec![b"x".to_vec()],
+                }),
+                |r| refused.push(r),
+            )
+            .await
+            .expect("handle");
+        assert_eq!(refused, vec![MailboxRefusalReason::EntryLimit]);
+
+        // Second log exceeds max_logs=1 -> LogLimit.
+        refused.clear();
+        mailbox
+            .handle(
+                Some(&bob),
+                &Frame::DataHave(DataHaveFrame {
+                    peer: bob,
+                    head_seq: 1,
+                }),
+                |r| refused.push(r),
+            )
+            .await
+            .expect("handle");
+        assert_eq!(refused, vec![MailboxRefusalReason::LogLimit]);
+
+        // Bob can read Alice's stored entries.
+        let reply = mailbox
+            .handle(
+                Some(&bob),
+                &Frame::DataRequest(DataRequestFrame {
+                    peer: alice,
+                    from_seq: 0,
+                }),
+                |r| refused.push(r),
+            )
+            .await
+            .expect("read");
+        assert_eq!(
+            reply,
+            Some(Frame::DataEntries(DataEntriesFrame {
+                peer: alice,
+                from_seq: 0,
+                entries: vec![b"hello".to_vec(), b"world".to_vec()],
+            }))
+        );
+    }
+}
