@@ -145,7 +145,7 @@ impl Pairings {
     }
 }
 
-/// Whether a frame may be acted on after it opened under a channel: only what obligation 5 of the spec lets travel in one.
+/// Whether a frame may be acted on after it opened under a channel: only what obligation 5 of the spec lets travel in one, plus resumable `core/bulk` payload and ack frames.
 fn is_actionable(frame: &Frame) -> bool {
     matches!(
         frame,
@@ -154,6 +154,9 @@ fn is_actionable(frame: &Frame) -> bool {
             | Frame::DataHave(_)
             | Frame::DataRequest(_)
             | Frame::DataEntries(_)
+            | Frame::BulkData(_)
+            | Frame::BulkAck(_)
+            | Frame::BulkEnd(_)
     )
 }
 

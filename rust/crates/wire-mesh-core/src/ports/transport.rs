@@ -7,6 +7,7 @@
 use core::pin::Pin;
 
 use futures_core::Stream;
+use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::Frame;
 
 use crate::ports::CoreError;
@@ -33,6 +34,13 @@ pub trait Connection: Send + Sync {
     /// Close the connection. Subsequent sends fail; the receive stream
     /// ends.
     async fn close(&mut self) -> Result<(), CoreError>;
+
+    /// Authenticated device-id of the remote peer when the transport adapter
+    /// verifies peer certificates (such as mutual TLS), or `None` when the
+    /// transport does not authenticate peers.
+    fn peer_device_id(&self) -> Option<DeviceId> {
+        None
+    }
 }
 
 /// Callback invoked with each accepted inbound connection.

@@ -27,29 +27,33 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use futures_core::Stream;
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Semaphore};
 use tokio::task::AbortHandle;
+use wire_mesh_wire::bulk::{BulkAckFrame, BulkDataFrame, BulkEndFrame};
 use wire_mesh_wire::handshake::{DomainId, HandshakeFrame, ProtocolVersion};
+use wire_mesh_wire::introspection::TopologyGetOk;
 use wire_mesh_wire::management::{
     ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams, ManageRequestFrame,
-    ManageResponseFrame,
+    ManageResponseFrame, RevocationAnnounceFrame,
 };
 use wire_mesh_wire::tokens::{CapabilityScope, CoseSign1};
+use wire_mesh_wire::transport::CoordinatorFrame;
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
-use wire_mesh_wire::Frame;
+use wire_mesh_wire::{Extra, Frame};
 
 use wire_mesh_wire::identity::DeviceId;
 
 use crate::domain::gossip_directory::{AdvertOutcome, GossipDirectory};
 use crate::domain::handshake::{negotiate, SUPPORTED_PROTOCOL_VERSION};
 use crate::domain::mint::MAX_EXACT_INTEGER;
+use crate::domain::path_trace::{build_path_trace_response, is_path_trace};
 use crate::domain::relay_channels::SealPurpose;
 use crate::domain::relay_client::{HubLink, RelayClient, RelayEvent};
 use crate::domain::self_advert::{
     build_self_advert, compute_topology_peers, SelfAdvertError, TopologyInputs, OWN_VERSION,
 };
 use crate::domain::topology::DirectoryEntry;
-use crate::ports::{Clock, Connection, CoreError, Identity};
+use crate::ports::{Clock, Connection, CoreError, Identity, Transport};
 
 /// A connection shared between the dispatch loop (which reads frames)
 /// and every caller of `send_manage_request`/`send_data_frame` (which
@@ -85,6 +89,12 @@ pub struct IncomingManageRequest {
     pub command: ManageCommand,
     pub scope: CapabilityScope,
     pub token: Option<CoseSign1>,
+    /// The remote device-id authenticated by a relay secure channel when this
+    /// request arrived through a hub pairing, or `None` for a direct request.
+    pub from_device: Option<DeviceId>,
+    /// The local fronted device-id addressed by `relay-data.to-device` when
+    /// relayed, or `None`.
+    pub to_device: Option<DeviceId>,
 }
 
 /// A handler for every manage-request whose command carries one specific
@@ -172,6 +182,29 @@ impl DataFrame {
     }
 }
 
+/// A `core/bulk` payload, ack or completion frame carried directly or through
+/// a relay pairing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BulkFrame {
+    Data(BulkDataFrame),
+    Ack(BulkAckFrame),
+    End(BulkEndFrame),
+}
+
+impl BulkFrame {
+    fn into_frame(self) -> Frame {
+        match self {
+            BulkFrame::Data(f) => Frame::BulkData(f),
+            BulkFrame::Ack(f) => Frame::BulkAck(f),
+            BulkFrame::End(f) => Frame::BulkEnd(f),
+        }
+    }
+}
+
+/// Default cap on concurrent incoming `manage-request` handler tasks per
+/// session so a peer cannot exhaust memory by flooding requests.
+pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 64;
+
 /// A connection/session lifecycle event, delivered on the receiver
 /// `Session::accept` hands back alongside the `Session` itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,12 +218,27 @@ pub enum SessionEvent {
     /// this implementation cannot support, or an invalid domain on
     /// either side).
     HandshakeRejected { reason: String },
+    /// A `core/data` frame that arrived directly over the session's connection.
+    Data { frame: DataFrame },
     /// A `core/data` frame that arrived through a relay pairing and opened under the secure channel of `from`, the device that channel authenticated. `to_device` is the device the `relay-data` was explicitly addressed to, for a caller fronting several local devices behind one hub connection. A data frame that arrives directly over the connection is not delivered here.
     RelayedData {
         from: DeviceId,
         to_device: Option<DeviceId>,
         frame: DataFrame,
     },
+    /// A `core/bulk` frame arriving directly (`from: None`) or through a relay
+    /// pairing (`from: Some(device)`).
+    Bulk {
+        from: Option<DeviceId>,
+        to_device: Option<DeviceId>,
+        frame: BulkFrame,
+    },
+    /// A `revocation-announce` frame received from the peer.
+    RevocationAnnounced {
+        entries: Vec<wire_mesh_wire::management::RevocationEntry>,
+    },
+    /// A `coordinator` election claim received from the peer.
+    CoordinatorClaimed { frame: CoordinatorFrame },
     /// A gossiped advert entered the peer directory (as a new device, or in place of an older advert).
     DirectoryChanged { device: DeviceId },
     /// Adverts of one gossip frame were refused: one did not verify, its time or size is out of range, or the directory is full. One refused advert says nothing about the others of its frame, which are applied. A frame produces one event whatever its number of refusals (a hub can put thousands of forged adverts in a frame at no cost to itself, and an event per advert would grow this session's unbounded queue with them): `first` and `reason` are those of the first refusal and `count` is how many the frame had.
@@ -227,10 +275,22 @@ pub struct GossipConfig {
 type RelayBuilder = Box<dyn FnOnce(Arc<dyn HubLink>) -> Arc<RelayClient> + Send>;
 
 /// What a session is built from besides its connection, domains and handlers.
-#[derive(Default)]
 pub struct SessionOptions {
     relay: Option<RelayBuilder>,
     gossip: Option<GossipConfig>,
+    max_concurrent_requests: usize,
+    hub_address: Option<String>,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            relay: None,
+            gossip: None,
+            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            hub_address: None,
+        }
+    }
 }
 
 impl SessionOptions {
@@ -256,6 +316,22 @@ impl SessionOptions {
         self.gossip = Some(gossip);
         self
     }
+
+    /// Maximum number of concurrent incoming `manage-request` handler tasks
+    /// allowed on this session (defaults to [`DEFAULT_MAX_CONCURRENT_REQUESTS`]).
+    #[must_use]
+    pub fn max_concurrent_requests(mut self, limit: usize) -> Self {
+        self.max_concurrent_requests = limit.max(1);
+        self
+    }
+
+    /// The hub address this session dialled, reported in `path.trace` replies
+    /// when incoming requests arrive via a relay pairing.
+    #[must_use]
+    pub fn hub_address(mut self, address: impl Into<String>) -> Self {
+        self.hub_address = Some(address.into());
+        self
+    }
 }
 
 /// The gossip state of a session: its configuration, the directory it builds, and the first peer an advert named.
@@ -266,22 +342,30 @@ struct GossipState {
 }
 
 impl GossipState {
-    async fn self_advert(
+    fn topology_peers(
         &self,
+        authenticated_peer: Option<DeviceId>,
         relay: Option<&Arc<RelayClient>>,
-        extensions: &[(String, CborValue)],
-    ) -> Result<wire_mesh_wire::transport::PeerAdvert, SelfAdvertError> {
+    ) -> wire_mesh_wire::introspection::TopologyPeers {
         let first = *self
             .first_advertised
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let topology = compute_topology_peers(&TopologyInputs {
-            // The connection port names no authenticated peer (the only adapter, plain TCP, authenticates nobody), so the first-heard rule in `TopologyInputs` applies.
-            authenticated_peer: None,
+        compute_topology_peers(&TopologyInputs {
+            authenticated_peer,
             first_advertised_peer: first,
             accepted: self.config.accepted,
             relayed: relay.map(|relay| relay.paired()).unwrap_or_default(),
-        });
+        })
+    }
+
+    async fn self_advert(
+        &self,
+        authenticated_peer: Option<DeviceId>,
+        relay: Option<&Arc<RelayClient>>,
+        extensions: &[(String, CborValue)],
+    ) -> Result<wire_mesh_wire::transport::PeerAdvert, SelfAdvertError> {
+        let topology = self.topology_peers(authenticated_peer, relay);
         let seconds = self.config.clock.now_unix_ms() / 1_000;
         build_self_advert(
             &*self.config.identity,
@@ -357,13 +441,20 @@ impl HubLink for ConnectionLink {
 /// The params verb of the core/version domain's version-get command.
 const VERSION_GET_VERB: &str = "version.get";
 
-/// Answers one incoming manage-request with the handler registered for its verb, or `unknown-verb`.
+/// Answers one incoming manage-request with built-in protocol queries (`version.get`, `path.trace`, `topology.get`) or the handler registered for its verb, or `unknown-verb`.
+#[allow(clippy::too_many_arguments)]
 async fn answer(
     registry: &HandlerRegistry,
     request_id: u64,
     command: ManageCommand,
     scope: CapabilityScope,
     token: Option<CoseSign1>,
+    from_device: Option<DeviceId>,
+    to_device: Option<DeviceId>,
+    hub_address: Option<&str>,
+    authenticated_peer: Option<DeviceId>,
+    relay: Option<&Arc<RelayClient>>,
+    gossip: Option<&Arc<GossipState>>,
 ) -> ManageOutcome {
     // The core/version domain's version-get is answered by every session and bypasses the registry, as in the TypeScript: it is deliberately unauthenticated and carries nothing but this crate's own version.
     if let ManageParams::Json(params) = &command.params {
@@ -376,6 +467,9 @@ async fn answer(
             return ManageOutcome::Ok(ManageOk { extra });
         }
     }
+    if is_path_trace(&command.params) {
+        return build_path_trace_response(from_device.is_some(), hub_address);
+    }
     let verb = command.verb.0.clone();
     match registry.get(&verb) {
         Some(handler) => {
@@ -385,8 +479,28 @@ async fn answer(
                     command,
                     scope,
                     token,
+                    from_device,
+                    to_device,
                 })
                 .await
+        }
+        None if matches!(command.params, ManageParams::TopologyGet(_)) => {
+            let peers = match gossip {
+                Some(gossip) => gossip.topology_peers(authenticated_peer, relay),
+                None => compute_topology_peers(&TopologyInputs {
+                    authenticated_peer,
+                    first_advertised_peer: None,
+                    accepted: false,
+                    relayed: relay.map(|r| r.paired()).unwrap_or_default(),
+                }),
+            };
+            ManageOutcome::Ok(
+                TopologyGetOk {
+                    peers,
+                    extra: Extra::new(),
+                }
+                .into_ok(),
+            )
         }
         None => ManageOutcome::Error(ManageError {
             code: "unknown-verb".to_owned(),
@@ -396,15 +510,11 @@ async fn answer(
 }
 
 /// Drives the dispatch loop for as long as the connection's inbound
-/// stream yields frames: negotiates the handshake (once -- a second
-/// handshake frame is ignored, mirroring `mesh-session.ts`'s own
-/// `if (handshake.status !== "pending") return`), resolves pending
+/// stream yields frames: negotiates the handshake (once, ignoring a second
+/// handshake frame as `mesh-session.ts` does), resolves pending
 /// `send_manage_request` calls against a matching `manage-response`, and
-/// spawns one task per incoming `manage-request` so a slow handler never
-/// blocks reading further frames off the same connection. Frame kinds
-/// outside this runtime's stated scope (gossip, relay, revocation,
-/// ping/close) are read (so the stream keeps advancing) but otherwise
-/// ignored.
+/// spawns one semaphore-bounded task per incoming `manage-request` so a slow
+/// handler never blocks reading further frames off the same connection.
 #[allow(clippy::too_many_arguments)]
 async fn run_dispatch_loop(
     mut inbound: Pin<Box<dyn Stream<Item = Frame> + Send>>,
@@ -417,6 +527,9 @@ async fn run_dispatch_loop(
     relay: Option<Arc<RelayClient>>,
     gossip: Option<Arc<GossipState>>,
     handshake_settled_flag: Arc<AtomicBool>,
+    request_semaphore: Arc<Semaphore>,
+    hub_address: Option<String>,
+    authenticated_peer: Option<DeviceId>,
 ) {
     let mut handshake_settled = false;
     while let Some(frame) = next_frame(&mut inbound).await {
@@ -452,16 +565,86 @@ async fn run_dispatch_loop(
                     scope,
                     token,
                 } = *request;
+                let Ok(permit) = Arc::clone(&request_semaphore).try_acquire_owned() else {
+                    let response = Frame::ManageResponse(ManageResponseFrame {
+                        request_id,
+                        outcome: ManageOutcome::Error(ManageError {
+                            code: "overloaded".to_owned(),
+                            message: Some("too many concurrent manage requests".to_owned()),
+                        }),
+                    });
+                    let _ = send_frame(&connection, response).await;
+                    continue;
+                };
                 let registry = Arc::clone(&registry);
                 let connection = Arc::clone(&connection);
+                let hub_address = hub_address.clone();
+                let relay = relay.clone();
+                let gossip = gossip.clone();
                 tokio::spawn(async move {
-                    let outcome = answer(&registry, request_id, command, scope, token).await;
+                    let _permit = permit;
+                    let outcome = answer(
+                        &registry,
+                        request_id,
+                        command,
+                        scope,
+                        token,
+                        None,
+                        None,
+                        hub_address.as_deref(),
+                        authenticated_peer,
+                        relay.as_ref(),
+                        gossip.as_ref(),
+                    )
+                    .await;
                     let response = Frame::ManageResponse(ManageResponseFrame {
                         request_id,
                         outcome,
                     });
                     let _ = send_frame(&connection, response).await;
                 });
+            }
+            Frame::DataHave(f) => {
+                let _ = events_tx.send(SessionEvent::Data {
+                    frame: DataFrame::Have(f),
+                });
+            }
+            Frame::DataRequest(f) => {
+                let _ = events_tx.send(SessionEvent::Data {
+                    frame: DataFrame::Request(f),
+                });
+            }
+            Frame::DataEntries(f) => {
+                let _ = events_tx.send(SessionEvent::Data {
+                    frame: DataFrame::Entries(f),
+                });
+            }
+            Frame::BulkData(f) => {
+                let _ = events_tx.send(SessionEvent::Bulk {
+                    from: None,
+                    to_device: None,
+                    frame: BulkFrame::Data(f),
+                });
+            }
+            Frame::BulkAck(f) => {
+                let _ = events_tx.send(SessionEvent::Bulk {
+                    from: None,
+                    to_device: None,
+                    frame: BulkFrame::Ack(f),
+                });
+            }
+            Frame::BulkEnd(f) => {
+                let _ = events_tx.send(SessionEvent::Bulk {
+                    from: None,
+                    to_device: None,
+                    frame: BulkFrame::End(f),
+                });
+            }
+            Frame::RevocationAnnounce(RevocationAnnounceFrame { entries }) => {
+                let _ = events_tx.send(SessionEvent::RevocationAnnounced { entries });
+            }
+            Frame::Coordinator(claim) => {
+                let _ = events_tx.send(SessionEvent::CoordinatorClaimed { frame: claim });
             }
             Frame::Gossip(gossiped) => {
                 let Some(gossip) = gossip.as_ref() else {
@@ -531,17 +714,48 @@ async fn run_dispatch_loop(
                                 scope,
                                 token,
                             } = *request;
+                            let Ok(permit) = Arc::clone(&request_semaphore).try_acquire_owned()
+                            else {
+                                let response = Frame::ManageResponse(ManageResponseFrame {
+                                    request_id,
+                                    outcome: ManageOutcome::Error(ManageError {
+                                        code: "overloaded".to_owned(),
+                                        message: Some(
+                                            "too many concurrent manage requests".to_owned(),
+                                        ),
+                                    }),
+                                });
+                                let _ = relay.send_to(from, &response, SealPurpose::Reply).await;
+                                continue;
+                            };
                             let registry = Arc::clone(&registry);
-                            let relay = Arc::clone(relay);
+                            let relay_for_task = Arc::clone(relay);
+                            let hub_address = hub_address.clone();
+                            let gossip = gossip.clone();
                             tokio::spawn(async move {
-                                let outcome =
-                                    answer(&registry, request_id, command, scope, token).await;
+                                let _permit = permit;
+                                let outcome = answer(
+                                    &registry,
+                                    request_id,
+                                    command,
+                                    scope,
+                                    token,
+                                    Some(from),
+                                    to_device,
+                                    hub_address.as_deref(),
+                                    authenticated_peer,
+                                    Some(&relay_for_task),
+                                    gossip.as_ref(),
+                                )
+                                .await;
                                 let response = Frame::ManageResponse(ManageResponseFrame {
                                     request_id,
                                     outcome,
                                 });
                                 // A reply answers a frame the peer sent, so it never makes the peer chosen.
-                                let _ = relay.send_to(from, &response, SealPurpose::Reply).await;
+                                let _ = relay_for_task
+                                    .send_to(from, &response, SealPurpose::Reply)
+                                    .await;
                             });
                         }
                         Frame::DataHave(f) => {
@@ -565,13 +779,33 @@ async fn run_dispatch_loop(
                                 frame: DataFrame::Entries(f),
                             });
                         }
+                        Frame::BulkData(f) => {
+                            let _ = events_tx.send(SessionEvent::Bulk {
+                                from: Some(from),
+                                to_device,
+                                frame: BulkFrame::Data(f),
+                            });
+                        }
+                        Frame::BulkAck(f) => {
+                            let _ = events_tx.send(SessionEvent::Bulk {
+                                from: Some(from),
+                                to_device,
+                                frame: BulkFrame::Ack(f),
+                            });
+                        }
+                        Frame::BulkEnd(f) => {
+                            let _ = events_tx.send(SessionEvent::Bulk {
+                                from: Some(from),
+                                to_device,
+                                frame: BulkFrame::End(f),
+                            });
+                        }
                         _ => {}
                     }
                 }
             }
-            // Out of scope for this runtime (gossip directory, revocation
-            // announcements, ping/close housekeeping)
-            // -- observed so the stream keeps advancing, never acted on.
+            // Out of scope for this runtime (ping/pong, close, candidates,
+            // streaming) -- observed so the stream keeps advancing, never acted on.
             _ => {}
         }
     }
@@ -600,6 +834,7 @@ pub struct Session {
     closed: Arc<AtomicBool>,
     relay: Option<Arc<RelayClient>>,
     gossip: Option<Arc<GossipState>>,
+    authenticated_peer: Option<DeviceId>,
 }
 
 impl Session {
@@ -648,8 +883,14 @@ impl Session {
         registry: HandlerRegistry,
         options: SessionOptions,
     ) -> Result<(Session, mpsc::UnboundedReceiver<SessionEvent>), CoreError> {
-        let SessionOptions { relay, gossip } = options;
+        let SessionOptions {
+            relay,
+            gossip,
+            max_concurrent_requests,
+            hub_address,
+        } = options;
         let mut connection = connection;
+        let authenticated_peer = connection.peer_device_id();
         let inbound = connection.receive()?;
         let shared: SharedConnection = Arc::new(AsyncMutex::new(connection));
         let relay = relay.map(|make| make(Arc::new(ConnectionLink(Arc::clone(&shared)))));
@@ -671,7 +912,7 @@ impl Session {
         if let Some(gossip) = &gossip {
             // The node's own advert follows its handshake, as in the TypeScript, so a hub can route to it.
             let advert = gossip
-                .self_advert(relay.as_ref(), &[])
+                .self_advert(authenticated_peer, relay.as_ref(), &[])
                 .await
                 .map_err(|error| CoreError::Crypto(error.to_string()))?;
             send_frame(
@@ -687,6 +928,7 @@ impl Session {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let closed = Arc::new(AtomicBool::new(false));
         let handshake_settled = Arc::new(AtomicBool::new(false));
+        let request_semaphore = Arc::new(Semaphore::new(max_concurrent_requests));
 
         if let Some(gossip) = &gossip {
             // A relay-only hub never sends a handshake: that is a state to report, not an error.
@@ -713,6 +955,9 @@ impl Session {
             relay.clone(),
             gossip.clone(),
             handshake_settled,
+            request_semaphore,
+            hub_address,
+            authenticated_peer,
         ));
 
         Ok((
@@ -725,9 +970,17 @@ impl Session {
                 closed,
                 relay,
                 gossip,
+                authenticated_peer,
             },
             events_rx,
         ))
+    }
+
+    /// The authenticated peer device-id reported by the underlying transport
+    /// adapter, if any (present for mutual-TLS connections, `None` for plain TCP).
+    #[must_use]
+    pub fn peer_device_id(&self) -> Option<DeviceId> {
+        self.authenticated_peer
     }
 
     /// The peer directory built from the gossip received so far: the latest verified advert per device, in the order devices were first heard. Empty for a session that does not gossip.
@@ -755,7 +1008,7 @@ impl Session {
             .as_ref()
             .ok_or_else(|| CoreError::Transport("this session does not gossip".to_owned()))?;
         let advert = gossip
-            .self_advert(self.relay.as_ref(), &extensions)
+            .self_advert(self.authenticated_peer, self.relay.as_ref(), &extensions)
             .await
             .map_err(|error| match error {
                 SelfAdvertError::Extension(refused) => CoreError::Crypto(refused.to_string()),
@@ -960,6 +1213,57 @@ impl Session {
         send_frame(&self.connection, frame.into_frame()).await
     }
 
+    /// Sends one `core/bulk` frame directly over this session's own connection.
+    pub async fn send_bulk_frame(&self, frame: BulkFrame) -> Result<(), CoreError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(CoreError::Transport("session is closed".to_owned()));
+        }
+        send_frame(&self.connection, frame.into_frame()).await
+    }
+
+    /// Sends one `core/bulk` frame to `target` through a relay pairing, sealed
+    /// on its secure channel.
+    pub async fn send_bulk_frame_via(
+        &self,
+        target: DeviceId,
+        frame: BulkFrame,
+    ) -> Result<(), CoreError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(CoreError::Transport("session is closed".to_owned()));
+        }
+        let relay = self
+            .relay
+            .as_ref()
+            .ok_or_else(|| CoreError::Transport("this session has no relay".to_owned()))?;
+        relay
+            .send_to(target, &frame.into_frame(), SealPurpose::Request)
+            .await
+            .map_err(|error| CoreError::Transport(error.to_string()))
+    }
+
+    /// Announces signed revocation entries over this session's connection.
+    pub async fn send_revocation_announce(
+        &self,
+        entries: Vec<wire_mesh_wire::management::RevocationEntry>,
+    ) -> Result<(), CoreError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(CoreError::Transport("session is closed".to_owned()));
+        }
+        send_frame(
+            &self.connection,
+            Frame::RevocationAnnounce(RevocationAnnounceFrame { entries }),
+        )
+        .await
+    }
+
+    /// Sends a gossiped coordinator election claim over this session's connection.
+    pub async fn send_coordinator_claim(&self, frame: CoordinatorFrame) -> Result<(), CoreError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(CoreError::Transport("session is closed".to_owned()));
+        }
+        send_frame(&self.connection, Frame::Coordinator(frame)).await
+    }
+
     /// Closes the underlying connection, rejects every
     /// `send_manage_request` call still awaiting a response, and stops
     /// the dispatch loop. Idempotent: closing an already-closed session
@@ -977,6 +1281,84 @@ impl Session {
             reason: "closed locally".to_owned(),
         });
         self.connection.lock().await.close().await
+    }
+}
+
+/// Exponential backoff settings for [`dial_with_reconnect`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconnectPolicy {
+    pub initial_delay: Duration,
+    pub max_delay: Duration,
+    /// `None` retries indefinitely until the stop watch fires or a session connects.
+    pub max_attempts: Option<u32>,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            initial_delay: Duration::from_millis(250),
+            max_delay: Duration::from_secs(30),
+            max_attempts: None,
+        }
+    }
+}
+
+impl ReconnectPolicy {
+    /// Computes the backoff delay for a 0-indexed attempt number, capping cleanly
+    /// at `max_delay` without overflowing `u32` shifts.
+    #[must_use]
+    pub fn delay_for_attempt(&self, attempt: u32) -> Duration {
+        let shift = attempt.min(30);
+        let multiplier = 1u32 << shift;
+        self.initial_delay
+            .saturating_mul(multiplier)
+            .min(self.max_delay)
+    }
+}
+
+/// Dials `address` on `transport` and accepts a [`Session`], retrying transport
+/// connection failures according to `policy` until one succeeds, `max_attempts`
+/// is exhausted, or `stop` resolves to `true`.
+pub async fn dial_with_reconnect(
+    transport: &dyn Transport,
+    address: &str,
+    local_domains: Vec<String>,
+    build_registry: impl Fn() -> HandlerRegistry + Send + Sync,
+    build_options: impl Fn() -> SessionOptions + Send + Sync,
+    policy: &ReconnectPolicy,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<(Session, mpsc::UnboundedReceiver<SessionEvent>), CoreError> {
+    let mut attempt: u32 = 0;
+    loop {
+        if *stop.borrow() {
+            return Err(CoreError::Transport("reconnect stopped".to_owned()));
+        }
+        match transport.connect(address).await {
+            Ok(conn) => {
+                return Session::accept_with(
+                    conn,
+                    local_domains.clone(),
+                    build_registry(),
+                    build_options(),
+                )
+                .await;
+            }
+            Err(err) => {
+                if policy.max_attempts.is_some_and(|max| attempt >= max) {
+                    return Err(err);
+                }
+                let delay = policy.delay_for_attempt(attempt);
+                attempt = attempt.saturating_add(1);
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    changed = stop.changed() => {
+                        if changed.is_err() || *stop.borrow() {
+                            return Err(CoreError::Transport("reconnect stopped".to_owned()));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1279,6 +1661,183 @@ mod tests {
         }
 
         session_a.close().await.expect("close a");
+    }
+
+    #[tokio::test]
+    async fn direct_data_bulk_revocation_and_coordinator_frames_emit_events() {
+        let (a, b) = tcp_pair().await;
+        let (session_a, _events_a) = Session::accept(a, [], HandlerRegistry::new())
+            .await
+            .expect("accept a");
+        let (session_b, mut events_b) = Session::accept(b, [], HandlerRegistry::new())
+            .await
+            .expect("accept b");
+
+        let peer = DeviceId::from_bytes([5u8; 32]);
+        session_a
+            .send_data_frame(DataFrame::Have(DataHaveFrame { peer, head_seq: 7 }))
+            .await
+            .expect("send data");
+        session_a
+            .send_bulk_frame(BulkFrame::Ack(BulkAckFrame {
+                transfer_id: vec![0xaa; 16],
+                ack_seq: 2,
+                window: 1024,
+            }))
+            .await
+            .expect("send bulk");
+        session_a
+            .send_revocation_announce(vec![])
+            .await
+            .expect("send revocation");
+        session_a
+            .send_coordinator_claim(CoordinatorFrame {
+                term: 3,
+                coordinator: peer,
+                capacity_hint: None,
+            })
+            .await
+            .expect("send coordinator");
+
+        let mut saw_data = false;
+        let mut saw_bulk = false;
+        let mut saw_revocation = false;
+        let mut saw_coordinator = false;
+        while !(saw_data && saw_bulk && saw_revocation && saw_coordinator) {
+            match tokio::time::timeout(Duration::from_secs(2), events_b.recv())
+                .await
+                .expect("event timeout")
+                .expect("event")
+            {
+                SessionEvent::Data {
+                    frame: DataFrame::Have(h),
+                } if h.head_seq == 7 => saw_data = true,
+                SessionEvent::Bulk {
+                    from: None,
+                    frame: BulkFrame::Ack(ack),
+                    ..
+                } if ack.ack_seq == 2 => saw_bulk = true,
+                SessionEvent::RevocationAnnounced { entries } if entries.is_empty() => {
+                    saw_revocation = true;
+                }
+                SessionEvent::CoordinatorClaimed { frame } if frame.term == 3 => {
+                    saw_coordinator = true;
+                }
+                _ => {}
+            }
+        }
+        session_a.close().await.expect("close a");
+        session_b.close().await.expect("close b");
+    }
+
+    #[tokio::test]
+    async fn built_in_path_trace_and_overload_limit_work() {
+        let (a, b) = tcp_pair().await;
+        let registry = HandlerRegistry::new()
+            .register("example.com/slow:op", Arc::new(NeverRespondsHandler));
+        let (session_a, _events_a) = Session::accept(a, [], HandlerRegistry::new())
+            .await
+            .expect("accept a");
+        let (session_b, _events_b) = Session::accept_with(
+            b,
+            [],
+            registry,
+            SessionOptions::new().max_concurrent_requests(1),
+        )
+        .await
+        .expect("accept b");
+
+        // Built-in path.trace answers without needing any registry entry.
+        let trace = crate::domain::path_trace::trace_path(crate::domain::path_trace::TracePath {
+            sender: &session_a,
+            clock: &crate::adapters::SystemClock,
+            scope: None,
+            token: None,
+            timeout: Some(Duration::from_secs(2)),
+            relayed: false,
+            local_hub_address: None,
+        })
+        .await
+        .expect("trace");
+        assert!(!trace.remote.expect("remote").relayed);
+
+        // Hold the 1 concurrency slot open, then confirm the second request gets "overloaded".
+        let a_arc = Arc::new(session_a);
+        let holder = tokio::spawn({
+            let a_arc = Arc::clone(&a_arc);
+            async move {
+                a_arc
+                    .send_manage_request(
+                        json_command("example.com/slow:op"),
+                        scope(),
+                        None,
+                        Some(Duration::from_millis(300)),
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let overloaded = a_arc
+            .send_manage_request(json_command("example.com/slow:op"), scope(), None, None)
+            .await
+            .expect("overloaded response");
+        match overloaded {
+            ManageOutcome::Error(err) => assert_eq!(err.code, "overloaded"),
+            ManageOutcome::Ok(_) => panic!("expected overloaded error"),
+        }
+        let _ = holder.await;
+        a_arc.close().await.expect("close a");
+        session_b.close().await.expect("close b");
+    }
+
+    #[tokio::test]
+    async fn dial_with_reconnect_retries_until_listener_starts() {
+        let transport = TcpTransport::new();
+        let probe = transport
+            .listen("127.0.0.1:0", Arc::new(|_| {}))
+            .await
+            .expect("probe");
+        let addr = probe.address();
+        drop(probe);
+
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (accepted_tx, mut accepted_rx) = tokio_mpsc::unbounded_channel::<Box<dyn Connection>>();
+
+        let delayed_listen = tokio::spawn({
+            let addr = addr.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let t = TcpTransport::new();
+                t.listen(
+                    &addr,
+                    Arc::new(move |c| {
+                        let _ = accepted_tx.send(c);
+                    }),
+                )
+                .await
+                .expect("delayed listen")
+            }
+        });
+
+        let policy = ReconnectPolicy {
+            initial_delay: Duration::from_millis(20),
+            max_delay: Duration::from_millis(50),
+            max_attempts: Some(10),
+        };
+        let (session, _events) = dial_with_reconnect(
+            &transport,
+            &addr,
+            vec!["core/management".to_owned()],
+            HandlerRegistry::new,
+            SessionOptions::new,
+            &policy,
+            stop_rx,
+        )
+        .await
+        .expect("reconnected");
+        let _guard = delayed_listen.await.expect("guard");
+        let _server_conn = accepted_rx.recv().await.expect("accepted");
+        session.close().await.expect("close");
     }
 }
 

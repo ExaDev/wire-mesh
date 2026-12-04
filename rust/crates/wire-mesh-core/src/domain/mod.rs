@@ -36,7 +36,9 @@ pub use handshake::{negotiate, NegotiationResult, SUPPORTED_PROTOCOL_VERSION};
 pub use peer_advert::{
     sign_peer_advert, verify_peer_advert, PeerAdvertRejection, PeerAdvertVerdict,
 };
-pub use revocation::{RevocationCheck, RevocationError, RevocationUnavailable, RevocationView};
+pub use revocation::{
+    RevocationCheck, RevocationError, RevocationStore, RevocationUnavailable, RevocationView,
+};
 pub use room::{
     compare_room_notices, create_room_notice, verify_room_notice, NewRoomNotice,
     RoomNoticeRejection, RoomNoticeVerdict,
@@ -51,6 +53,7 @@ pub use room_token_verification::{
 };
 #[cfg(feature = "net")]
 pub use session::{
-    DataFrame, HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session, SessionEvent,
+    dial_with_reconnect, BulkFrame, DataFrame, HandlerRegistry, IncomingManageRequest,
+    ManageRequestHandler, ReconnectPolicy, Session, SessionEvent, SessionOptions,
 };
 pub use tokens::{verify_capability_token, TokenRejection, TokenVerdict};
