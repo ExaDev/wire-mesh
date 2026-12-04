@@ -505,7 +505,7 @@ jobs:
       # main's ruleset requires every change to land through a pull request, and the default GITHUB_TOKEN is not one of its bypass actors. The orchestrator's release commit is a direct push to main, so it needs a token from an actor the ruleset does allow through: the org-wide "exadev" GitHub App, added as an Integration bypass actor on this repository's ruleset.
       - name: Generate a token for the release push
         id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
           client-id: Iv23liLMzahHqi38Qo4c
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
@@ -600,7 +600,7 @@ jobs:
     steps:
       - name: Generate a token for the dispatch
         id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
           # The ExaDev Sync app, installed on every repository in the organisation. Its id is public, so it is written out here rather than read from a variable.
           app-id: "4816274"
