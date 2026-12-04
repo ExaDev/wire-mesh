@@ -50,6 +50,12 @@ cargo run --bin conformance-check
 
 The root `justfile` already dispatches the workspace checks (`just build`, `just test`, `just lint`, `just conformance`); `just conformance` runs this binary alongside the vector-generation gate in `conformance/`.
 
+## Publishing
+
+Three workspace crates are publishable to crates.io in dependency order (`wire-mesh-wire`, `wire-mesh-core`, `wire-mesh-threshold`), while `wire-mesh-threshold-wasm` and `wire-mesh-conformance` stay workspace-private with `publish = false`. All publishable crates share `[workspace.package].version` and declare matching sibling path+version constraints so multi-crate packaging and `cargo-deny` (`wildcards = "deny"`) succeed cleanly.
+
+CI verifies packaging on every run in the `crates` job of `.github/workflows/ci.yml` via `python3 -I scripts/crate-versions.py check`, `python3 -I scripts/crate-versions.py published`, `cargo package --locked --list` and `cargo publish --locked --dry-run`. Actual uploads run in `publish-crates` on `refs/tags/v*` pushes and manual `workflow_dispatch` runs using OIDC trusted publishing (`rust-lang/crates-io-auth-action`) and `python3 -I scripts/crate-versions.py unpublished`. Because crates.io trusted publishing configures crates that already exist (or pending publishers), perform a one-time initial crates.io registration and first publish with an API token (or register a pending publisher) and configure each crate's trusted publisher for `ExaDev/wire-mesh` and `ci.yml` before `publish-crates` can upload releases automatically.
+
 `conformance-check` proves every frozen vector in all 14 `conformance/*.v1.json` files two ways per vector: a typed decode, validate, re-encode and byte-compare loop (with a first-divergence hex diff on mismatch), and a reverse message-JSON to `CborValue` DOM to CDE encode to byte-compare loop that pins the `{"hex": ...}` byte-string convention and rejects non-integral JSON numbers rather than truncating them. For the three COSE vectors it additionally round-trips the nested protected headers and claims through the on-demand accessors, proving those re-encode identically too. Section checkers verify `bulk`, `secure_channel` (recomputing key schedules, sealing, hello verdicts, establish verdicts and open sequences) and `handshake_scenarios`, `mint`, `coordinator_election`, `data_sync`, `file_storage` (against `FsStorage`), `room_params`, `gossip_directory` and `introspection`, failing on any unread field or unaccounted vector file.
 
 ## Known upstream quirk (flagged, worked around)

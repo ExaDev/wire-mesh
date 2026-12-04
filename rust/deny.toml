@@ -36,7 +36,7 @@ allow-git = []
 [bans]
 # A second version of any crate fails unless it is skipped below with the reason. Skips name the older version, so a third version or a newer duplicate still fails.
 multiple-versions = "deny"
-# The workspace crates depend on each other by path with no version; every other dependency must state one.
+# Unpublished workspace crates depend on siblings by path with no version; published crates and third-party dependencies must state one.
 wildcards = "deny"
 allow-wildcard-paths = true
 skip = [

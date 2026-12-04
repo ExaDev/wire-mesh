@@ -5,13 +5,16 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["wire-mesh", "frost", "threshold-signing", "ed25519", "dkg"]
+categories = ["cryptography", "authentication", "network-programming"]
 
 [dependencies]
-wire-mesh-wire = { path = "../wire-mesh-wire" }
+wire-mesh-wire = { path = "../wire-mesh-wire", version = "0.1.0" }
 # default-features = false: this crate never touches TCP transport (only node_identity's standalone functions and the Identity trait), and keeping wire-mesh-core's own "net" feature (tokio::net, pulling in mio) off here is what lets wire-mesh-threshold-wasm's wasm32-unknown-unknown build succeed at all -- mio has no support for that target.
-wire-mesh-core = { path = "../wire-mesh-core", default-features = false }
+wire-mesh-core = { path = "../wire-mesh-core", version = "0.1.0", default-features = false }
 frost-ed25519 = { workspace = true }
 # frost-ed25519's own `keys` module re-exports SecretShare/KeyPackage/ PublicKeyPackage/VerifiableSecretSharingCommitment as ciphersuite-fixed type aliases but NOT CoefficientCommitment -- reshare.rs needs that one type directly (to sum T survivors' broadcast commitment vectors), so it is named as `frost_core::keys::CoefficientCommitment<frost_ed25519::Ed25519Sha512>`, pinned to the identical version frost-ed25519 itself depends on.
 frost-core = { workspace = true }
@@ -25,7 +28,7 @@ async-trait = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true }
 # Test-only, net feature ON: unlike the [dependencies] entry above (net off, for the wasm32-unknown-unknown build), the integration test in tests/session_runtime_network.rs proves the real wiring of this crate's ManageRequestSender/handle_threshold_* onto wire-mesh-core's session runtime, which needs a live tokio task-spawning runtime. Cargo unifies this crate's own feature requests across [dependencies]/[dev-dependencies] for a test build only -- wire-mesh-threshold-wasm, which depends on this crate as an ordinary (non-dev) dependency and never builds this crate's own tests, never sees "net" turned on.
-wire-mesh-core = { path = "../wire-mesh-core" }
+wire-mesh-core = { path = "../wire-mesh-core", version = "0.1.0" }
 
 [lints]
 workspace = true
