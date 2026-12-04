@@ -11,6 +11,7 @@ import {
 } from "@exadev/wire-mesh-conformance";
 import { advertVectors } from "./adverts.ts";
 import { advertIdentityKeyVectors } from "./advert-identity-key-vectors.ts";
+import { bulkFile } from "./bulk-vectors.ts";
 import { relayVectors } from "./relay-vectors.ts";
 import {
   grantTokenVectors,
@@ -887,4 +888,5 @@ writeVectorFiles({
   tokens: tokenVectors,
   adverts: [...advertVectors, ...advertIdentityKeyVectors],
   frames: frameVectors,
+  bulk: bulkFile(),
 });
