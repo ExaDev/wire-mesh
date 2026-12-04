@@ -1,14 +1,14 @@
 {
   "name": "wire-mesh-sfu",
-  "version": "1.1.30",
+  "version": "1.1.31",
   "bin": {
     "wire-mesh-sfu": "./dist/server.mjs"
   },
   "dependencies": {
     "mediasoup": "3.26.0",
     "sdp-transform": "3.0.0",
-    "wire-mesh": "3.6.31",
-    "wire-mesh-core": "4.2.14",
+    "wire-mesh": "3.6.32",
+    "wire-mesh-core": "4.3.0",
     "ws": "8.21.3"
   },
   "devDependencies": {
