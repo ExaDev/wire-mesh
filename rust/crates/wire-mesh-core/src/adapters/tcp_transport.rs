@@ -1,26 +1,19 @@
 //! The Tokio TCP transport adapter. Frames travel with a 4-byte
 //! big-endian length prefix, matching the TypeScript adapter's framing
-//! shape; TLS is a separate future adapter behind the same port.
+//! shape; TLS is a separate adapter behind the same port.
 //!
 //! The receive-side frame cap is this adapter's own policy, not part of
 //! the wire contract (`handshake.cddl` explicitly leaves any domain-count
 //! or size cap to implementations).
 
-use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::task::{Context, Poll};
 
-use futures_core::Stream;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
-use wire_mesh_wire::{decode_frame, encode_frame, Frame};
 
+use crate::adapters::framing::FramedConnection;
+pub use crate::adapters::framing::MAX_FRAME_BYTES;
 use crate::ports::{Connection, CoreError, ListenGuard, OnConnection, Transport};
 
 /// How many consecutive `accept()` failures a listener tolerates before
@@ -28,10 +21,6 @@ use crate::ports::{Connection, CoreError, ListenGuard, OnConnection, Transport};
 /// of a hot spin on persistent errors such as EMFILE).
 const ACCEPT_ERROR_LIMIT: u32 = 32;
 const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
-/// This adapter's receive-side frame-size cap: 16 MiB. The wire contract
-/// sets no bound; a deployment wanting a different cap swaps adapters or
-/// layers its own policy.
-pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TcpTransport;
@@ -42,8 +31,8 @@ impl TcpTransport {
     }
 }
 
-fn parse_address(address: &str) -> Result<SocketAddr, CoreError> {
-    let trimmed = address.trim_start_matches("tcp://");
+pub(crate) fn parse_host_port(address: &str, prefix: &str) -> Result<SocketAddr, CoreError> {
+    let trimmed = address.trim_start_matches(prefix);
     SocketAddr::from_str(trimmed)
         .or_else(|_| {
             use std::net::ToSocketAddrs;
@@ -53,17 +42,20 @@ fn parse_address(address: &str) -> Result<SocketAddr, CoreError> {
                 .and_then(|mut addrs| addrs.next())
                 .ok_or(())
         })
-        .map_err(|_| CoreError::Transport(format!("invalid TCP address {address:?}")))
+        .map_err(|_| CoreError::Transport(format!("invalid address {address:?}")))
 }
 
 #[async_trait::async_trait]
 impl Transport for TcpTransport {
     async fn connect(&self, address: &str) -> Result<Box<dyn Connection>, CoreError> {
-        let addr = parse_address(address)?;
+        let addr = parse_host_port(address, "tcp://")?;
         let stream = TcpStream::connect(addr)
             .await
             .map_err(|e| CoreError::Transport(format!("connect to {addr} failed: {e}")))?;
-        Ok(Box::new(TcpConnection::new(stream)))
+        let (read_half, write_half) = stream.into_split();
+        Ok(Box::new(FramedConnection::from_split(
+            read_half, write_half, None, "tcp",
+        )))
     }
 
     async fn listen(
@@ -71,7 +63,7 @@ impl Transport for TcpTransport {
         address: &str,
         on_connection: OnConnection,
     ) -> Result<Box<dyn ListenGuard>, CoreError> {
-        let addr = parse_address(address)?;
+        let addr = parse_host_port(address, "tcp://")?;
         let listener = TcpListener::bind(addr)
             .await
             .map_err(|e| CoreError::Transport(format!("bind {addr} failed: {e}")))?;
@@ -98,156 +90,16 @@ impl Transport for TcpTransport {
                     }
                 };
                 consecutive_errors = 0;
-                on_connection(Box::new(TcpConnection::new(stream)));
+                let (read_half, write_half) = stream.into_split();
+                on_connection(Box::new(FramedConnection::from_split(
+                    read_half, write_half, None, "tcp",
+                )));
             }
         });
         Ok(Box::new(TcpListenGuard {
             local,
             abort: task.abort_handle(),
         }))
-    }
-}
-
-/// A live TCP connection: a reader task feeding an inbound frame channel,
-/// and a writer task draining an outbound encoded-frame channel. Frames
-/// arrive in order because both channels are FIFO.
-struct TcpConnection {
-    inbound: Option<mpsc::Receiver<Frame>>,
-    outbound: Option<mpsc::Sender<Vec<u8>>>,
-    closed: Arc<AtomicBool>,
-    reader_abort: AbortHandle,
-}
-
-impl TcpConnection {
-    fn new(stream: TcpStream) -> Self {
-        let (read_half, write_half) = stream.into_split();
-        let (inbound_tx, inbound_rx) = mpsc::channel::<Frame>(64);
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(64);
-        let closed = Arc::new(AtomicBool::new(false));
-
-        let _writer = tokio::spawn(async move {
-            let mut writer = write_half;
-            while let Some(frame_bytes) = outbound_rx.recv().await {
-                let prefix = (frame_bytes.len() as u32).to_be_bytes();
-                if writer.write_all(&prefix).await.is_err()
-                    || writer.write_all(&frame_bytes).await.is_err()
-                {
-                    break;
-                }
-            }
-            // Dropping the last outbound sender means close(): finish the
-            // TCP write half so the peer sees EOF rather than a hang.
-            let _ = writer.shutdown().await;
-        });
-
-        let reader_closed = Arc::clone(&closed);
-        let reader = tokio::spawn(async move {
-            let mut reader = read_half;
-            loop {
-                let mut prefix = [0u8; 4];
-                if reader.read_exact(&mut prefix).await.is_err() {
-                    break;
-                }
-                let len = u32::from_be_bytes(prefix) as usize;
-                if len > MAX_FRAME_BYTES {
-                    break;
-                }
-                let mut buf = vec![0u8; len];
-                if reader.read_exact(&mut buf).await.is_err() {
-                    break;
-                }
-                let frame = match decode_frame(&buf) {
-                    Ok(frame) => frame,
-                    // A peer sending an undecodable body has violated the
-                    // connection's framing: end the stream fail-closed,
-                    // with the reason surfaced on stderr rather than
-                    // vanishing silently (the receive iteration simply
-                    // ends, same as a peer disconnect).
-                    Err(e) => {
-                        eprintln!("tcp connection dropped after undecodable frame body: {e}");
-                        break;
-                    }
-                };
-                if inbound_tx.send(frame).await.is_err() {
-                    break;
-                }
-                if reader_closed.load(Ordering::Relaxed) {
-                    break;
-                }
-            }
-            // inbound_tx drops here: the receive stream ends.
-        });
-
-        TcpConnection {
-            inbound: Some(inbound_rx),
-            outbound: Some(outbound_tx),
-            closed,
-            reader_abort: reader.abort_handle(),
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl Connection for TcpConnection {
-    async fn send(&self, frame: Frame) -> Result<(), CoreError> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(CoreError::Transport("connection is closed".to_owned()));
-        }
-        let outbound = self
-            .outbound
-            .as_ref()
-            .ok_or_else(|| CoreError::Transport("connection is closed".to_owned()))?;
-        let bytes = encode_frame(&frame);
-        if bytes.len() > MAX_FRAME_BYTES {
-            return Err(CoreError::Transport(format!(
-                "encoded frame is {} bytes, above the {}-byte send cap",
-                bytes.len(),
-                MAX_FRAME_BYTES
-            )));
-        }
-        outbound
-            .send(bytes)
-            .await
-            .map_err(|_| CoreError::Transport("connection writer is gone".to_owned()))
-    }
-
-    fn receive(&mut self) -> Result<Pin<Box<dyn Stream<Item = Frame> + Send>>, CoreError> {
-        match self.inbound.take() {
-            Some(rx) => Ok(Box::pin(OwnedRecvStream { rx })),
-            None => Err(CoreError::Transport(
-                "the inbound frame stream was already taken by an earlier receive()".to_owned(),
-            )),
-        }
-    }
-
-    async fn close(&mut self) -> Result<(), CoreError> {
-        if self.closed.swap(true, Ordering::Relaxed) {
-            return Ok(());
-        }
-        // Dropping the outbound sender ends the writer loop and shuts the
-        // write half down; aborting the reader tears the read side down
-        // deterministically instead of waiting for the peer's EOF.
-        self.outbound = None;
-        self.reader_abort.abort();
-        Ok(())
-    }
-}
-
-/// An owned stream over the connection's inbound channel: polls the mpsc
-/// receiver directly, yielding frames in arrival order until the channel
-/// closes (peer close, local close, or reader teardown).
-struct OwnedRecvStream {
-    rx: mpsc::Receiver<Frame>,
-}
-
-impl Stream for OwnedRecvStream {
-    type Item = Frame;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Frame>> {
-        let this = self.get_mut();
-        // mpsc recv() is cancel-safe, so recreating the future each poll is correct; the stream ends with None when the channel closes.
-        let mut fut = std::pin::pin!(this.rx.recv());
-        fut.as_mut().poll(cx)
     }
 }
 
@@ -279,7 +131,9 @@ impl Drop for TcpListenGuard {
 mod tests {
     use super::*;
     use crate::domain::negotiate;
+    use tokio::sync::mpsc;
     use tokio_stream::StreamExt;
+    use wire_mesh_wire::frame::Frame;
     use wire_mesh_wire::handshake::{DomainId, HandshakeFrame, ProtocolVersion};
 
     #[tokio::test]
