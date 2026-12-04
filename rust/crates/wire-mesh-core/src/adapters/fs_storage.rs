@@ -1,16 +1,20 @@
 //! A filesystem-backed `KeyValueStorage`, the durable counterpart of [`super::MemoryStorage`], with the layout of the TypeScript `createNodeFsStorage` ([`crate::domain::fs_layout`]): a key is the path of a file under the directory, and the file holds the value and nothing else.
 //!
-//! A write replaces the file in place, as the TypeScript does, so a failure part way can leave a truncated file, and a reader can see a partial value: callers that need an entry written or not at all keep that guarantee in their own record format, as the log of `domain::data_sync` does by writing the head after the entry it covers. That ordering holds against a crash of the process, not against a power loss or a kernel crash, since nothing is flushed to the disk before the next write. A key the layout refuses is an error, never rewritten into another name. A listing skips a file whose name the layout refuses (one with a backslash, or a name that is not UTF-8, which no key names), as the TypeScript does for a backslash, so every listed key can be passed to `get`, `set` and `delete`.
+//! Each `set` writes atomically and durably: it creates a unique temporary file (`.wire-mesh-tmp.<pid>.<seq>`) in the target directory, flushes the file with `sync_all`, atomically renames it into place, and syncs the parent directory handle where supported. A key the layout refuses is an error, never rewritten into another name. A listing skips temporary files (`.wire-mesh-tmp.*`) and any file whose name the layout refuses (one with a backslash, or a name that is not UTF-8), so crashed leftovers never surface and every listed key can be passed to `get`, `set` and `delete`.
 //!
 //! The text of an error names the host path of the file, so log it and never send it to a peer.
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::domain::fs_layout::{
     file_contents, key_to_relative_path, relative_path_to_key, value_from_file_contents,
 };
 use crate::ports::{CoreError, KeyValueStorage};
+
+const TEMP_FILE_PREFIX: &str = ".wire-mesh-tmp.";
+static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Key-value storage in a directory. The directory is created on the first write.
 #[derive(Debug, Clone)]
@@ -20,6 +24,60 @@ pub struct FsStorage {
 
 fn storage_error(what: &str, path: &Path, error: &std::io::Error) -> CoreError {
     CoreError::Storage(format!("{what} {}: {error}", path.display()))
+}
+
+fn write_atomic_durable(path: &Path, contents: &[u8]) -> Result<(), CoreError> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| storage_error("cannot create", parent, &error))?;
+            parent
+        }
+        _ => Path::new("."),
+    };
+    let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_name = format!("{TEMP_FILE_PREFIX}{}.{seq}", std::process::id());
+    let temp_path = parent.join(temp_name);
+
+    let write_and_rename = || -> Result<(), CoreError> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|error| storage_error("cannot create", &temp_path, &error))?;
+        file.write_all(contents)
+            .map_err(|error| storage_error("cannot write", &temp_path, &error))?;
+        file.sync_all()
+            .map_err(|error| storage_error("cannot sync", &temp_path, &error))?;
+        drop(file);
+        std::fs::rename(&temp_path, path)
+            .map_err(|error| storage_error("cannot rename", path, &error))?;
+        Ok(())
+    };
+    if let Err(err) = write_and_rename() {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err);
+    }
+
+    match std::fs::File::open(parent) {
+        Ok(dir) => match dir.sync_all() {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::InvalidInput | ErrorKind::Unsupported | ErrorKind::PermissionDenied
+                ) => {}
+            Err(error) => return Err(storage_error("cannot sync", parent, &error)),
+        },
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::InvalidInput | ErrorKind::Unsupported | ErrorKind::PermissionDenied
+            ) => {}
+        Err(error) => return Err(storage_error("cannot open", parent, &error)),
+    }
+
+    Ok(())
 }
 
 impl FsStorage {
@@ -36,7 +94,7 @@ impl FsStorage {
     }
 }
 
-/// Every regular file under `dir`, as a path relative to it. A symbolic link to a directory is not entered, and one to a file is a file, as Node's recursive `readdir` followed by `stat` has it. A missing `dir` holds nothing.
+/// Every regular file under `dir`, as a path relative to it, skipping leftover `.wire-mesh-tmp.*` staging files. A symbolic link to a directory is not entered, and one to a file is a file, as Node's recursive `readdir` followed by `stat` has it. A missing `dir` holds nothing.
 async fn files_under(dir: &Path) -> Result<Vec<PathBuf>, CoreError> {
     let mut found = Vec::new();
     let mut pending = vec![PathBuf::new()];
@@ -56,8 +114,15 @@ async fn files_under(dir: &Path) -> Result<Vec<PathBuf>, CoreError> {
             .await
             .map_err(|error| storage_error("cannot list", &here, &error))?
         {
+            let file_name = entry.file_name();
+            if file_name
+                .to_str()
+                .is_some_and(|name| name.starts_with(TEMP_FILE_PREFIX))
+            {
+                continue;
+            }
             let path = entry.path();
-            let child = relative.join(entry.file_name());
+            let child = relative.join(file_name);
             let kind = entry
                 .file_type()
                 .await
@@ -93,14 +158,10 @@ impl KeyValueStorage for FsStorage {
 
     async fn set(&self, key: &str, value: Vec<u8>) -> Result<(), CoreError> {
         let path = self.file_of(key)?;
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|error| storage_error("cannot create", parent, &error))?;
-        }
-        tokio::fs::write(&path, file_contents(&value))
+        let contents = file_contents(&value).to_vec();
+        tokio::task::spawn_blocking(move || write_atomic_durable(&path, &contents))
             .await
-            .map_err(|error| storage_error("cannot write", &path, &error))
+            .map_err(|error| CoreError::Storage(format!("storage write task failed: {error}")))?
     }
 
     async fn delete(&self, key: &str) -> Result<(), CoreError> {
@@ -130,6 +191,7 @@ impl KeyValueStorage for FsStorage {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -252,5 +314,71 @@ mod tests {
             storage.set("d", vec![1]).await,
             Err(CoreError::Storage(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn leftover_temp_files_are_ignored_and_concurrent_sets_stay_atomic() {
+        let dir = TempDir::new();
+        let storage = Arc::new(FsStorage::new(&dir.0));
+        storage
+            .set("nested/kept", b"real".to_vec())
+            .await
+            .expect("set");
+        std::fs::write(dir.0.join(".wire-mesh-tmp.99999.0"), b"partial").expect("root tmp");
+        std::fs::write(
+            dir.0.join("nested").join(".wire-mesh-tmp.99999.1"),
+            b"partial",
+        )
+        .expect("nested tmp");
+
+        assert_eq!(
+            storage.keys("").await.expect("keys"),
+            vec!["nested/kept".to_owned()]
+        );
+        assert_eq!(
+            storage.keys("nested/").await.expect("nested keys"),
+            vec!["nested/kept".to_owned()]
+        );
+
+        let value_a = vec![b'A'; 4096];
+        let value_b = vec![b'B'; 4096];
+        let s1 = Arc::clone(&storage);
+        let s2 = Arc::clone(&storage);
+        let a_clone = value_a.clone();
+        let b_clone = value_b.clone();
+        let writer_a = tokio::spawn(async move {
+            for _ in 0..25 {
+                s1.set("shared", a_clone.clone()).await.expect("set A");
+            }
+        });
+        let writer_b = tokio::spawn(async move {
+            for _ in 0..25 {
+                s2.set("shared", b_clone.clone()).await.expect("set B");
+            }
+        });
+        for _ in 0..30 {
+            if let Some(observed) = storage.get("shared").await.expect("get") {
+                assert!(
+                    observed == value_a || observed == value_b,
+                    "observed torn write of length {}",
+                    observed.len()
+                );
+            }
+        }
+        writer_a.await.expect("writer A");
+        writer_b.await.expect("writer B");
+
+        let remaining_entries: Vec<String> = std::fs::read_dir(&dir.0)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(remaining_entries.iter().any(|name| name == "shared"));
+        // Every completed write leaves zero new .wire-mesh-tmp.* files behind (only the one pre-seeded root test file remains in dir.0, alongside the nested one).
+        let tmp_count = remaining_entries
+            .iter()
+            .filter(|name| name.starts_with(TEMP_FILE_PREFIX))
+            .count();
+        assert_eq!(tmp_count, 1);
     }
 }
