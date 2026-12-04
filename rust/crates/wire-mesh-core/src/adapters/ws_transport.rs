@@ -51,11 +51,12 @@ pub struct WsTransport {
     tls_identity: Option<TlsIdentity>,
     #[cfg(feature = "tls")]
     expected_server_peer: Option<DeviceId>,
+    #[cfg(feature = "tls")]
+    danger_accept_invalid_certs: bool,
 }
 
 impl WsTransport {
-    /// Creates a plain `ws://` (and insecure-skip-verify `wss://` client when
-    /// `tls` is enabled) WebSocket transport.
+    /// Creates a `ws://` and WebPKI-verified `wss://` WebSocket transport.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -69,15 +70,24 @@ impl WsTransport {
         self
     }
 
-    /// Pins outbound `wss://` connections to an expected server `DeviceId`.
+    /// Pins outbound `wss://` connections to an expected server `DeviceId` verified from its certificate's SPKI instead of WebPKI roots.
     #[cfg(feature = "tls")]
     #[must_use]
     pub fn with_expected_server_peer(mut self, peer: Option<DeviceId>) -> Self {
         self.expected_server_peer = peer;
         self
     }
+
+    /// Controls whether unpinned outbound `wss://` connections skip certificate verification (default `false`; explicit opt-in for testing only).
+    #[cfg(feature = "tls")]
+    #[must_use]
+    pub fn danger_accept_invalid_certs(mut self, accept: bool) -> Self {
+        self.danger_accept_invalid_certs = accept;
+        self
+    }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct ParsedWsUrl {
     is_tls: bool,
     host_port: String,
@@ -88,16 +98,32 @@ struct ParsedWsUrl {
 fn parse_ws_url(address: &str) -> Result<ParsedWsUrl, CoreError> {
     let (is_tls, rest) = if let Some(r) = address.strip_prefix("wss://") {
         (true, r)
+    } else if let Some(r) = address.strip_prefix("https://") {
+        (true, r)
     } else if let Some(r) = address.strip_prefix("ws://") {
+        (false, r)
+    } else if let Some(r) = address.strip_prefix("http://") {
         (false, r)
     } else {
         (false, address)
     };
-    let (authority, path) = match rest.find('/') {
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(idx) if rest[idx..].starts_with('?') => (&rest[..idx], format!("/{}", &rest[idx..])),
         Some(idx) => (&rest[..idx], rest[idx..].to_owned()),
         None => (rest, "/".to_owned()),
     };
-    let host_port = if authority.contains(':') {
+    if authority.is_empty() {
+        return Err(CoreError::Transport(format!(
+            "missing host in ws URL {address:?}"
+        )));
+    }
+    let has_port = if authority.starts_with('[') {
+        authority.contains("]:")
+    } else {
+        authority.contains(':')
+    };
+    let host_port = if has_port {
         authority.to_owned()
     } else if is_tls {
         format!("{authority}:443")
@@ -116,16 +142,20 @@ fn parse_ws_url(address: &str) -> Result<ParsedWsUrl, CoreError> {
 impl Transport for WsTransport {
     async fn connect(&self, address: &str) -> Result<Box<dyn Connection>, CoreError> {
         let parsed = parse_ws_url(address)?;
-        let addr = parse_host_port(&parsed.host_port, "")?;
-        let tcp = TcpStream::connect(addr)
-            .await
-            .map_err(|e| CoreError::Transport(format!("ws connect to {addr} failed: {e}")))?;
+        let tcp = TcpStream::connect(&parsed.host_port).await.map_err(|e| {
+            CoreError::Transport(format!("ws connect to {} failed: {e}", parsed.host_port))
+        })?;
 
         if parsed.is_tls {
             #[cfg(feature = "tls")]
             {
-                let (tls_stream, peer_device_id) =
-                    connect_tls_for_ws(tcp, &parsed.host_header, self.expected_server_peer).await?;
+                let (tls_stream, peer_device_id) = connect_tls_for_ws(
+                    tcp,
+                    &parsed.host_header,
+                    self.expected_server_peer,
+                    self.danger_accept_invalid_certs,
+                )
+                .await?;
                 let (mut reader, mut writer) = tokio::io::split(tls_stream);
                 client_handshake(&mut reader, &mut writer, &parsed.host_header, &parsed.path)
                     .await?;
@@ -247,11 +277,14 @@ async fn connect_tls_for_ws(
     tcp: TcpStream,
     host_header: &str,
     expected_peer: Option<DeviceId>,
+    danger_accept_invalid_certs: bool,
 ) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, Option<DeviceId>), CoreError> {
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-    use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme};
+    use rustls::{
+        ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
+    };
     use tokio_rustls::TlsConnector;
 
     #[derive(Debug)]
@@ -314,19 +347,36 @@ async fn connect_tls_for_ws(
     }
 
     let provider = crate::adapters::tls_transport::ring_crypto_provider();
-    let config = ClientConfig::builder_with_provider(Arc::clone(&provider))
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
-        .map_err(|e| CoreError::Crypto(format!("wss tls config failed: {e}")))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(WsTlsVerifier {
-            expected: expected_peer,
-            provider,
-        }))
-        .with_no_client_auth();
-    let host_only = host_header.split(':').next().unwrap_or("wire-mesh.invalid");
-    let server_name = ServerName::try_from(host_only.to_owned())
-        .or_else(|_| ServerName::try_from("wire-mesh.invalid"))
-        .map_err(|e| CoreError::Transport(format!("invalid server name: {e}")))?;
+        .map_err(|e| CoreError::Crypto(format!("wss tls config failed: {e}")))?;
+    let config = if expected_peer.is_some() || danger_accept_invalid_certs {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(WsTlsVerifier {
+                expected: expected_peer,
+                provider,
+            }))
+            .with_no_client_auth()
+    } else {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        builder
+            .with_root_certificates(root_store)
+            .with_no_client_auth()
+    };
+    let host_only = if let Some(rest) = host_header.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(host_header)
+    } else {
+        host_header.split(':').next().unwrap_or(host_header)
+    };
+    let server_name = if expected_peer.is_some() || danger_accept_invalid_certs {
+        ServerName::try_from(host_only.to_owned())
+            .or_else(|_| ServerName::try_from("wire-mesh.invalid"))
+    } else {
+        ServerName::try_from(host_only.to_owned())
+    }
+    .map_err(|e| CoreError::Transport(format!("invalid server name: {e}")))?;
     let tls_stream = TlsConnector::from(Arc::new(config))
         .connect(server_name, tcp)
         .await
@@ -912,7 +962,51 @@ mod tests {
     use super::*;
     use crate::domain::{HandlerRegistry, Session, SessionEvent};
     use tokio_stream::StreamExt;
-    use wire_mesh_wire::transport::PingFrame;
+    use wire_mesh_wire::transport::{PingFrame, PongFrame};
+
+    #[test]
+    fn parse_ws_url_handles_schemes_default_ports_and_paths() {
+        assert_eq!(
+            parse_ws_url("https://mesh.exadev.io").expect("https"),
+            ParsedWsUrl {
+                is_tls: true,
+                host_port: "mesh.exadev.io:443".to_owned(),
+                host_header: "mesh.exadev.io".to_owned(),
+                path: "/".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_ws_url("http://mesh.exadev.io/").expect("http"),
+            ParsedWsUrl {
+                is_tls: false,
+                host_port: "mesh.exadev.io:80".to_owned(),
+                host_header: "mesh.exadev.io".to_owned(),
+                path: "/".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_ws_url("wss://mesh.exadev.io/").expect("wss slash"),
+            ParsedWsUrl {
+                is_tls: true,
+                host_port: "mesh.exadev.io:443".to_owned(),
+                host_header: "mesh.exadev.io".to_owned(),
+                path: "/".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_ws_url("wss://mesh.exadev.io").expect("wss no slash"),
+            parse_ws_url("wss://mesh.exadev.io/").expect("wss slash")
+        );
+        assert_eq!(
+            parse_ws_url("ws://127.0.0.1:8787/relay").expect("ws explicit port"),
+            ParsedWsUrl {
+                is_tls: false,
+                host_port: "127.0.0.1:8787".to_owned(),
+                host_header: "127.0.0.1:8787".to_owned(),
+                path: "/relay".to_owned(),
+            }
+        );
+    }
 
     #[test]
     fn rfc6455_accept_matches_spec_example() {
@@ -1038,5 +1132,85 @@ mod tests {
             .await
             .expect("send");
         assert_eq!(server_frames.next().await, Some(Frame::Ping(PingFrame)));
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn wss_transport_rejects_unpinned_self_signed_cert() {
+        let server_id = TlsIdentity::generate_p256();
+        let server = WsTransport::new().with_tls_identity(server_id);
+        let client = WsTransport::new();
+
+        let (tx, _rx) = mpsc::unbounded_channel::<Box<dyn Connection>>();
+        let guard = server
+            .listen(
+                "127.0.0.1:0",
+                Arc::new(move |conn| {
+                    let _ = tx.send(conn);
+                }),
+            )
+            .await
+            .expect("listen");
+
+        let err = match client.connect(&format!("wss://{}", guard.address())).await {
+            Ok(_) => panic!("expected self-signed cert to fail WebPKI verification"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, CoreError::Transport(_)),
+            "unexpected error variant: {err:?}"
+        );
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn wss_transport_allows_self_signed_cert_with_danger_accept_invalid_certs() {
+        let server_id = TlsIdentity::generate_p256();
+        let expected_server = server_id.device_id().expect("server id");
+        let server = WsTransport::new().with_tls_identity(server_id);
+        let client = WsTransport::new().danger_accept_invalid_certs(true);
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Box<dyn Connection>>();
+        let guard = server
+            .listen(
+                "127.0.0.1:0",
+                Arc::new(move |conn| {
+                    let _ = tx.send(conn);
+                }),
+            )
+            .await
+            .expect("listen");
+
+        let client_conn = client
+            .connect(&format!("wss://{}", guard.address()))
+            .await
+            .expect("connect");
+        assert_eq!(client_conn.peer_device_id(), Some(expected_server));
+        let mut server_conn = rx.recv().await.expect("accepted");
+        let mut server_frames = server_conn.receive().expect("receive");
+
+        client_conn
+            .send(Frame::Ping(PingFrame))
+            .await
+            .expect("send");
+        assert_eq!(server_frames.next().await, Some(Frame::Ping(PingFrame)));
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    #[ignore = "requires internet access to mesh.exadev.io"]
+    async fn live_wss_mesh_exadev_io_ping_pong() {
+        let transport = WsTransport::new();
+        let mut conn = transport
+            .connect("wss://mesh.exadev.io/")
+            .await
+            .expect("connect to wss://mesh.exadev.io/");
+        let mut frames = conn.receive().expect("receive");
+        conn.send(Frame::Ping(PingFrame)).await.expect("send ping");
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(10), frames.next())
+            .await
+            .expect("timed out waiting for Pong from wss://mesh.exadev.io/");
+        assert_eq!(reply, Some(Frame::Pong(PongFrame)));
+        conn.close().await.expect("close");
     }
 }
