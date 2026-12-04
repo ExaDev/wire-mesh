@@ -172,6 +172,31 @@ impl core::fmt::Display for TokenRejection {
 
 impl std::error::Error for TokenRejection {}
 
+impl TokenRejection {
+    /// Returns the wire-level snake-case refusal code matching the TypeScript `TokenVerdictReason` values.
+    #[must_use]
+    pub fn reason_code(&self) -> &'static str {
+        match self {
+            TokenRejection::Malformed(_)
+            | TokenRejection::UnsupportedAlgorithm(_)
+            | TokenRejection::InvalidClaims(_) => "malformed",
+            TokenRejection::AuthorisationInvalid(_) => "authorisation_invalid",
+            TokenRejection::BadSignature => "bad_signature",
+            TokenRejection::IssuerMismatch => "wrong_issuer",
+            TokenRejection::Expired { .. } => "expired",
+            TokenRejection::NotYetValid { .. } => "not_yet_valid",
+            TokenRejection::ContentExpired { .. } => "content_expired",
+            TokenRejection::Revoked { .. } => "revoked",
+            TokenRejection::NotNarrowed(_) => "delegation_exceeds_parent",
+            TokenRejection::ChainCycle => "chain_cycle",
+            TokenRejection::ChainTooDeep => "chain_too_deep",
+            TokenRejection::ConditionsNotSatisfied { .. } => "conditions_not_satisfied",
+            TokenRejection::RevocationUnavailable(_) => "revocation_unavailable",
+            TokenRejection::BearerMismatch => "bearer_mismatch",
+        }
+    }
+}
+
 fn hex_prefix(bytes: &[u8]) -> String {
     let mut out = String::new();
     for byte in bytes.iter().take(8) {
