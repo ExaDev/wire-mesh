@@ -260,7 +260,7 @@ async fn run_scenario(scenario: &Scenario, wires: &HashMap<String, Vec<u8>>) -> 
                 }
             }
         }
-        let held = snapshot(&storage).await.map_err(&at)?;
+        let held = snapshot(&storage).await.map_err(at)?;
         if held != step.store {
             return Err(at(format!(
                 "expected the store {:?}, got {:?}",
