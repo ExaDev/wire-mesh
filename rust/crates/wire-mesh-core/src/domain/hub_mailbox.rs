@@ -132,13 +132,11 @@ impl HubMailbox {
             Frame::DataEntries(entries) => {
                 self.handle_entries(sender, entries, &mut on_refused).await
             }
-            Frame::DataRequest(request) => handle_data_request(
-                self.storage.as_ref(),
-                request,
-                self.limits.read_batch,
-            )
-            .await
-            .map(|opt| opt.map(Frame::DataEntries)),
+            Frame::DataRequest(request) => {
+                handle_data_request(self.storage.as_ref(), request, self.limits.read_batch)
+                    .await
+                    .map(|opt| opt.map(Frame::DataEntries))
+            }
             _ => Ok(None),
         }
     }

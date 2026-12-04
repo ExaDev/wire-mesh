@@ -24,9 +24,9 @@ use crate::adapters::tcp_transport::parse_host_port;
 use crate::ports::{Connection, CoreError, ListenGuard, OnConnection, Transport};
 
 #[cfg(feature = "tls")]
-use crate::adapters::tls_transport::{extract_spki_public_key_bytes, TlsIdentity};
-#[cfg(feature = "tls")]
 use crate::adapters::node_identity::derive_device_id_from_public_key;
+#[cfg(feature = "tls")]
+use crate::adapters::tls_transport::{extract_spki_public_key_bytes, TlsIdentity};
 
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -323,10 +323,7 @@ async fn connect_tls_for_ws(
             provider,
         }))
         .with_no_client_auth();
-    let host_only = host_header
-        .split(':')
-        .next()
-        .unwrap_or("wire-mesh.invalid");
+    let host_only = host_header.split(':').next().unwrap_or("wire-mesh.invalid");
     let server_name = ServerName::try_from(host_only.to_owned())
         .or_else(|_| ServerName::try_from("wire-mesh.invalid"))
         .map_err(|e| CoreError::Transport(format!("invalid server name: {e}")))?;
@@ -441,7 +438,9 @@ async fn server_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let mut lines = req.lines();
     let request_line = lines.next().unwrap_or("");
     if !request_line.starts_with("GET ") {
-        return Err(CoreError::Transport("expected GET upgrade request".to_owned()));
+        return Err(CoreError::Transport(
+            "expected GET upgrade request".to_owned(),
+        ));
     }
     let mut ws_key: Option<String> = None;
     for line in lines {
@@ -759,7 +758,9 @@ async fn read_ws_frame<R: AsyncRead + Unpin>(
     let masked = (hdr[1] & 0x80) != 0;
     // RFC 6455 §5.1: client->server frames MUST be masked; server->client MUST NOT be masked.
     if expect_server_side_unmasked && masked {
-        return Err(CoreError::Transport("server sent masked ws frame".to_owned()));
+        return Err(CoreError::Transport(
+            "server sent masked ws frame".to_owned(),
+        ));
     }
     if !expect_server_side_unmasked && !masked {
         return Err(CoreError::Transport(
@@ -823,7 +824,13 @@ fn compute_ws_accept(client_key: &str) -> String {
 /// Minimal RFC 3174 SHA-1 used exclusively for RFC 6455's `Sec-WebSocket-Accept`
 /// handshake header (never for cryptographic security).
 fn sha1_digest(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut padded = data.to_vec();
     padded.push(0x80);
@@ -837,7 +844,8 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
         let mut w = [0u32; 80];
         for (i, word) in w[..16].iter_mut().enumerate() {
             let off = i * 4;
-            *word = u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+            *word =
+                u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -934,14 +942,20 @@ mod tests {
             .expect("connect");
         let server_conn = rx.recv().await.expect("accepted");
 
-        let (sa, mut ea) =
-            Session::accept(client_conn, ["core/management".to_owned()], HandlerRegistry::new())
-                .await
-                .expect("sa");
-        let (sb, mut eb) =
-            Session::accept(server_conn, ["core/management".to_owned()], HandlerRegistry::new())
-                .await
-                .expect("sb");
+        let (sa, mut ea) = Session::accept(
+            client_conn,
+            ["core/management".to_owned()],
+            HandlerRegistry::new(),
+        )
+        .await
+        .expect("sa");
+        let (sb, mut eb) = Session::accept(
+            server_conn,
+            ["core/management".to_owned()],
+            HandlerRegistry::new(),
+        )
+        .await
+        .expect("sb");
 
         assert!(matches!(
             ea.recv().await,

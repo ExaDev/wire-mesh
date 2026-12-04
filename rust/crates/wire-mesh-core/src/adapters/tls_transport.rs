@@ -728,9 +728,10 @@ mod tests {
             .expect("listen2");
         let c2 = client.connect(&guard2.address()).await.expect("connect2");
         let s2 = rx2.recv().await.expect("accepted2");
-        let (sa, mut ea) = Session::accept(c2, ["core/management".to_owned()], HandlerRegistry::new())
-            .await
-            .expect("session a");
+        let (sa, mut ea) =
+            Session::accept(c2, ["core/management".to_owned()], HandlerRegistry::new())
+                .await
+                .expect("session a");
         let (sb, _eb) = Session::accept(s2, ["core/management".to_owned()], HandlerRegistry::new())
             .await
             .expect("session b");
