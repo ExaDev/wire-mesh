@@ -339,7 +339,7 @@ jobs:
       - name: Prove the policy rejects what it should
         run: just rust-deny-selftest
 
-  # The crates published to crates.io, packaged and verified as crates.io would receive them, without uploading anything: each one's version is checked against the workspace version and sibling path requirements, the files each would ship are listed, and the publish dry run packages them together in dependency order and builds each from its own package against the others (a crate crates.io does not hold yet resolves from that set). A version crates.io already holds is a warning in a dry run, so this passes between releases too. scripts/crate-versions.py names the crates, so a crate that becomes publishable is covered without an edit here.
+  # The crates published to crates.io, packaged and verified as crates.io would receive them, without uploading anything: each one's version is checked against the workspace version and sibling path requirements, the files each would ship are listed, and the publish dry run packages them together in dependency order and builds each from its own package against the others (a crate crates.io does not hold yet resolves from that set). A version crates.io already holds is a warning in a dry run, so this passes between releases too. Publishable crates are discovered dynamically from cargo metadata (where publish is unset or non-empty), so a crate that becomes publishable is covered without an edit here.
   crates:
     name: Crates publish dry run
     runs-on: ubuntu-latest
@@ -356,21 +356,107 @@ jobs:
           workspaces: rust
 
       - name: Check every published crate matches the workspace version
-        run: python3 -I scripts/crate-versions.py check
+        id: published
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          workspace_version=$(awk '
+            /^[[:space:]]*#/ { next }
+            /^\[/ { in_sec = ($0 ~ /^\[workspace\.package\][[:space:]]*(#.*)?$/); next }
+            in_sec && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"/ {
+              sub(/^[^"]*"/, "")
+              sub(/".*/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)
+          if [ -z "$workspace_version" ]; then
+            echo "::error::rust/Cargo.toml does not set [workspace.package].version" >&2
+            exit 1
+          fi
+
+          metadata=$(cargo metadata --locked --no-deps --format-version 1)
+
+          problems=$(jq -r --arg expected "$workspace_version" '
+            [ .packages[] | select(.publish == null or (.publish | length) > 0) ] as $pub
+            | ($pub | map(.name)) as $pub_names
+            | (.packages | map(.name)) as $all_ws
+            | (
+                if ($pub | length) == 0 then
+                  "the workspace publishes no crate"
+                else empty end
+              ),
+              (
+                $pub[] as $pkg
+                | (
+                    if $pkg.version != $expected then
+                      "\($pkg.name): version \($pkg.version), expected \($expected) from [workspace.package].version"
+                    else empty end
+                  ),
+                  (
+                    $pkg.dependencies[]
+                    | select(.path != null)
+                    | .name as $dep
+                    | if ($pub_names | index($dep)) != null then
+                        if (.req != "^\($expected)" and .req != "=\($expected)" and .req != $expected) then
+                          "\($pkg.name) requires \($dep) at \(.req), expected ^\($expected), =\($expected) or \($expected)"
+                        else empty end
+                      elif .kind != "dev" then
+                        if ($all_ws | index($dep)) != null then
+                          "\($pkg.name): depends on unpublished workspace crate \($dep)"
+                        else
+                          "\($pkg.name): depends on non-workspace path crate \($dep)"
+                        end
+                      else empty end
+                  )
+              )
+          ' <<<"$metadata")
+
+          if [ -n "$problems" ]; then
+            printf '%s\n' "$problems" >&2
+            exit 1
+          fi
+
+          crates=$(jq -r '
+            def topo($deps):
+              def step($rem; $done; $out):
+                if ($rem | length) == 0 then $out
+                else
+                  ([$rem[] | select(($deps[.] - $done) | length == 0)] | sort) as $ready
+                  | if ($ready | length) == 0 then
+                      error("cycle detected across publishable workspace crate dependencies")
+                    else
+                      step($rem - $ready; $done + $ready; $out + $ready)
+                    end
+                end;
+              step(($deps | keys); []; []);
+            [ .packages[] | select(.publish == null or (.publish | length) > 0) ] as $pub
+            | ($pub | map(.name)) as $pub_names
+            | ($pub | map({
+                key: .name,
+                value: ([ .dependencies[] | select(.path != null and .kind != "dev" and (.name as $d | $pub_names | index($d) != null)) | .name ] | unique)
+              }) | from_entries) as $deps
+            | [ topo($deps)[] | "-p \(.)" ] | join(" ")
+          ' <<<"$metadata")
+
+          echo "Workspace version $workspace_version verified across publishable crates: $crates"
+          echo "crates=$crates" >> "$GITHUB_OUTPUT"
 
       - name: List the files each crate is published with
+        working-directory: rust
+        env:
+          CRATES: ${{ steps.published.outputs.crates }}
         run: |
-          # Captured first: `-e` sees a failure of the command in an assignment, never one inside a process substitution.
-          published=$(python3 -I scripts/crate-versions.py published)
-          mapfile -t crates <<< "$published"
-          (cd rust && cargo package --locked --list "${crates[@]}")
+          read -r -a crates <<< "$CRATES"
+          cargo package --locked --list "${crates[@]}"
 
       - name: Package and verify every crate, in dependency order, without uploading
+        working-directory: rust
+        env:
+          CRATES: ${{ steps.published.outputs.crates }}
         run: |
-          # Captured first: `-e` sees a failure of the command in an assignment, never one inside a process substitution.
-          published=$(python3 -I scripts/crate-versions.py published)
-          mapfile -t crates <<< "$published"
-          (cd rust && cargo publish --locked --dry-run "${crates[@]}")
+          read -r -a crates <<< "$CRATES"
+          cargo publish --locked --dry-run "${crates[@]}"
 
   required-checks:
     name: Required Checks
@@ -555,9 +641,86 @@ jobs:
 
       - name: List the crates crates.io does not hold at their version
         id: unpublished
+        working-directory: rust
         run: |
-          unpublished=$(python3 -I scripts/crate-versions.py unpublished)
-          echo "crates=${unpublished//$'\n'/ }" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          metadata=$(cargo metadata --locked --no-deps --format-version 1)
+
+          crates_pairs=$(jq -r '
+            def topo($deps):
+              def step($rem; $done; $out):
+                if ($rem | length) == 0 then $out
+                else
+                  ([$rem[] | select(($deps[.] - $done) | length == 0)] | sort) as $ready
+                  | if ($ready | length) == 0 then
+                      error("cycle detected across publishable workspace crate dependencies")
+                    else
+                      step($rem - $ready; $done + $ready; $out + $ready)
+                    end
+                end;
+              step(($deps | keys); []; []);
+            [ .packages[] | select(.publish == null or (.publish | length) > 0) ] as $pub
+            | ($pub | map(.name)) as $pub_names
+            | ($pub | map({ key: .name, value: .version }) | from_entries) as $versions
+            | ($pub | map({
+                key: .name,
+                value: ([ .dependencies[] | select(.path != null and .kind != "dev" and (.name as $d | $pub_names | index($d) != null)) | .name ] | unique)
+              }) | from_entries) as $deps
+            | topo($deps)[]
+            | "\(.),\($versions[.])"
+          ' <<<"$metadata")
+
+          if [ -z "$crates_pairs" ]; then
+            echo "::error::No publishable crates found in rust/Cargo.toml workspace" >&2
+            exit 1
+          fi
+
+          declare -a to_publish=()
+          declare -a never_published=()
+          body_file=$(mktemp)
+          trap 'rm -f "$body_file"' EXIT
+
+          while IFS=, read -r name version; do
+            [ -n "$name" ] || continue
+            lower=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
+            case "${#lower}" in
+              1|2) index_path="${#lower}/$lower" ;;
+              3)   index_path="3/${lower:0:1}/$lower" ;;
+              *)   index_path="${lower:0:2}/${lower:2:2}/$lower" ;;
+            esac
+
+            status=$(curl -sS -w '%{http_code}' -o "$body_file" \
+              -A 'wire-mesh-release (https://github.com/ExaDev/wire-mesh)' \
+              "https://index.crates.io/$index_path")
+
+            if [ "$status" = "404" ]; then
+              never_published+=("$name")
+              continue
+            fi
+            if [ "$status" != "200" ]; then
+              echo "::error::crates.io sparse index returned HTTP $status for $name (https://index.crates.io/$index_path)" >&2
+              exit 1
+            fi
+
+            if jq -s -e --arg v "$version" 'any(.[]; .vers == $v)' "$body_file" >/dev/null; then
+              echo "$name $version is already on crates.io; skipping"
+            else
+              rc=$?
+              if [ "$rc" -ne 1 ]; then
+                echo "::error::Failed to parse crates.io index response for $name" >&2
+                exit "$rc"
+              fi
+              echo "$name $version is not yet on crates.io; queueing"
+              to_publish+=("-p" "$name")
+            fi
+          done <<<"$crates_pairs"
+
+          if [ "${#never_published[@]}" -gt 0 ]; then
+            echo "::error::crates.io has never held ${never_published[*]}. Trusted publishing requires crates that already exist (or pending publishers) on crates.io, so publish each crate's initial release with an API token (or register a pending publisher) and configure its trusted publisher for this repository before running this job." >&2
+            exit 1
+          fi
+
+          echo "crates=${to_publish[*]-}" >> "$GITHUB_OUTPUT"
 
       - name: Exchange the OIDC token for a crates.io publish token
         if: steps.unpublished.outputs.crates != ''
