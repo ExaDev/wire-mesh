@@ -1,0 +1,163 @@
+//! Shared 4-byte big-endian length-prefixed CBOR framing used by both the
+//! TCP and mutual-TLS transport adapters.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use futures_core::Stream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
+use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_wire::{decode_frame, encode_frame, Frame};
+
+use crate::ports::{Connection, CoreError};
+
+/// Receive-side and send-side frame-size cap: 16 MiB. The wire contract sets no
+/// bound; a deployment wanting a different cap swaps adapters or layers its
+/// own policy.
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// A live full-duplex framed connection over any split async byte stream.
+pub(crate) struct FramedConnection {
+    inbound: Option<mpsc::Receiver<Frame>>,
+    outbound: Option<mpsc::Sender<Vec<u8>>>,
+    closed: Arc<AtomicBool>,
+    reader_abort: AbortHandle,
+    peer_device_id: Option<DeviceId>,
+}
+
+impl FramedConnection {
+    pub(crate) fn from_split<R, W>(
+        mut reader: R,
+        mut writer: W,
+        peer_device_id: Option<DeviceId>,
+        label: &'static str,
+    ) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Frame>(64);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(64);
+        let closed = Arc::new(AtomicBool::new(false));
+
+        tokio::spawn(async move {
+            while let Some(frame_bytes) = outbound_rx.recv().await {
+                let prefix = (frame_bytes.len() as u32).to_be_bytes();
+                if writer.write_all(&prefix).await.is_err()
+                    || writer.write_all(&frame_bytes).await.is_err()
+                    || writer.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+            let _ = writer.shutdown().await;
+        });
+
+        let reader_closed = Arc::clone(&closed);
+        let reader_task = tokio::spawn(async move {
+            loop {
+                let mut prefix = [0u8; 4];
+                if reader.read_exact(&mut prefix).await.is_err() {
+                    break;
+                }
+                let len = u32::from_be_bytes(prefix) as usize;
+                if len > MAX_FRAME_BYTES {
+                    break;
+                }
+                let mut buf = vec![0u8; len];
+                if reader.read_exact(&mut buf).await.is_err() {
+                    break;
+                }
+                let frame = match decode_frame(&buf) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        eprintln!(
+                            "{label} connection dropped after undecodable frame body: {error}"
+                        );
+                        break;
+                    }
+                };
+                if inbound_tx.send(frame).await.is_err() {
+                    break;
+                }
+                if reader_closed.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        });
+
+        FramedConnection {
+            inbound: Some(inbound_rx),
+            outbound: Some(outbound_tx),
+            closed,
+            reader_abort: reader_task.abort_handle(),
+            peer_device_id,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Connection for FramedConnection {
+    async fn send(&self, frame: Frame) -> Result<(), CoreError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(CoreError::Transport("connection is closed".to_owned()));
+        }
+        let outbound = self
+            .outbound
+            .as_ref()
+            .ok_or_else(|| CoreError::Transport("connection is closed".to_owned()))?;
+        let bytes = encode_frame(&frame);
+        if bytes.len() > MAX_FRAME_BYTES {
+            return Err(CoreError::Transport(format!(
+                "encoded frame is {} bytes, above the {}-byte send cap",
+                bytes.len(),
+                MAX_FRAME_BYTES
+            )));
+        }
+        outbound
+            .send(bytes)
+            .await
+            .map_err(|_| CoreError::Transport("connection writer is gone".to_owned()))
+    }
+
+    fn receive(&mut self) -> Result<Pin<Box<dyn Stream<Item = Frame> + Send>>, CoreError> {
+        match self.inbound.take() {
+            Some(rx) => Ok(Box::pin(OwnedRecvStream { rx })),
+            None => Err(CoreError::Transport(
+                "the inbound frame stream was already taken by an earlier receive()".to_owned(),
+            )),
+        }
+    }
+
+    async fn close(&mut self) -> Result<(), CoreError> {
+        if self.closed.swap(true, Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.outbound = None;
+        self.reader_abort.abort();
+        Ok(())
+    }
+
+    fn peer_device_id(&self) -> Option<DeviceId> {
+        self.peer_device_id
+    }
+}
+
+struct OwnedRecvStream {
+    rx: mpsc::Receiver<Frame>,
+}
+
+impl Stream for OwnedRecvStream {
+    type Item = Frame;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Frame>> {
+        let this = self.get_mut();
+        let mut fut = std::pin::pin!(this.rx.recv());
+        fut.as_mut().poll(cx)
+    }
+}

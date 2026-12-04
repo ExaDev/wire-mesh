@@ -1,0 +1,763 @@
+//! Mutual-TLS transport adapter (wire-mesh#386), mirroring TypeScript's
+//! `createTlsTransport`: 4-byte length-prefixed CBOR framing over TLS where
+//! each side presents its caller-supplied certificate and the peer's
+//! `DeviceId` is derived from `SHA-256` of the raw public key bytes inside the
+//! certificate's `SubjectPublicKeyInfo`.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{DerSignature, SigningKey as P256SigningKey};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, DistinguishedName, Error as RustlsError, ServerConfig,
+    SignatureScheme,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::AbortHandle;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use wire_mesh_wire::identity::DeviceId;
+use zeroize::Zeroize;
+
+use crate::adapters::framing::FramedConnection;
+use crate::adapters::node_identity::derive_device_id_from_public_key;
+use crate::adapters::tcp_transport::parse_host_port;
+use crate::ports::{Connection, CoreError, ListenGuard, OnConnection, Transport};
+
+const ACCEPT_ERROR_LIMIT: u32 = 32;
+const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Caller-supplied TLS certificate and private key in DER format.
+/// `TlsTransport` never generates or rotates keys on its own; callers that
+/// persist an identity across restarts keep serving the exact same bytes.
+#[derive(Clone)]
+pub struct TlsIdentity {
+    pub cert_der: Vec<u8>,
+    pub key_pkcs8_der: Vec<u8>,
+}
+
+impl std::fmt::Debug for TlsIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsIdentity")
+            .field("cert_der_len", &self.cert_der.len())
+            .field("key_pkcs8_der", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for TlsIdentity {
+    fn drop(&mut self) {
+        self.key_pkcs8_der.zeroize();
+    }
+}
+
+impl TlsIdentity {
+    /// Generates a fresh self-signed ECDSA P-256 TLS identity in memory.
+    #[must_use]
+    pub fn generate_p256() -> Self {
+        let mut raw = [0u8; 32];
+        loop {
+            OsRng.fill_bytes(&mut raw);
+            if let Ok(id) = Self::from_p256_secret(&raw) {
+                raw.zeroize();
+                return id;
+            }
+        }
+    }
+
+    /// Builds a deterministic self-signed ECDSA P-256 TLS identity from a
+    /// 32-byte secret scalar so callers can persist the 32-byte key or the
+    /// resulting DER bytes across restarts.
+    pub fn from_p256_secret(secret: &[u8]) -> Result<Self, CoreError> {
+        if secret.len() != 32 {
+            return Err(CoreError::Crypto(format!(
+                "a P-256 secret is 32 bytes, not {}",
+                secret.len()
+            )));
+        }
+        let key = p256::SecretKey::from_slice(secret)
+            .map_err(|e| CoreError::Crypto(format!("invalid P-256 secret: {e}")))?;
+        let signing = P256SigningKey::from(&key);
+        let pubkey_sec1 = signing.verifying_key().to_sec1_point(false);
+        let pubkey_bytes = pubkey_sec1.as_bytes();
+
+        let key_pkcs8_der = encode_p256_pkcs8(secret, pubkey_bytes);
+        let cert_der = encode_self_signed_p256_cert(&signing, pubkey_bytes);
+        Ok(Self {
+            cert_der,
+            key_pkcs8_der,
+        })
+    }
+
+    /// Parses PEM-encoded certificate and PKCS#8 private key blocks (such as
+    /// those consumed by TypeScript's `createTlsTransport`).
+    pub fn from_pem(cert_pem: &str, key_pem: &str) -> Result<Self, CoreError> {
+        let cert_der = decode_first_pem_block(cert_pem, "CERTIFICATE")?;
+        let key_pkcs8_der = decode_first_pem_block(key_pem, "PRIVATE KEY")?;
+        Ok(Self {
+            cert_der,
+            key_pkcs8_der,
+        })
+    }
+
+    /// Derives the `DeviceId` (`SHA-256` of the raw SPKI public key) carried
+    /// by this identity's certificate.
+    pub fn device_id(&self) -> Result<DeviceId, CoreError> {
+        let pubkey = extract_spki_public_key_bytes(&self.cert_der)?;
+        Ok(derive_device_id_from_public_key(&pubkey))
+    }
+}
+
+/// Transport adapter establishing mutually-authenticated TLS connections
+/// with 4-byte length-prefixed CBOR framing.
+#[derive(Clone)]
+pub struct TlsTransport {
+    identity: TlsIdentity,
+    require_client_cert: bool,
+    expected_server_peer: Option<DeviceId>,
+    provider: Arc<CryptoProvider>,
+}
+
+/// Returns the `ring` crypto provider without pulling in C/CMake post-quantum dependencies.
+#[allow(deprecated)]
+pub(crate) fn ring_crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+impl TlsTransport {
+    /// Creates a `TlsTransport` serving and presenting `identity`. By default
+    /// matches `createTlsTransport`: requests a client certificate on `listen`
+    /// and authenticates it when present, leaving `peer_device_id()` as
+    /// `None` if an unauthenticated client connected without a cert.
+    #[must_use]
+    pub fn new(identity: TlsIdentity) -> Self {
+        Self {
+            identity,
+            require_client_cert: false,
+            expected_server_peer: None,
+            provider: ring_crypto_provider(),
+        }
+    }
+
+    /// Require inbound connections to present a client certificate (failing the
+    /// TLS handshake if none is presented).
+    #[must_use]
+    pub fn require_client_cert(mut self, require: bool) -> Self {
+        self.require_client_cert = require;
+        self
+    }
+
+    /// Pin outbound connections to a specific expected remote `DeviceId`.
+    #[must_use]
+    pub fn with_expected_server_peer(mut self, peer: Option<DeviceId>) -> Self {
+        self.expected_server_peer = peer;
+        self
+    }
+
+    fn client_config(&self) -> Result<ClientConfig, CoreError> {
+        let cert = CertificateDer::from(self.identity.cert_der.clone());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            self.identity.key_pkcs8_der.clone(),
+        ));
+        let verifier = Arc::new(PinningServerVerifier {
+            expected_peer: self.expected_server_peer,
+            provider: Arc::clone(&self.provider),
+        });
+        ClientConfig::builder_with_provider(Arc::clone(&self.provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| CoreError::Crypto(format!("tls protocol config failed: {e}")))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(vec![cert], key)
+            .map_err(|e| CoreError::Crypto(format!("invalid client TLS identity: {e}")))
+    }
+
+    fn server_config(&self) -> Result<ServerConfig, CoreError> {
+        let cert = CertificateDer::from(self.identity.cert_der.clone());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            self.identity.key_pkcs8_der.clone(),
+        ));
+        let verifier = Arc::new(PeerAuthClientVerifier {
+            require_client_cert: self.require_client_cert,
+            provider: Arc::clone(&self.provider),
+        });
+        ServerConfig::builder_with_provider(Arc::clone(&self.provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| CoreError::Crypto(format!("tls protocol config failed: {e}")))?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![cert], key)
+            .map_err(|e| CoreError::Crypto(format!("invalid server TLS identity: {e}")))
+    }
+}
+
+#[async_trait::async_trait]
+impl Transport for TlsTransport {
+    async fn connect(&self, address: &str) -> Result<Box<dyn Connection>, CoreError> {
+        let addr = parse_host_port(address, "tls://")?;
+        let config = Arc::new(self.client_config()?);
+        let connector = TlsConnector::from(config);
+        let stream = TcpStream::connect(addr)
+            .await
+            .map_err(|e| CoreError::Transport(format!("connect to {addr} failed: {e}")))?;
+        let server_name = ServerName::try_from("wire-mesh.invalid")
+            .map_err(|e| CoreError::Transport(format!("invalid TLS server name: {e}")))?;
+        let tls_stream = connector
+            .connect(server_name, stream)
+            .await
+            .map_err(|e| CoreError::Transport(format!("TLS handshake with {addr} failed: {e}")))?;
+        let peer_device_id = tls_stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|cert| derive_peer_device_id(cert.as_ref()))
+            .transpose()?;
+        let (read_half, write_half) = tokio::io::split(tls_stream);
+        Ok(Box::new(FramedConnection::from_split(
+            read_half,
+            write_half,
+            peer_device_id,
+            "tls",
+        )))
+    }
+
+    async fn listen(
+        &self,
+        address: &str,
+        on_connection: OnConnection,
+    ) -> Result<Box<dyn ListenGuard>, CoreError> {
+        let addr = parse_host_port(address, "tls://")?;
+        let config = Arc::new(self.server_config()?);
+        let acceptor = TlsAcceptor::from(config);
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|e| CoreError::Transport(format!("bind {addr} failed: {e}")))?;
+        let local = listener
+            .local_addr()
+            .map_err(|e| CoreError::Transport(format!("local_addr failed: {e}")))?;
+
+        let task = tokio::spawn(async move {
+            let mut consecutive_errors = 0u32;
+            loop {
+                let (stream, _peer) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(e) => {
+                        consecutive_errors += 1;
+                        if consecutive_errors >= ACCEPT_ERROR_LIMIT {
+                            eprintln!("tls accept failed {consecutive_errors} times in a row ({e}); listener stopping");
+                            return;
+                        }
+                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                        continue;
+                    }
+                };
+                consecutive_errors = 0;
+                let acceptor = acceptor.clone();
+                let on_connection = Arc::clone(&on_connection);
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let peer_device_id = tls_stream
+                        .get_ref()
+                        .1
+                        .peer_certificates()
+                        .and_then(|certs| certs.first())
+                        .and_then(|cert| derive_peer_device_id(cert.as_ref()).ok());
+                    let (read_half, write_half) = tokio::io::split(tls_stream);
+                    on_connection(Box::new(FramedConnection::from_split(
+                        read_half,
+                        write_half,
+                        peer_device_id,
+                        "tls",
+                    )));
+                });
+            }
+        });
+
+        Ok(Box::new(TlsListenGuard {
+            local,
+            abort: task.abort_handle(),
+        }))
+    }
+}
+
+pub struct TlsListenGuard {
+    local: SocketAddr,
+    abort: AbortHandle,
+}
+
+impl ListenGuard for TlsListenGuard {
+    fn address(&self) -> String {
+        self.local.to_string()
+    }
+}
+
+impl Drop for TlsListenGuard {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+#[derive(Debug)]
+struct PinningServerVerifier {
+    expected_peer: Option<DeviceId>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for PinningServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        let actual = derive_peer_device_id(end_entity.as_ref())
+            .map_err(|e| RustlsError::General(e.to_string()))?;
+        if let Some(expected) = self.expected_peer {
+            if actual != expected {
+                return Err(RustlsError::General(
+                    "server TLS certificate public key does not match expected device-id"
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[derive(Debug)]
+struct PeerAuthClientVerifier {
+    require_client_cert: bool,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ClientCertVerifier for PeerAuthClientVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.require_client_cert
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, RustlsError> {
+        let _ = derive_peer_device_id(end_entity.as_ref())
+            .map_err(|e| RustlsError::General(e.to_string()))?;
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn derive_peer_device_id(cert_der: &[u8]) -> Result<DeviceId, CoreError> {
+    let raw_pubkey = extract_spki_public_key_bytes(cert_der)?;
+    Ok(derive_device_id_from_public_key(&raw_pubkey))
+}
+
+/// Walks an X.509 DER certificate to its `SubjectPublicKeyInfo` BIT STRING
+/// and returns the raw public key bytes (e.g. 65-byte SEC1 uncompressed P-256
+/// point or 32-byte Ed25519 key), matching Node's `cert.pubkey`.
+pub fn extract_spki_public_key_bytes(cert_der: &[u8]) -> Result<Vec<u8>, CoreError> {
+    let cert_body = expect_tag(cert_der, 0x30)?.0;
+    let (tbs_body, _rest) = expect_tag(cert_body, 0x30)?;
+    let mut cursor = tbs_body;
+
+    // Optional explicit [0] version
+    if cursor.first() == Some(&0xa0) {
+        let (_ver, rest) = read_tlv(cursor)?;
+        cursor = rest;
+    }
+    // serialNumber, signature, issuer, validity, subject (5 mandatory elements)
+    for _ in 0..5 {
+        let (_elem, rest) = read_tlv(cursor)?;
+        cursor = rest;
+    }
+    // subjectPublicKeyInfo SEQUENCE
+    let (spki_body, _rest) = expect_tag(cursor, 0x30)?;
+    // algorithm AlgorithmIdentifier
+    let (_alg, spki_rest) = read_tlv(spki_body)?;
+    // subjectPublicKey BIT STRING
+    let (bit_string, _trailing) = expect_tag(spki_rest, 0x03)?;
+    if bit_string.is_empty() || bit_string[0] != 0 {
+        return Err(CoreError::Crypto(
+            "X.509 SubjectPublicKeyInfo BIT STRING has non-zero unused bits".to_owned(),
+        ));
+    }
+    Ok(bit_string[1..].to_vec())
+}
+
+fn read_tlv(input: &[u8]) -> Result<(&[u8], &[u8]), CoreError> {
+    if input.len() < 2 {
+        return Err(CoreError::Crypto("truncated DER TLV".to_owned()));
+    }
+    let len_byte = input[1];
+    let (len, header_len) = if len_byte < 0x80 {
+        (usize::from(len_byte), 2)
+    } else {
+        let count = usize::from(len_byte & 0x7f);
+        if count == 0 || count > 4 || input.len() < 2 + count {
+            return Err(CoreError::Crypto("invalid DER length".to_owned()));
+        }
+        let mut len = 0usize;
+        for &b in &input[2..2 + count] {
+            len = (len << 8) | usize::from(b);
+        }
+        (len, 2 + count)
+    };
+    let end = header_len
+        .checked_add(len)
+        .ok_or_else(|| CoreError::Crypto("DER length overflow".to_owned()))?;
+    if input.len() < end {
+        return Err(CoreError::Crypto("truncated DER value".to_owned()));
+    }
+    Ok((&input[header_len..end], &input[end..]))
+}
+
+fn expect_tag(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8]), CoreError> {
+    let first = input
+        .first()
+        .copied()
+        .ok_or_else(|| CoreError::Crypto("empty DER input".to_owned()))?;
+    if first != expected_tag {
+        return Err(CoreError::Crypto(format!(
+            "unexpected DER tag 0x{first:02x}, expected 0x{expected_tag:02x}"
+        )));
+    }
+    read_tlv(input)
+}
+
+fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.push(tag);
+    let len = body.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xff {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push((len & 0xff) as u8);
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn der_seq(parts: &[&[u8]]) -> Vec<u8> {
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    let mut body = Vec::with_capacity(total);
+    for p in parts {
+        body.extend_from_slice(p);
+    }
+    der_tlv(0x30, &body)
+}
+
+fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(1 + bytes.len());
+    body.push(0x00);
+    body.extend_from_slice(bytes);
+    der_tlv(0x03, &body)
+}
+
+fn encode_p256_pkcs8(secret: &[u8], pubkey_sec1: &[u8]) -> Vec<u8> {
+    // OID 1.2.840.10045.2.1 (ecPublicKey) and 1.2.840.10045.3.1.7 (prime256v1)
+    let ec_alg = der_seq(&[
+        &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01],
+        &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07],
+    ]);
+    let ec_priv_key = der_seq(&[
+        &[0x02, 0x01, 0x01],
+        &der_tlv(0x04, secret),
+        &der_tlv(0xa1, &der_bit_string(pubkey_sec1)),
+    ]);
+    der_seq(&[&[0x02, 0x01, 0x00], &ec_alg, &der_tlv(0x04, &ec_priv_key)])
+}
+
+fn encode_self_signed_p256_cert(signing: &P256SigningKey, pubkey_sec1: &[u8]) -> Vec<u8> {
+    // OID 1.2.840.10045.4.3.2 (ecdsa-with-SHA256)
+    let sig_alg = der_seq(&[&[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]]);
+    // CN=wire-mesh
+    let cn_attr = der_seq(&[
+        &[0x06, 0x03, 0x55, 0x04, 0x03],
+        &der_tlv(0x0c, b"wire-mesh"),
+    ]);
+    let rdn = der_tlv(0x31, &cn_attr);
+    let name = der_seq(&[&rdn]);
+    // GeneralizedTime 1970-01-01 to 2099-12-31
+    let validity = der_seq(&[
+        &der_tlv(0x18, b"19700101000000Z"),
+        &der_tlv(0x18, b"20991231235959Z"),
+    ]);
+    let spki = der_seq(&[
+        &der_seq(&[
+            &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01],
+            &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07],
+        ]),
+        &der_bit_string(pubkey_sec1),
+    ]);
+    // Derive a deterministic positive 8-byte serial from the public key bytes.
+    let dev = derive_device_id_from_public_key(pubkey_sec1);
+    let mut serial = dev.0[..8].to_vec();
+    serial[0] &= 0x7f;
+    if serial[0] == 0 {
+        serial[0] = 0x01;
+    }
+    let tbs = der_seq(&[
+        &der_tlv(0xa0, &[0x02, 0x01, 0x02]),
+        &der_tlv(0x02, &serial),
+        &sig_alg,
+        &name,
+        &validity,
+        &name,
+        &spki,
+    ]);
+    let signature: DerSignature = signing.sign(&tbs);
+    der_seq(&[&tbs, &sig_alg, &der_bit_string(signature.as_bytes())])
+}
+
+fn decode_first_pem_block(pem: &str, label: &str) -> Result<Vec<u8>, CoreError> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let Some(start) = pem.find(&begin) else {
+        return Err(CoreError::Crypto(format!("missing PEM header {begin}")));
+    };
+    let rest = &pem[start + begin.len()..];
+    let Some(stop) = rest.find(&end) else {
+        return Err(CoreError::Crypto(format!("missing PEM footer {end}")));
+    };
+    let b64: String = rest[..stop]
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    decode_base64(&b64)
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, CoreError> {
+    if !input.len().is_multiple_of(4) {
+        return Err(CoreError::Crypto("invalid base64 length".to_owned()));
+    }
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let bytes = input.as_bytes();
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for chunk in chunks {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                if i < 2 || (i == 2 && chunk[3] != b'=') {
+                    return Err(CoreError::Crypto("invalid base64 padding".to_owned()));
+                }
+                pad += 1;
+                vals[i] = 0;
+            } else if pad > 0 {
+                return Err(CoreError::Crypto("invalid base64 padding".to_owned()));
+            } else {
+                vals[i] = match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => return Err(CoreError::Crypto("invalid base64 character".to_owned())),
+                };
+            }
+        }
+        out.push((vals[0] << 2) | (vals[1] >> 4));
+        if pad < 2 {
+            out.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if pad == 0 {
+            out.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{HandlerRegistry, Session, SessionEvent};
+    use tokio::sync::mpsc;
+    use tokio_stream::StreamExt;
+    use wire_mesh_wire::transport::PingFrame;
+    use wire_mesh_wire::Frame;
+
+    #[test]
+    fn self_signed_p256_identity_derives_consistent_device_id() {
+        let secret = [0x42u8; 32];
+        let id1 = TlsIdentity::from_p256_secret(&secret).expect("id1");
+        let id2 = TlsIdentity::from_p256_secret(&secret).expect("id2");
+        assert_eq!(id1.cert_der, id2.cert_der);
+        let pubkey = extract_spki_public_key_bytes(&id1.cert_der).expect("spki");
+        assert_eq!(pubkey.len(), 65);
+        assert_eq!(pubkey[0], 0x04);
+        assert_eq!(
+            id1.device_id().expect("dev"),
+            derive_device_id_from_public_key(&pubkey)
+        );
+    }
+
+    #[tokio::test]
+    async fn mutual_tls_authenticates_both_device_ids_and_delivers_frames() {
+        let server_id = TlsIdentity::generate_p256();
+        let client_id = TlsIdentity::generate_p256();
+        let expected_server = server_id.device_id().expect("server id");
+        let expected_client = client_id.device_id().expect("client id");
+
+        let server = TlsTransport::new(server_id).require_client_cert(true);
+        let client = TlsTransport::new(client_id).with_expected_server_peer(Some(expected_server));
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Box<dyn Connection>>();
+        let guard = server
+            .listen(
+                "127.0.0.1:0",
+                Arc::new(move |conn| {
+                    let _ = tx.send(conn);
+                }),
+            )
+            .await
+            .expect("listen");
+
+        let client_conn = client.connect(&guard.address()).await.expect("connect");
+        let mut server_conn = rx.recv().await.expect("accepted");
+        assert_eq!(client_conn.peer_device_id(), Some(expected_server));
+        assert_eq!(server_conn.peer_device_id(), Some(expected_client));
+
+        client_conn
+            .send(Frame::Ping(PingFrame))
+            .await
+            .expect("send");
+        let mut server_stream = server_conn.receive().expect("receive");
+        assert_eq!(server_stream.next().await, Some(Frame::Ping(PingFrame)));
+
+        // Verify Session reads peer_device_id() from the mTLS connection.
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<Box<dyn Connection>>();
+        let guard2 = server
+            .listen(
+                "127.0.0.1:0",
+                Arc::new(move |conn| {
+                    let _ = tx2.send(conn);
+                }),
+            )
+            .await
+            .expect("listen2");
+        let c2 = client.connect(&guard2.address()).await.expect("connect2");
+        let s2 = rx2.recv().await.expect("accepted2");
+        let (sa, mut ea) = Session::accept(c2, ["core/management".to_owned()], HandlerRegistry::new())
+            .await
+            .expect("session a");
+        let (sb, _eb) = Session::accept(s2, ["core/management".to_owned()], HandlerRegistry::new())
+            .await
+            .expect("session b");
+        assert_eq!(sa.peer_device_id(), Some(expected_server));
+        assert_eq!(sb.peer_device_id(), Some(expected_client));
+        assert!(matches!(
+            ea.recv().await,
+            Some(SessionEvent::HandshakeNegotiated { .. })
+        ));
+        sa.close().await.expect("close a");
+        sb.close().await.expect("close b");
+    }
+
+    #[tokio::test]
+    async fn mismatched_expected_server_peer_is_rejected() {
+        let server_id = TlsIdentity::generate_p256();
+        let client_id = TlsIdentity::generate_p256();
+        let wrong_peer = DeviceId([0x99u8; 32]);
+
+        let server = TlsTransport::new(server_id);
+        let client = TlsTransport::new(client_id).with_expected_server_peer(Some(wrong_peer));
+
+        let guard = server
+            .listen("127.0.0.1:0", Arc::new(|_| {}))
+            .await
+            .expect("listen");
+        let err = client.connect(&guard.address()).await.err();
+        assert!(err.is_some(), "mismatched peer device-id must fail");
+    }
+}

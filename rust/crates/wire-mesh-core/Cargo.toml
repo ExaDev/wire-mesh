@@ -11,10 +11,16 @@ readme = "../README.md"
 
 [features]
 # "net" gates tcp_transport.rs's own tokio::net/mio dependency behind an opt-out feature, default-on so every existing native consumer is unaffected. A consumer that never needs TCP transport -- most concretely, wire-mesh-threshold-wasm, whose entire wasm32-unknown-unknown build target has no mio support at all -- depends on this crate with `default-features = false` to skip it, rather than pulling in a networking stack a WASM crypto binding has no use for.
-default = ["net", "fs"]
+default = ["net", "fs", "tls"]
 net = ["tokio/net", "tokio/io-util", "tokio/rt-multi-thread", "tokio/time"]
 # "fs" gates the filesystem storage adapter's tokio::fs dependency, default-on like "net": a wasm32 consumer has no filesystem and depends on this crate with `default-features = false`. The layout it implements (`domain::fs_layout`) is pure and always present.
 fs = ["tokio/fs"]
+# "tls" gates the mutual-TLS transport adapter (rustls + tokio-rustls) and is default-on on native targets; wasm32 consumers opt out with `default-features = false`.
+tls = ["net", "dep:rustls", "dep:tokio-rustls"]
+# "websocket" gates the RFC 6455 WebSocket transport adapter (optionally layered over TLS when "tls" is enabled).
+websocket = ["net"]
+# "lan-discovery" gates UDP multicast peer discovery on the local network segment.
+lan-discovery = ["net"]
 # Exposes `domain::secure_channel::begin_handshake_with`, which starts a handshake from a caller-chosen ephemeral key and nonce so conformance vectors can reproduce a handshake byte for byte. A fixed ephemeral key is a key-reuse hazard, so only the conformance binary enables this; the crate's own tests have it through `cfg(test)`.
 conformance = []
 
@@ -34,6 +40,8 @@ aes-gcm = { workspace = true }
 aes = { workspace = true }
 rand = { workspace = true }
 minicbor = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # wasm32-unknown-unknown has no operating system entropy source, so each getrandom this crate reaches needs its browser backend enabled by a crate in the graph, and enabling them here lets any wasm32 consumer of this crate build without repeating it. rand 0.8 draws from getrandom 0.2 ("js"). p256's ECDSA signing reaches getrandom 0.4 through crypto-bigint (rfc6979), which will not build on this target without "wasm_js"; nothing in the workspace draws randomness from that copy.

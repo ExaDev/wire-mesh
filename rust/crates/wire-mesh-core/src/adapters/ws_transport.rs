@@ -1,0 +1,1028 @@
+//! RFC 6455 WebSocket transport adapter (wire-mesh#388, wire-mesh#435):
+//! carries one canonical CBOR `Frame` per binary WebSocket message, matching
+//! `ts/packages/node` and `ts/packages/cloudflare-hub` (`ws://` and `wss://`).
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use futures_core::Stream;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
+use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_wire::{decode_frame, encode_frame, Frame};
+
+use crate::adapters::framing::MAX_FRAME_BYTES;
+use crate::adapters::tcp_transport::parse_host_port;
+use crate::ports::{Connection, CoreError, ListenGuard, OnConnection, Transport};
+
+#[cfg(feature = "tls")]
+use crate::adapters::tls_transport::{extract_spki_public_key_bytes, TlsIdentity};
+#[cfg(feature = "tls")]
+use crate::adapters::node_identity::derive_device_id_from_public_key;
+
+const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const ACCEPT_ERROR_LIMIT: u32 = 32;
+const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+const OP_CONT: u8 = 0x0;
+const OP_TEXT: u8 = 0x1;
+const OP_BINARY: u8 = 0x2;
+const OP_CLOSE: u8 = 0x8;
+const OP_PING: u8 = 0x9;
+const OP_PONG: u8 = 0xA;
+
+const CLOSE_NORMAL: u16 = 1000;
+const CLOSE_PROTOCOL_ERROR: u16 = 1002;
+const CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
+
+/// Transport adapter carrying one CBOR `Frame` per binary WebSocket message.
+#[derive(Clone, Default)]
+pub struct WsTransport {
+    #[cfg(feature = "tls")]
+    tls_identity: Option<TlsIdentity>,
+    #[cfg(feature = "tls")]
+    expected_server_peer: Option<DeviceId>,
+}
+
+impl WsTransport {
+    /// Creates a plain `ws://` (and insecure-skip-verify `wss://` client when
+    /// `tls` is enabled) WebSocket transport.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Configures a TLS certificate/key for serving `wss://` listeners.
+    #[cfg(feature = "tls")]
+    #[must_use]
+    pub fn with_tls_identity(mut self, identity: TlsIdentity) -> Self {
+        self.tls_identity = Some(identity);
+        self
+    }
+
+    /// Pins outbound `wss://` connections to an expected server `DeviceId`.
+    #[cfg(feature = "tls")]
+    #[must_use]
+    pub fn with_expected_server_peer(mut self, peer: Option<DeviceId>) -> Self {
+        self.expected_server_peer = peer;
+        self
+    }
+}
+
+struct ParsedWsUrl {
+    is_tls: bool,
+    host_port: String,
+    host_header: String,
+    path: String,
+}
+
+fn parse_ws_url(address: &str) -> Result<ParsedWsUrl, CoreError> {
+    let (is_tls, rest) = if let Some(r) = address.strip_prefix("wss://") {
+        (true, r)
+    } else if let Some(r) = address.strip_prefix("ws://") {
+        (false, r)
+    } else {
+        (false, address)
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].to_owned()),
+        None => (rest, "/".to_owned()),
+    };
+    let host_port = if authority.contains(':') {
+        authority.to_owned()
+    } else if is_tls {
+        format!("{authority}:443")
+    } else {
+        format!("{authority}:80")
+    };
+    Ok(ParsedWsUrl {
+        is_tls,
+        host_header: authority.to_owned(),
+        host_port,
+        path,
+    })
+}
+
+#[async_trait::async_trait]
+impl Transport for WsTransport {
+    async fn connect(&self, address: &str) -> Result<Box<dyn Connection>, CoreError> {
+        let parsed = parse_ws_url(address)?;
+        let addr = parse_host_port(&parsed.host_port, "")?;
+        let tcp = TcpStream::connect(addr)
+            .await
+            .map_err(|e| CoreError::Transport(format!("ws connect to {addr} failed: {e}")))?;
+
+        if parsed.is_tls {
+            #[cfg(feature = "tls")]
+            {
+                let (tls_stream, peer_device_id) =
+                    connect_tls_for_ws(tcp, &parsed.host_header, self.expected_server_peer).await?;
+                let (mut reader, mut writer) = tokio::io::split(tls_stream);
+                client_handshake(&mut reader, &mut writer, &parsed.host_header, &parsed.path)
+                    .await?;
+                return Ok(Box::new(WsConnection::from_split(
+                    reader,
+                    writer,
+                    true,
+                    peer_device_id,
+                )));
+            }
+            #[cfg(not(feature = "tls"))]
+            {
+                return Err(CoreError::Transport(
+                    "wss:// requires the \"tls\" feature of wire-mesh-core".to_owned(),
+                ));
+            }
+        }
+
+        let (mut reader, mut writer) = tcp.into_split();
+        client_handshake(&mut reader, &mut writer, &parsed.host_header, &parsed.path).await?;
+        Ok(Box::new(WsConnection::from_split(
+            reader, writer, true, None,
+        )))
+    }
+
+    async fn listen(
+        &self,
+        address: &str,
+        on_connection: OnConnection,
+    ) -> Result<Box<dyn ListenGuard>, CoreError> {
+        let trimmed = address
+            .trim_start_matches("wss://")
+            .trim_start_matches("ws://");
+        let addr = parse_host_port(trimmed, "")?;
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|e| CoreError::Transport(format!("ws bind {addr} failed: {e}")))?;
+        let local = listener
+            .local_addr()
+            .map_err(|e| CoreError::Transport(format!("local_addr failed: {e}")))?;
+
+        #[cfg(feature = "tls")]
+        let tls_acceptor = match &self.tls_identity {
+            Some(id) => Some(build_ws_tls_acceptor(id)?),
+            None => None,
+        };
+
+        let task = tokio::spawn(async move {
+            let mut consecutive_errors = 0u32;
+            loop {
+                let (stream, _peer) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(e) => {
+                        consecutive_errors += 1;
+                        if consecutive_errors >= ACCEPT_ERROR_LIMIT {
+                            eprintln!("ws accept failed {consecutive_errors} times in a row ({e}); listener stopping");
+                            return;
+                        }
+                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                        continue;
+                    }
+                };
+                consecutive_errors = 0;
+                let on_connection = Arc::clone(&on_connection);
+                #[cfg(feature = "tls")]
+                let tls_acceptor = tls_acceptor.clone();
+                tokio::spawn(async move {
+                    #[cfg(feature = "tls")]
+                    if let Some(acceptor) = tls_acceptor {
+                        let Ok(tls_stream) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        let (mut reader, mut writer) = tokio::io::split(tls_stream);
+                        if server_handshake(&mut reader, &mut writer).await.is_err() {
+                            return;
+                        }
+                        on_connection(Box::new(WsConnection::from_split(
+                            reader, writer, false, None,
+                        )));
+                        return;
+                    }
+                    let (mut reader, mut writer) = stream.into_split();
+                    if server_handshake(&mut reader, &mut writer).await.is_err() {
+                        return;
+                    }
+                    on_connection(Box::new(WsConnection::from_split(
+                        reader, writer, false, None,
+                    )));
+                });
+            }
+        });
+
+        Ok(Box::new(WsListenGuard {
+            local,
+            abort: task.abort_handle(),
+        }))
+    }
+}
+
+pub struct WsListenGuard {
+    local: SocketAddr,
+    abort: AbortHandle,
+}
+
+impl ListenGuard for WsListenGuard {
+    fn address(&self) -> String {
+        self.local.to_string()
+    }
+}
+
+impl Drop for WsListenGuard {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+#[cfg(feature = "tls")]
+async fn connect_tls_for_ws(
+    tcp: TcpStream,
+    host_header: &str,
+    expected_peer: Option<DeviceId>,
+) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, Option<DeviceId>), CoreError> {
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme};
+    use tokio_rustls::TlsConnector;
+
+    #[derive(Debug)]
+    struct WsTlsVerifier {
+        expected: Option<DeviceId>,
+        provider: Arc<CryptoProvider>,
+    }
+    impl ServerCertVerifier for WsTlsVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, RustlsError> {
+            let raw = extract_spki_public_key_bytes(end_entity.as_ref())
+                .map_err(|e| RustlsError::General(e.to_string()))?;
+            let id = derive_device_id_from_public_key(&raw);
+            if let Some(expected) = self.expected {
+                if id != expected {
+                    return Err(RustlsError::General(
+                        "wss server certificate does not match expected device-id".to_owned(),
+                    ));
+                }
+            }
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, RustlsError> {
+            verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.provider.signature_verification_algorithms,
+            )
+        }
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, RustlsError> {
+            verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.provider.signature_verification_algorithms,
+            )
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.provider
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    let provider = crate::adapters::tls_transport::ring_crypto_provider();
+    let config = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| CoreError::Crypto(format!("wss tls config failed: {e}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(WsTlsVerifier {
+            expected: expected_peer,
+            provider,
+        }))
+        .with_no_client_auth();
+    let host_only = host_header
+        .split(':')
+        .next()
+        .unwrap_or("wire-mesh.invalid");
+    let server_name = ServerName::try_from(host_only.to_owned())
+        .or_else(|_| ServerName::try_from("wire-mesh.invalid"))
+        .map_err(|e| CoreError::Transport(format!("invalid server name: {e}")))?;
+    let tls_stream = TlsConnector::from(Arc::new(config))
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| CoreError::Transport(format!("wss TLS handshake failed: {e}")))?;
+    let peer_device_id = tls_stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .and_then(|cert| extract_spki_public_key_bytes(cert.as_ref()).ok())
+        .map(|raw| derive_device_id_from_public_key(&raw));
+    Ok((tls_stream, peer_device_id))
+}
+
+#[cfg(feature = "tls")]
+fn build_ws_tls_acceptor(identity: &TlsIdentity) -> Result<tokio_rustls::TlsAcceptor, CoreError> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::ServerConfig;
+
+    let provider = crate::adapters::tls_transport::ring_crypto_provider();
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| CoreError::Crypto(format!("wss server config failed: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(identity.cert_der.clone())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_pkcs8_der.clone())),
+        )
+        .map_err(|e| CoreError::Crypto(format!("invalid wss TLS identity: {e}")))?;
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+}
+
+async fn read_http_headers<R: AsyncRead + Unpin>(reader: &mut R) -> Result<String, CoreError> {
+    let mut buf = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    while buf.len() < MAX_HTTP_HEADER_BYTES {
+        let n = reader
+            .read(&mut byte)
+            .await
+            .map_err(|e| CoreError::Transport(format!("ws HTTP handshake read failed: {e}")))?;
+        if n == 0 {
+            return Err(CoreError::Transport(
+                "peer closed connection during ws handshake".to_owned(),
+            ));
+        }
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n\r\n") {
+            return String::from_utf8(buf).map_err(|_| {
+                CoreError::Transport("ws HTTP handshake is not valid UTF-8".to_owned())
+            });
+        }
+    }
+    Err(CoreError::Transport("ws HTTP headers too large".to_owned()))
+}
+
+async fn client_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    host_header: &str,
+    path: &str,
+) -> Result<(), CoreError> {
+    let mut nonce = [0u8; 16];
+    OsRng.fill_bytes(&mut nonce);
+    let ws_key = encode_base64(&nonce);
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    writer
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| CoreError::Transport(format!("ws handshake write failed: {e}")))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| CoreError::Transport(format!("ws handshake flush failed: {e}")))?;
+
+    let resp = read_http_headers(reader).await?;
+    let mut lines = resp.lines();
+    let status = lines.next().unwrap_or("");
+    if !status.starts_with("HTTP/1.1 101") {
+        return Err(CoreError::Transport(format!(
+            "ws handshake expected HTTP 101, got {status:?}"
+        )));
+    }
+    let expected_accept = compute_ws_accept(&ws_key);
+    let mut matched_accept = false;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("sec-websocket-accept")
+                && val.trim() == expected_accept
+            {
+                matched_accept = true;
+            }
+        }
+    }
+    if !matched_accept {
+        return Err(CoreError::Transport(
+            "ws handshake missing or invalid Sec-WebSocket-Accept".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+async fn server_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), CoreError> {
+    let req = read_http_headers(reader).await?;
+    let mut lines = req.lines();
+    let request_line = lines.next().unwrap_or("");
+    if !request_line.starts_with("GET ") {
+        return Err(CoreError::Transport("expected GET upgrade request".to_owned()));
+    }
+    let mut ws_key: Option<String> = None;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                ws_key = Some(val.trim().to_owned());
+            }
+        }
+    }
+    let Some(key) = ws_key else {
+        let _ = writer
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return Err(CoreError::Transport(
+            "missing Sec-WebSocket-Key header".to_owned(),
+        ));
+    };
+    let accept = compute_ws_accept(&key);
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    writer
+        .write_all(resp.as_bytes())
+        .await
+        .map_err(|e| CoreError::Transport(format!("ws server handshake write failed: {e}")))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| CoreError::Transport(format!("ws server handshake flush failed: {e}")))?;
+    Ok(())
+}
+
+struct OutboundWsFrame {
+    opcode: u8,
+    payload: Vec<u8>,
+}
+
+struct WsConnection {
+    inbound: Option<mpsc::Receiver<Frame>>,
+    outbound: Option<mpsc::Sender<OutboundWsFrame>>,
+    closed: Arc<AtomicBool>,
+    reader_abort: AbortHandle,
+    peer_device_id: Option<DeviceId>,
+}
+
+impl WsConnection {
+    fn from_split<R, W>(
+        mut reader: R,
+        mut writer: W,
+        is_client: bool,
+        peer_device_id: Option<DeviceId>,
+    ) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Frame>(64);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<OutboundWsFrame>(64);
+        let (control_tx, mut control_rx) = mpsc::channel::<OutboundWsFrame>(16);
+        let closed = Arc::new(AtomicBool::new(false));
+
+        tokio::spawn(async move {
+            loop {
+                let item = tokio::select! {
+                    ctrl = control_rx.recv() => match ctrl {
+                        Some(frame) => Some(frame),
+                        None => outbound_rx.recv().await,
+                    },
+                    data = outbound_rx.recv() => data,
+                };
+                let Some(ws_frame) = item else {
+                    break;
+                };
+                let encoded = encode_ws_frame(ws_frame.opcode, &ws_frame.payload, is_client);
+                if writer.write_all(&encoded).await.is_err() || writer.flush().await.is_err() {
+                    break;
+                }
+                if ws_frame.opcode == OP_CLOSE {
+                    break;
+                }
+            }
+            let _ = writer.shutdown().await;
+        });
+
+        let reader_closed = Arc::clone(&closed);
+        let reader_task = tokio::spawn(async move {
+            let mut fragmented: Option<Vec<u8>> = None;
+            loop {
+                let Ok((fin, opcode, payload)) = read_ws_frame(&mut reader, is_client).await else {
+                    break;
+                };
+                match opcode {
+                    OP_CLOSE => {
+                        let code_bytes = if payload.len() >= 2 {
+                            payload[..2].to_vec()
+                        } else {
+                            CLOSE_NORMAL.to_be_bytes().to_vec()
+                        };
+                        let _ = control_tx
+                            .send(OutboundWsFrame {
+                                opcode: OP_CLOSE,
+                                payload: code_bytes,
+                            })
+                            .await;
+                        break;
+                    }
+                    OP_PING => {
+                        let _ = control_tx
+                            .send(OutboundWsFrame {
+                                opcode: OP_PONG,
+                                payload,
+                            })
+                            .await;
+                    }
+                    OP_PONG => {}
+                    OP_TEXT => {
+                        let _ = control_tx
+                            .send(OutboundWsFrame {
+                                opcode: OP_CLOSE,
+                                payload: CLOSE_PROTOCOL_ERROR.to_be_bytes().to_vec(),
+                            })
+                            .await;
+                        break;
+                    }
+                    OP_BINARY => {
+                        if fragmented.is_some() {
+                            let _ = control_tx
+                                .send(OutboundWsFrame {
+                                    opcode: OP_CLOSE,
+                                    payload: CLOSE_PROTOCOL_ERROR.to_be_bytes().to_vec(),
+                                })
+                                .await;
+                            break;
+                        }
+                        if fin {
+                            if let Ok(frame) = decode_frame(&payload) {
+                                if inbound_tx.send(frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                        } else {
+                            fragmented = Some(payload);
+                        }
+                    }
+                    OP_CONT => {
+                        let Some(acc) = fragmented.as_mut() else {
+                            let _ = control_tx
+                                .send(OutboundWsFrame {
+                                    opcode: OP_CLOSE,
+                                    payload: CLOSE_PROTOCOL_ERROR.to_be_bytes().to_vec(),
+                                })
+                                .await;
+                            break;
+                        };
+                        if acc.len().saturating_add(payload.len()) > MAX_FRAME_BYTES {
+                            let _ = control_tx
+                                .send(OutboundWsFrame {
+                                    opcode: OP_CLOSE,
+                                    payload: CLOSE_MESSAGE_TOO_BIG.to_be_bytes().to_vec(),
+                                })
+                                .await;
+                            break;
+                        }
+                        acc.extend_from_slice(&payload);
+                        if fin {
+                            let full = fragmented.take().unwrap_or_default();
+                            if let Ok(frame) = decode_frame(&full) {
+                                if inbound_tx.send(frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        let _ = control_tx
+                            .send(OutboundWsFrame {
+                                opcode: OP_CLOSE,
+                                payload: CLOSE_PROTOCOL_ERROR.to_be_bytes().to_vec(),
+                            })
+                            .await;
+                        break;
+                    }
+                }
+                if reader_closed.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        });
+
+        WsConnection {
+            inbound: Some(inbound_rx),
+            outbound: Some(outbound_tx),
+            closed,
+            reader_abort: reader_task.abort_handle(),
+            peer_device_id,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Connection for WsConnection {
+    async fn send(&self, frame: Frame) -> Result<(), CoreError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(CoreError::Transport("connection is closed".to_owned()));
+        }
+        let outbound = self
+            .outbound
+            .as_ref()
+            .ok_or_else(|| CoreError::Transport("connection is closed".to_owned()))?;
+        let bytes = encode_frame(&frame);
+        if bytes.len() > MAX_FRAME_BYTES {
+            return Err(CoreError::Transport(format!(
+                "encoded frame is {} bytes, above the {}-byte send cap",
+                bytes.len(),
+                MAX_FRAME_BYTES
+            )));
+        }
+        outbound
+            .send(OutboundWsFrame {
+                opcode: OP_BINARY,
+                payload: bytes,
+            })
+            .await
+            .map_err(|_| CoreError::Transport("ws connection writer is gone".to_owned()))
+    }
+
+    fn receive(&mut self) -> Result<Pin<Box<dyn Stream<Item = Frame> + Send>>, CoreError> {
+        match self.inbound.take() {
+            Some(rx) => Ok(Box::pin(OwnedRecvStream { rx })),
+            None => Err(CoreError::Transport(
+                "the inbound frame stream was already taken by an earlier receive()".to_owned(),
+            )),
+        }
+    }
+
+    async fn close(&mut self) -> Result<(), CoreError> {
+        if self.closed.swap(true, Ordering::Relaxed) {
+            return Ok(());
+        }
+        if let Some(outbound) = &self.outbound {
+            let _ = outbound
+                .send(OutboundWsFrame {
+                    opcode: OP_CLOSE,
+                    payload: CLOSE_NORMAL.to_be_bytes().to_vec(),
+                })
+                .await;
+        }
+        self.outbound = None;
+        self.reader_abort.abort();
+        Ok(())
+    }
+
+    fn peer_device_id(&self) -> Option<DeviceId> {
+        self.peer_device_id
+    }
+}
+
+struct OwnedRecvStream {
+    rx: mpsc::Receiver<Frame>,
+}
+
+impl Stream for OwnedRecvStream {
+    type Item = Frame;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Frame>> {
+        let this = self.get_mut();
+        let mut fut = std::pin::pin!(this.rx.recv());
+        fut.as_mut().poll(cx)
+    }
+}
+
+fn encode_ws_frame(opcode: u8, payload: &[u8], mask: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(14 + payload.len());
+    out.push(0x80 | (opcode & 0x0f));
+    let mask_bit = if mask { 0x80 } else { 0x00 };
+    if payload.len() < 126 {
+        out.push(mask_bit | (payload.len() as u8));
+    } else if payload.len() <= u16::MAX as usize {
+        out.push(mask_bit | 126);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        out.push(mask_bit | 127);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    if mask {
+        let mut key = [0u8; 4];
+        OsRng.fill_bytes(&mut key);
+        out.extend_from_slice(&key);
+        for (i, &b) in payload.iter().enumerate() {
+            out.push(b ^ key[i % 4]);
+        }
+    } else {
+        out.extend_from_slice(payload);
+    }
+    out
+}
+
+async fn read_ws_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    expect_server_side_unmasked: bool,
+) -> Result<(bool, u8, Vec<u8>), CoreError> {
+    let mut hdr = [0u8; 2];
+    reader
+        .read_exact(&mut hdr)
+        .await
+        .map_err(|e| CoreError::Transport(format!("ws frame read failed: {e}")))?;
+    let fin = (hdr[0] & 0x80) != 0;
+    let rsv = hdr[0] & 0x70;
+    if rsv != 0 {
+        return Err(CoreError::Transport(
+            "ws frame carried unsupported RSV bits".to_owned(),
+        ));
+    }
+    let opcode = hdr[0] & 0x0f;
+    let masked = (hdr[1] & 0x80) != 0;
+    // RFC 6455 §5.1: client->server frames MUST be masked; server->client MUST NOT be masked.
+    if expect_server_side_unmasked && masked {
+        return Err(CoreError::Transport("server sent masked ws frame".to_owned()));
+    }
+    if !expect_server_side_unmasked && !masked {
+        return Err(CoreError::Transport(
+            "client sent unmasked ws frame".to_owned(),
+        ));
+    }
+    let len_code = hdr[1] & 0x7f;
+    let len: usize = if len_code < 126 {
+        usize::from(len_code)
+    } else if len_code == 126 {
+        let mut ext = [0u8; 2];
+        reader
+            .read_exact(&mut ext)
+            .await
+            .map_err(|e| CoreError::Transport(format!("ws ext16 read failed: {e}")))?;
+        usize::from(u16::from_be_bytes(ext))
+    } else {
+        let mut ext = [0u8; 8];
+        reader
+            .read_exact(&mut ext)
+            .await
+            .map_err(|e| CoreError::Transport(format!("ws ext64 read failed: {e}")))?;
+        let raw = u64::from_be_bytes(ext);
+        usize::try_from(raw)
+            .map_err(|_| CoreError::Transport("ws frame length overflow".to_owned()))?
+    };
+    if len > MAX_FRAME_BYTES {
+        return Err(CoreError::Transport("ws frame exceeds size cap".to_owned()));
+    }
+    let mask_key = if masked {
+        let mut k = [0u8; 4];
+        reader
+            .read_exact(&mut k)
+            .await
+            .map_err(|e| CoreError::Transport(format!("ws mask read failed: {e}")))?;
+        Some(k)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; len];
+    reader
+        .read_exact(&mut payload)
+        .await
+        .map_err(|e| CoreError::Transport(format!("ws payload read failed: {e}")))?;
+    if let Some(k) = mask_key {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= k[i % 4];
+        }
+    }
+    Ok((fin, opcode, payload))
+}
+
+fn compute_ws_accept(client_key: &str) -> String {
+    let mut input = Vec::with_capacity(client_key.len() + WS_GUID.len());
+    input.extend_from_slice(client_key.as_bytes());
+    input.extend_from_slice(WS_GUID);
+    let digest = sha1_digest(&input);
+    encode_base64(&digest)
+}
+
+/// Minimal RFC 3174 SHA-1 used exclusively for RFC 6455's `Sec-WebSocket-Accept`
+/// handshake header (never for cryptographic security).
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let (blocks, _) = padded.as_chunks::<64>();
+    for chunk in blocks {
+        let mut w = [0u32; 80];
+        for (i, word) in w[..16].iter_mut().enumerate() {
+            let off = i * 4;
+            *word = u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdcu32),
+                _ => (b ^ c ^ d, 0xca62_c1d6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (i, &word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[usize::from(b0 >> 2)] as char);
+        out.push(TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[usize::from(b2 & 0x3f)] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{HandlerRegistry, Session, SessionEvent};
+    use tokio_stream::StreamExt;
+    use wire_mesh_wire::transport::PingFrame;
+
+    #[test]
+    fn rfc6455_accept_matches_spec_example() {
+        assert_eq!(
+            compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_transport_round_trips_frames_and_sessions() {
+        let transport = WsTransport::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Box<dyn Connection>>();
+        let guard = transport
+            .listen(
+                "127.0.0.1:0",
+                Arc::new(move |conn| {
+                    let _ = tx.send(conn);
+                }),
+            )
+            .await
+            .expect("listen");
+
+        let client_conn = transport
+            .connect(&format!("ws://{}", guard.address()))
+            .await
+            .expect("connect");
+        let server_conn = rx.recv().await.expect("accepted");
+
+        let (sa, mut ea) =
+            Session::accept(client_conn, ["core/management".to_owned()], HandlerRegistry::new())
+                .await
+                .expect("sa");
+        let (sb, mut eb) =
+            Session::accept(server_conn, ["core/management".to_owned()], HandlerRegistry::new())
+                .await
+                .expect("sb");
+
+        assert!(matches!(
+            ea.recv().await,
+            Some(SessionEvent::HandshakeNegotiated { .. })
+        ));
+        assert!(matches!(
+            eb.recv().await,
+            Some(SessionEvent::HandshakeNegotiated { .. })
+        ));
+        sa.close().await.expect("close a");
+        sb.close().await.expect("close b");
+    }
+
+    #[tokio::test]
+    async fn ws_transport_reassembles_fragmented_binary_messages() {
+        let server_transport = WsTransport::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Box<dyn Connection>>();
+        let guard = server_transport
+            .listen(
+                "127.0.0.1:0",
+                Arc::new(move |conn| {
+                    let _ = tx.send(conn);
+                }),
+            )
+            .await
+            .expect("listen");
+
+        let addr: SocketAddr = guard.address().parse().expect("addr");
+        let stream = TcpStream::connect(addr).await.expect("tcp");
+        let (mut reader, mut writer) = stream.into_split();
+        client_handshake(&mut reader, &mut writer, &addr.to_string(), "/")
+            .await
+            .expect("handshake");
+
+        let mut server_conn = rx.recv().await.expect("accepted");
+        let mut server_frames = server_conn.receive().expect("receive");
+
+        let raw_cbor = encode_frame(&Frame::Ping(PingFrame));
+        let mid = raw_cbor.len() / 2;
+        // Send fragmented binary message: first fragment FIN=0 OP_BINARY, second FIN=1 OP_CONT.
+        let mut f1 = encode_ws_frame(OP_BINARY, &raw_cbor[..mid], true);
+        f1[0] &= 0x7f; // clear FIN bit on first fragment
+        let f2 = encode_ws_frame(OP_CONT, &raw_cbor[mid..], true);
+        writer.write_all(&f1).await.expect("w1");
+        writer.write_all(&f2).await.expect("w2");
+        writer.flush().await.expect("flush");
+
+        assert_eq!(server_frames.next().await, Some(Frame::Ping(PingFrame)));
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn wss_transport_round_trips_frames_over_tls() {
+        let server_id = TlsIdentity::generate_p256();
+        let expected_server = server_id.device_id().expect("server id");
+        let server = WsTransport::new().with_tls_identity(server_id);
+        let client = WsTransport::new().with_expected_server_peer(Some(expected_server));
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Box<dyn Connection>>();
+        let guard = server
+            .listen(
+                "127.0.0.1:0",
+                Arc::new(move |conn| {
+                    let _ = tx.send(conn);
+                }),
+            )
+            .await
+            .expect("listen");
+
+        let client_conn = client
+            .connect(&format!("wss://{}", guard.address()))
+            .await
+            .expect("connect");
+        assert_eq!(client_conn.peer_device_id(), Some(expected_server));
+        let mut server_conn = rx.recv().await.expect("accepted");
+        let mut server_frames = server_conn.receive().expect("receive");
+
+        client_conn
+            .send(Frame::Ping(PingFrame))
+            .await
+            .expect("send");
+        assert_eq!(server_frames.next().await, Some(Frame::Ping(PingFrame)));
+    }
+}
