@@ -27,11 +27,15 @@
 //!   sweep.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use wire_mesh_wire::management::{RevocationClaims, RevocationEntry};
+use wire_mesh_wire::tokens::CoseSign1;
+use wire_mesh_wire::{decode_exact, to_vec};
 
 use crate::domain::cose::sig_structure;
-use crate::ports::{CoreError, Identity};
+use crate::domain::room_path::{bytes_to_hex, device_id_to_hex};
+use crate::ports::{CoreError, Identity, KeyValueStorage};
 
 /// Why a revocation entry could not be admitted to the view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +195,91 @@ impl RevocationView {
     }
 }
 
+const REVOCATION_KEY_PREFIX: &str = "revocations/";
+
+fn revocation_storage_key(token_id: &[u8], issuer: &wire_mesh_wire::identity::DeviceId) -> String {
+    format!(
+        "{REVOCATION_KEY_PREFIX}{}/{}",
+        bytes_to_hex(token_id),
+        device_id_to_hex(issuer)
+    )
+}
+
+/// Persistent wrapper around [`RevocationView`] backed by a [`KeyValueStorage`].
+/// Every entry persisted under `revocations/<token-id-hex>/<issuer-hex>` is
+/// verified again on [`RevocationStore::load`] before entering the in-memory view.
+pub struct RevocationStore {
+    storage: Arc<dyn KeyValueStorage>,
+    view: tokio::sync::RwLock<RevocationView>,
+    raw_entries: tokio::sync::RwLock<BTreeMap<String, RevocationEntry>>,
+}
+
+impl RevocationStore {
+    /// Loads and re-verifies all stored revocation entries from `storage`.
+    /// Entries that fail decoding or cryptographic verification return an error
+    /// rather than silently dropping revocations.
+    pub async fn load(
+        storage: Arc<dyn KeyValueStorage>,
+        identity: &dyn Identity,
+    ) -> Result<Self, RevocationError> {
+        let mut view = RevocationView::new();
+        let mut raw_entries = BTreeMap::new();
+        let keys = storage.keys(REVOCATION_KEY_PREFIX).await?;
+        for key in keys {
+            let Some(bytes) = storage.get(&key).await? else {
+                continue;
+            };
+            let cose: CoseSign1 = decode_exact(&bytes)?;
+            let entry = RevocationEntry(cose);
+            view.verify_and_insert(&entry, identity).await?;
+            raw_entries.insert(key, entry);
+        }
+        Ok(RevocationStore {
+            storage,
+            view: tokio::sync::RwLock::new(view),
+            raw_entries: tokio::sync::RwLock::new(raw_entries),
+        })
+    }
+
+    /// Verifies `entry`, inserts it into the in-memory view, and persists the
+    /// raw canonical CBOR envelope to storage.
+    pub async fn admit_and_persist(
+        &self,
+        identity: &dyn Identity,
+        entry: RevocationEntry,
+    ) -> Result<(), RevocationError> {
+        let claims = entry.decode_claims()?;
+        let mut view = self.view.write().await;
+        view.verify_and_insert(&entry, identity).await?;
+        let key = revocation_storage_key(&claims.token_id, &claims.issuer);
+        let bytes = to_vec(&entry.0);
+        self.storage.set(&key, bytes).await?;
+        self.raw_entries.write().await.insert(key, entry);
+        Ok(())
+    }
+
+    /// Returns a snapshot of all admitted raw revocation entries for gossiping.
+    pub async fn entries(&self) -> Vec<RevocationEntry> {
+        self.raw_entries.read().await.values().cloned().collect()
+    }
+
+    /// Returns a cloned snapshot of the current in-memory [`RevocationView`].
+    pub async fn view_snapshot(&self) -> RevocationView {
+        self.view.read().await.clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl RevocationCheck for RevocationStore {
+    async fn entries_for(
+        &self,
+        token_id: &[u8],
+    ) -> Result<Vec<RevocationClaims>, RevocationUnavailable> {
+        let view = self.view.read().await;
+        Ok(view.entries_for(token_id).to_vec())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,5 +371,89 @@ mod tests {
         let entries = view.entries_for(&[1; 16]);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].revoked_at, 42);
+    }
+
+    #[tokio::test]
+    async fn revocation_store_persists_and_reloads_verified_entries() {
+        use crate::adapters::MemoryStorage;
+        use crate::domain::mint::{mint_capability_token, MintCapabilityToken};
+        use crate::domain::tokens::{verify_capability_token, TokenRejection, TokenVerdict};
+        use crate::ports::Clock;
+        use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
+
+        struct FixedClock(u64);
+        impl Clock for FixedClock {
+            fn now_unix_ms(&self) -> u64 {
+                self.0
+            }
+        }
+
+        let clock = FixedClock(1_000_000);
+        let issuer = NodeIdentity::generate_ed25519();
+        let bearer = NodeIdentity::generate_ed25519();
+        let storage: Arc<dyn KeyValueStorage> = Arc::new(MemoryStorage::new());
+        let token_id = vec![9u8; 16];
+        let token = mint_capability_token(MintCapabilityToken {
+            identity: &issuer,
+            clock: &clock,
+            token_id: token_id.clone(),
+            bearer: *bearer.device_id(),
+            capability: CapabilityVerb("core:version".to_owned()),
+            scope: CapabilityScope {
+                kind: "node".to_owned(),
+                path: None,
+            },
+            expires: 2_000_000,
+            not_before: None,
+            delegations_remaining: None,
+            conditions: None,
+            parent: None,
+            authorised_by: None,
+            grants_capability: None,
+            requests_capability: None,
+        })
+        .await
+        .expect("mint token");
+        let entry = RevocationEntry(
+            issuer
+                .mint_cose_sign1(
+                    &RevocationClaims {
+                        token_id: token_id.clone(),
+                        issuer: *issuer.device_id(),
+                        issuer_key: issuer.identity_key().clone(),
+                        revoked_at: 500,
+                        authorization: None,
+                    }
+                    .encode_to_vec(),
+                )
+                .await
+                .expect("mint revocation"),
+        );
+
+        let store = RevocationStore::load(Arc::clone(&storage), &issuer)
+            .await
+            .expect("load empty");
+        store
+            .admit_and_persist(&issuer, entry.clone())
+            .await
+            .expect("admit and persist");
+        assert_eq!(store.entries().await.len(), 1);
+
+        let reloaded = RevocationStore::load(storage, &issuer)
+            .await
+            .expect("reload");
+        assert_eq!(reloaded.entries().await.len(), 1);
+        let verdict = verify_capability_token(
+            &issuer,
+            &clock,
+            &reloaded,
+            &token,
+            Some(*bearer.device_id()),
+        )
+        .await;
+        assert!(matches!(
+            verdict,
+            TokenVerdict::Invalid(TokenRejection::Revoked { .. })
+        ));
     }
 }
