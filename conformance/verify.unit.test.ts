@@ -12,6 +12,9 @@ const SHARED_KEYS = ["protocol_version", "description", "vectors"];
 const SIDECAR_SECTIONS: Readonly<
   Record<string, Readonly<Record<string, string>>>
 > = {
+  "bulk.v1.json": {
+    bulk: "ts/packages/core/test/conformance-bulk.unit.test.ts",
+  },
   "gossip-directory.v1.json": {
     gossip_directory:
       "ts/packages/core/test/conformance-gossip-directory.unit.test.ts",

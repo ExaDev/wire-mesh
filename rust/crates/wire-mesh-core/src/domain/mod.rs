@@ -1,6 +1,7 @@
 //! Domain logic: depends only on the port traits and the wire types, never on an adapter or a global/platform API, so runtime and storage stay swappable composition concerns at the edges.
 
 pub mod advert_extension_policy;
+pub mod bulk;
 pub mod coordinator_election;
 pub mod cose;
 pub mod data_sync;
@@ -35,6 +36,22 @@ pub mod topology;
 pub use advert_extension_policy::{
     check_advert_extensions, AdvertExtensionPolicy, AdvertExtensionVerdict, ExtensionValidator,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use bulk::FileBulkSource;
+pub use bulk::{
+    build_bulk_cancel_command, build_bulk_open_command, build_bulk_resume_command,
+    bulk_ack_seq_key, bulk_chunk_key, bulk_opener_key, bulk_window_key, compute_source_digest,
+    parse_bulk_cancel, parse_bulk_open, parse_bulk_resume, parse_device_id_hex, random_transfer_id,
+    resolve_peer_device, sha256_chunks, transfer_id_from_slice, transfer_id_hex,
+    verify_stored_transfer_digest, BulkChunkStream, BulkCompleteCallback, BulkConnection, BulkLink,
+    BulkOfferDecision, BulkOfferEvent, BulkOpenOptions, BulkOpenParams, BulkReceiveResult,
+    BulkReceiver, BulkResumeOutcome, BulkSendOutcome, BulkSendStatus, BulkSender,
+    BulkSenderOptions, BulkSource, ParsedBulkCancel, ParsedBulkOpen, ParsedBulkResume,
+    SliceBulkSource, StoredTransferSource, TransferId, BULK_READ_CAPABILITY, BULK_WRITE_CAPABILITY,
+    DEFAULT_ACK_TIMEOUT, DEFAULT_CHUNK_SIZE, TRANSFER_ID_BYTE_LENGTH,
+};
+#[cfg(feature = "net")]
+pub use bulk::{BulkOfferHandler, BulkResumedCallback, RelayedManageSender, SessionBulkLink};
 pub use coordinator_election::{
     is_supersedable_term, ClaimRefusal, CoordinatorClaim, CoordinatorElection, EvaluationOutcome,
 };

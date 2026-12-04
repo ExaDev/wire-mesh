@@ -45,6 +45,7 @@ use wire_mesh_wire::transport::{peer_advert_signing_input, PeerAdvert};
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
 use wire_mesh_wire::{decode_frame, encode_frame, minicbor, DecodeError};
 
+mod bulk;
 mod coordinator_election;
 mod data_sync;
 mod file_storage;
@@ -58,12 +59,13 @@ mod room_params;
 mod secure_channel;
 
 /// The vector files this binary checks, each with the top-level keys it reads.
-const CONSUMED: [&str; 13] = [
+const CONSUMED: [&str; 14] = [
     "frames.v1.json",
     "handshake.v1.json",
     "tokens.v1.json",
     "adverts.v1.json",
     "invalid-frames.v1.json",
+    BULK_FILE,
     SECURE_CHANNEL_FILE,
     MINT_FILE,
     ELECTION_FILE,
@@ -73,6 +75,9 @@ const CONSUMED: [&str; 13] = [
     INTROSPECTION_FILE,
     GOSSIP_DIRECTORY_FILE,
 ];
+
+/// The vector file whose `bulk` section [`bulk`] checks.
+const BULK_FILE: &str = "bulk.v1.json";
 
 /// The vector file whose `secure_channel` section [`secure_channel`] checks.
 const SECURE_CHANNEL_FILE: &str = "secure-channel.v1.json";
@@ -105,7 +110,8 @@ const INTROSPECTION_FILE: &str = "introspection.v1.json";
 const CONSUMED_KEYS: [&str; 3] = ["protocol_version", "description", "vectors"];
 
 /// The top-level section a file carries besides the shared keys, with the file that carries it.
-const SECTIONS: [(&str, &str); 9] = [
+const SECTIONS: [(&str, &str); 10] = [
+    (BULK_FILE, "bulk"),
     (SECURE_CHANNEL_FILE, "secure_channel"),
     (SECURE_CHANNEL_FILE, "handshake_scenarios"),
     (MINT_FILE, "mint"),
@@ -251,6 +257,7 @@ async fn main() {
                 .get(*section_key)
                 .unwrap_or_else(|| panic!("{file} has no {section_key} section"));
             let outcomes = match (file, *section_key) {
+                (BULK_FILE, _) => bulk::check_section(section, &wires).await,
                 (MINT_FILE, _) => mint::check_section(section, &wires).await,
                 (ELECTION_FILE, _) => coordinator_election::check_section(section, &wires),
                 (DATA_SYNC_FILE, _) => data_sync::check_section(section, &wires).await,
@@ -396,6 +403,7 @@ async fn check_vector(file: &str, vector: Vector, verifier: &NodeIdentity) -> Re
     match file {
         "frames.v1.json"
         | "handshake.v1.json"
+        | BULK_FILE
         | ELECTION_FILE
         | DATA_SYNC_FILE
         | FILE_STORAGE_FILE

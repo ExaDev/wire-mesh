@@ -31,6 +31,8 @@ const DESCRIPTIONS: Readonly<Record<string, string>> = {
     "Coordinator-election vectors for protocol version 1 (coordinator-frame in spec/transport.cddl). The top-level vectors are the claims gossiped, round-tripped like any other file. The `coordinator_election` section holds scenarios, each a side that has made and heard no claim followed by steps (evaluating a frame heard, making a claim, re-announcing the incumbent) with what each returns and the state after it, and the pure rules on their own: which terms a later claim can supersede and the order of device-ids. A strictly higher term wins, an equal term goes to the lowest device-id, a lower term loses, and a term of 2^53 - 1 or over is dropped unevaluated. Device-ids are structural bytes, not hashes of keys. The outcomes are written by hand from the spec, never produced by an implementation.",
   "data-sync.v1.json":
     "core/data sync vectors for protocol version 1 (spec/data-domain.cddl). The top-level vectors are the have, request and entries frames the scenarios use, round-tripped like any other file. The `data_sync` section holds scenarios over a key-value store: each starts from a store (key and value in hex) and runs steps (head_seq_for, append_own_entry, handle_data_have, handle_data_request, handle_data_entries, read_entries), each recording what it returns and the whole store after it. The log layout is part of the contract: data/<device-id-hex>/head holds the head as decimal text and data/<device-id-hex>/entry/<seq> one entry, so a store written by one implementation is read by the other. The outcomes are written by hand from the spec, never produced by an implementation. Device-ids are structural bytes, not hashes of keys.",
+  "bulk.v1.json":
+    "core/bulk conformance vectors for protocol version 1 (spec/bulk.cddl): resumable, flow-controlled bulk transfer. The top-level vectors are bulk.open, bulk.resume and bulk.cancel manage-request frames plus bulk-data, bulk-ack and bulk-end frames, round-tripped like any other file. The `bulk` section pins command builders, the shared storage key layout (bulk/<transfer-id-hex>/...), chunked SHA-256 digests, receiver scenarios against a key-value store, and sender command obligations.",
   "file-storage.v1.json":
     "File-backed key-value storage vectors for protocol version 1: the layout both implementations' file storage shares. There are no wire vectors. The `file_storage` section holds `key_layout`, which gives for each key the path of the file that holds it or the reason the layout refuses it (an empty key, a NUL, a backslash, a leading slash, an empty, `.` or `..` segment), and `scenarios`, which start from a directory (every file under it as a `/`-joined path with its content in hex), run operations on a storage over a copy of it, and record what each returns and the whole directory after it. A value is the whole content of its file, nothing added. The outcomes are written by hand from the layout, never produced by an implementation.",
   "room-params.v1.json":
@@ -72,12 +74,17 @@ export function writeVectorFiles(
     tokens: readonly Vector[];
     adverts: readonly Vector[];
     frames: readonly Vector[];
+    bulk: Readonly<{
+      vectors: readonly Vector[];
+      extra: Readonly<Record<string, JsonWire>>;
+    }>;
   }>,
 ): void {
   write("handshake.v1.json", files.handshake);
   write("tokens.v1.json", files.tokens);
   write("adverts.v1.json", files.adverts);
   write("frames.v1.json", files.frames);
+  write("bulk.v1.json", files.bulk.vectors, files.bulk.extra);
   write("invalid-frames.v1.json", invalidFrameVectors);
   const secureChannel = secureChannelFile(files.frames);
   write("secure-channel.v1.json", secureChannel.vectors, secureChannel.extra);

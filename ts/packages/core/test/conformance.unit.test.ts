@@ -93,6 +93,7 @@ const CHECKED_HERE = [
   "invalid-frames.v1.json",
 ];
 const CHECKED_ELSEWHERE: Readonly<Record<string, string>> = {
+  "bulk.v1.json": "conformance-bulk.unit.test.ts",
   "introspection.v1.json": "conformance-introspection.unit.test.ts",
   "gossip-directory.v1.json": "conformance-gossip-directory.unit.test.ts",
   "room-params.v1.json": "conformance-room-params.unit.test.ts",

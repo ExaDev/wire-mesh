@@ -1,0 +1,937 @@
+{
+  "protocol_version": 1,
+  "description": "core/bulk conformance vectors for protocol version 1 (spec/bulk.cddl): resumable, flow-controlled bulk transfer. The top-level vectors are bulk.open, bulk.resume and bulk.cancel manage-request frames plus bulk-data, bulk-ack and bulk-end frames, round-tripped like any other file. The `bulk` section pins command builders, the shared storage key layout (bulk/<transfer-id-hex>/...), chunked SHA-256 digests, receiver scenarios against a key-value store, and sender command obligations.",
+  "vectors": [
+    {
+      "name": "manage_request_v1_bulk_open_minimal",
+      "message": {
+        "type": "manage-request",
+        "request-id": 1,
+        "command": {
+          "verb": "bulk:write",
+          "params": {
+            "verb": "bulk.open",
+            "transfer-id": {
+              "hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          }
+        },
+        "scope": {
+          "kind": "folder",
+          "path": "/transfers"
+        }
+      },
+      "wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a2646b696e6466666f6c64657264706174686a2f7472616e736665727367636f6d6d616e64a264766572626a62756c6b3a777269746566706172616d73a264766572626962756c6b2e6f70656e6b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6a726571756573742d696401"
+    },
+    {
+      "name": "manage_request_v1_bulk_open_full",
+      "message": {
+        "type": "manage-request",
+        "request-id": 2,
+        "command": {
+          "verb": "bulk:write",
+          "params": {
+            "verb": "bulk.open",
+            "transfer-id": {
+              "hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "total-size": 16,
+            "content-type": "application/octet-stream"
+          }
+        },
+        "scope": {
+          "kind": "folder",
+          "path": "/transfers"
+        }
+      },
+      "wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a2646b696e6466666f6c64657264706174686a2f7472616e736665727367636f6d6d616e64a264766572626a62756c6b3a777269746566706172616d73a464766572626962756c6b2e6f70656e6a746f74616c2d73697a65106b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6c636f6e74656e742d7479706578186170706c69636174696f6e2f6f637465742d73747265616d6a726571756573742d696402"
+    },
+    {
+      "name": "manage_request_v1_bulk_open_with_extension",
+      "message": {
+        "type": "manage-request",
+        "request-id": 3,
+        "command": {
+          "verb": "bulk:write",
+          "params": {
+            "verb": "bulk.open",
+            "transfer-id": {
+              "hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            },
+            "total-size": 0,
+            "custom-hint": true
+          }
+        },
+        "scope": {
+          "kind": "folder",
+          "path": "/transfers"
+        }
+      },
+      "wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a2646b696e6466666f6c64657264706174686a2f7472616e736665727367636f6d6d616e64a264766572626a62756c6b3a777269746566706172616d73a464766572626962756c6b2e6f70656e6a746f74616c2d73697a65006b637573746f6d2d68696e74f56b7472616e736665722d696450bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb6a726571756573742d696403"
+    },
+    {
+      "name": "manage_request_v1_bulk_open_c",
+      "message": {
+        "type": "manage-request",
+        "request-id": 4,
+        "command": {
+          "verb": "bulk:write",
+          "params": {
+            "verb": "bulk.open",
+            "transfer-id": {
+              "hex": "cccccccccccccccccccccccccccccccc"
+            }
+          }
+        },
+        "scope": {
+          "kind": "folder",
+          "path": "/transfers"
+        }
+      },
+      "wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a2646b696e6466666f6c64657264706174686a2f7472616e736665727367636f6d6d616e64a264766572626a62756c6b3a777269746566706172616d73a264766572626962756c6b2e6f70656e6b7472616e736665722d696450cccccccccccccccccccccccccccccccc6a726571756573742d696404"
+    },
+    {
+      "name": "manage_request_v1_bulk_open_d",
+      "message": {
+        "type": "manage-request",
+        "request-id": 5,
+        "command": {
+          "verb": "bulk:write",
+          "params": {
+            "verb": "bulk.open",
+            "transfer-id": {
+              "hex": "dddddddddddddddddddddddddddddddd"
+            }
+          }
+        },
+        "scope": {
+          "kind": "folder",
+          "path": "/transfers"
+        }
+      },
+      "wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a2646b696e6466666f6c64657264706174686a2f7472616e736665727367636f6d6d616e64a264766572626a62756c6b3a777269746566706172616d73a264766572626962756c6b2e6f70656e6b7472616e736665722d696450dddddddddddddddddddddddddddddddd6a726571756573742d696405"
+    },
+    {
+      "name": "manage_request_v1_bulk_open_e",
+      "message": {
+        "type": "manage-request",
+        "request-id": 6,
+        "command": {
+          "verb": "bulk:write",
+          "params": {
+            "verb": "bulk.open",
+            "transfer-id": {
+              "hex": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            }
+          }
+        },
+        "scope": {
+          "kind": "folder",
+          "path": "/transfers"
+        }
+      },
+      "wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a2646b696e6466666f6c64657264706174686a2f7472616e736665727367636f6d6d616e64a264766572626a62756c6b3a777269746566706172616d73a264766572626962756c6b2e6f70656e6b7472616e736665722d696450eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee6a726571756573742d696406"
+    },
+    {
+      "name": "manage_request_v1_bulk_resume_a",
+      "message": {
+        "type": "manage-request",
+        "request-id": 7,
+        "command": {
+          "verb": "bulk:read",
+          "params": {
+            "verb": "bulk.resume",
+            "transfer-id": {
+              "hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "ack-seq": 3
+          }
+        },
+        "scope": {
+          "kind": "folder",
+          "path": "/transfers"
+        }
+      },
+      "wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a2646b696e6466666f6c64657264706174686a2f7472616e736665727367636f6d6d616e64a264766572626962756c6b3a7265616466706172616d73a364766572626b62756c6b2e726573756d656761636b2d736571036b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6a726571756573742d696407"
+    },
+    {
+      "name": "manage_request_v1_bulk_cancel_a_write",
+      "message": {
+        "type": "manage-request",
+        "request-id": 8,
+        "command": {
+          "verb": "bulk:write",
+          "params": {
+            "verb": "bulk.cancel",
+            "transfer-id": {
+              "hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          }
+        },
+        "scope": {
+          "kind": "folder",
+          "path": "/transfers"
+        }
+      },
+      "wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a2646b696e6466666f6c64657264706174686a2f7472616e736665727367636f6d6d616e64a264766572626a62756c6b3a777269746566706172616d73a264766572626b62756c6b2e63616e63656c6b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6a726571756573742d696408"
+    },
+    {
+      "name": "manage_request_v1_bulk_cancel_e_reason",
+      "message": {
+        "type": "manage-request",
+        "request-id": 9,
+        "command": {
+          "verb": "bulk:read",
+          "params": {
+            "verb": "bulk.cancel",
+            "transfer-id": {
+              "hex": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            "reason": "no longer needed"
+          }
+        },
+        "scope": {
+          "kind": "folder",
+          "path": "/transfers"
+        }
+      },
+      "wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a2646b696e6466666f6c64657264706174686a2f7472616e736665727367636f6d6d616e64a264766572626962756c6b3a7265616466706172616d73a364766572626b62756c6b2e63616e63656c66726561736f6e706e6f206c6f6e676572206e65656465646b7472616e736665722d696450eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee6a726571756573742d696409"
+    },
+    {
+      "name": "bulk_ack_v1_a_initial",
+      "message": {
+        "type": "bulk-ack",
+        "transfer-id": {
+          "hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "ack-seq": 0,
+        "window": 4096
+      },
+      "wire_hex": "a464747970656862756c6b2d61636b6677696e646f771910006761636b2d736571006b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "bulk_data_v1_a_seq0",
+      "message": {
+        "type": "bulk-data",
+        "transfer-id": {
+          "hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "seq": 0,
+        "bytes": {
+          "hex": "68656c6c6f20"
+        }
+      },
+      "wire_hex": "a4637365710064747970656962756c6b2d646174616562797465734668656c6c6f206b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "bulk_ack_v1_a_seq1",
+      "message": {
+        "type": "bulk-ack",
+        "transfer-id": {
+          "hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "ack-seq": 1,
+        "window": 4096
+      },
+      "wire_hex": "a464747970656862756c6b2d61636b6677696e646f771910006761636b2d736571016b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "bulk_data_v1_a_seq1",
+      "message": {
+        "type": "bulk-data",
+        "transfer-id": {
+          "hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "seq": 1,
+        "bytes": {
+          "hex": "62756c6b20"
+        }
+      },
+      "wire_hex": "a4637365710164747970656962756c6b2d646174616562797465734562756c6b206b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "bulk_ack_v1_a_seq2",
+      "message": {
+        "type": "bulk-ack",
+        "transfer-id": {
+          "hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "ack-seq": 2,
+        "window": 4096
+      },
+      "wire_hex": "a464747970656862756c6b2d61636b6677696e646f771910006761636b2d736571026b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "bulk_data_v1_a_seq2",
+      "message": {
+        "type": "bulk-data",
+        "transfer-id": {
+          "hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "seq": 2,
+        "bytes": {
+          "hex": "776f726c64"
+        }
+      },
+      "wire_hex": "a4637365710264747970656962756c6b2d6461746165627974657345776f726c646b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "bulk_ack_v1_a_seq3",
+      "message": {
+        "type": "bulk-ack",
+        "transfer-id": {
+          "hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "ack-seq": 3,
+        "window": 4096
+      },
+      "wire_hex": "a464747970656862756c6b2d61636b6677696e646f771910006761636b2d736571036b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "bulk_end_v1_a_valid",
+      "message": {
+        "type": "bulk-end",
+        "transfer-id": {
+          "hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "digest": {
+          "hex": "2bbc2432f58f7a0357292fc55e86945079e9b69f11d527c3de5dc710e616b909"
+        }
+      },
+      "wire_hex": "a364747970656862756c6b2d656e646664696765737458202bbc2432f58f7a0357292fc55e86945079e9b69f11d527c3de5dc710e616b9096b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "bulk_ack_v1_b_initial",
+      "message": {
+        "type": "bulk-ack",
+        "transfer-id": {
+          "hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "ack-seq": 0,
+        "window": 1024
+      },
+      "wire_hex": "a464747970656862756c6b2d61636b6677696e646f771904006761636b2d736571006b7472616e736665722d696450bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "name": "bulk_end_v1_b_empty",
+      "message": {
+        "type": "bulk-end",
+        "transfer-id": {
+          "hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "digest": {
+          "hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "wire_hex": "a364747970656862756c6b2d656e64666469676573745820e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8556b7472616e736665722d696450bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "name": "bulk_ack_v1_c_initial",
+      "message": {
+        "type": "bulk-ack",
+        "transfer-id": {
+          "hex": "cccccccccccccccccccccccccccccccc"
+        },
+        "ack-seq": 0,
+        "window": 4096
+      },
+      "wire_hex": "a464747970656862756c6b2d61636b6677696e646f771910006761636b2d736571006b7472616e736665722d696450cccccccccccccccccccccccccccccccc"
+    },
+    {
+      "name": "bulk_data_v1_c_seq0",
+      "message": {
+        "type": "bulk-data",
+        "transfer-id": {
+          "hex": "cccccccccccccccccccccccccccccccc"
+        },
+        "seq": 0,
+        "bytes": {
+          "hex": "7061796c6f6164"
+        }
+      },
+      "wire_hex": "a4637365710064747970656962756c6b2d64617461656279746573477061796c6f61646b7472616e736665722d696450cccccccccccccccccccccccccccccccc"
+    },
+    {
+      "name": "bulk_ack_v1_c_seq1",
+      "message": {
+        "type": "bulk-ack",
+        "transfer-id": {
+          "hex": "cccccccccccccccccccccccccccccccc"
+        },
+        "ack-seq": 1,
+        "window": 4096
+      },
+      "wire_hex": "a464747970656862756c6b2d61636b6677696e646f771910006761636b2d736571016b7472616e736665722d696450cccccccccccccccccccccccccccccccc"
+    },
+    {
+      "name": "bulk_end_v1_c_mismatch",
+      "message": {
+        "type": "bulk-end",
+        "transfer-id": {
+          "hex": "cccccccccccccccccccccccccccccccc"
+        },
+        "digest": {
+          "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+      },
+      "wire_hex": "a364747970656862756c6b2d656e64666469676573745820ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff6b7472616e736665722d696450cccccccccccccccccccccccccccccccc"
+    },
+    {
+      "name": "bulk_ack_v1_e_initial",
+      "message": {
+        "type": "bulk-ack",
+        "transfer-id": {
+          "hex": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        },
+        "ack-seq": 0,
+        "window": 2048
+      },
+      "wire_hex": "a464747970656862756c6b2d61636b6677696e646f771908006761636b2d736571006b7472616e736665722d696450eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
+    {
+      "name": "bulk_data_v1_e_seq0",
+      "message": {
+        "type": "bulk-data",
+        "transfer-id": {
+          "hex": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        },
+        "seq": 0,
+        "bytes": {
+          "hex": "7061796c6f6164"
+        }
+      },
+      "wire_hex": "a4637365710064747970656962756c6b2d64617461656279746573477061796c6f61646b7472616e736665722d696450eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
+    {
+      "name": "bulk_ack_v1_e_seq1",
+      "message": {
+        "type": "bulk-ack",
+        "transfer-id": {
+          "hex": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        },
+        "ack-seq": 1,
+        "window": 2048
+      },
+      "wire_hex": "a464747970656862756c6b2d61636b6677696e646f771908006761636b2d736571016b7472616e736665722d696450eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
+    {
+      "name": "bulk_data_v1_e_seq1",
+      "message": {
+        "type": "bulk-data",
+        "transfer-id": {
+          "hex": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        },
+        "seq": 1,
+        "bytes": {
+          "hex": "61667465722d63616e63656c"
+        }
+      },
+      "wire_hex": "a4637365710164747970656962756c6b2d646174616562797465734c61667465722d63616e63656c6b7472616e736665722d696450eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    }
+  ],
+  "bulk": {
+    "layout_version": 1,
+    "command_builders": [
+      {
+        "name": "open_minimal",
+        "kind": "open",
+        "transfer_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "total_size": null,
+        "content_type": null,
+        "vector": "manage_request_v1_bulk_open_minimal"
+      },
+      {
+        "name": "open_full",
+        "kind": "open",
+        "transfer_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "total_size": 16,
+        "content_type": "application/octet-stream",
+        "vector": "manage_request_v1_bulk_open_full"
+      },
+      {
+        "name": "resume_seq_3",
+        "kind": "resume",
+        "transfer_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "ack_seq": 3,
+        "vector": "manage_request_v1_bulk_resume_a"
+      },
+      {
+        "name": "cancel_minimal",
+        "kind": "cancel",
+        "transfer_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "capability": "bulk:write",
+        "reason": null,
+        "vector": "manage_request_v1_bulk_cancel_a_write"
+      },
+      {
+        "name": "cancel_with_reason",
+        "kind": "cancel",
+        "transfer_id_hex": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "capability": "bulk:read",
+        "reason": "no longer needed",
+        "vector": "manage_request_v1_bulk_cancel_e_reason"
+      }
+    ],
+    "storage_keys": [
+      {
+        "name": "transfer_a_seq_0",
+        "transfer_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "seq": 0,
+        "opener_key": "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/opener",
+        "ack_seq_key": "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ack-seq",
+        "window_key": "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/window",
+        "chunk_key": "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/0"
+      },
+      {
+        "name": "transfer_e_seq_12",
+        "transfer_id_hex": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "seq": 12,
+        "opener_key": "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/opener",
+        "ack_seq_key": "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/ack-seq",
+        "window_key": "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/window",
+        "chunk_key": "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/chunk/12"
+      }
+    ],
+    "digest_cases": [
+      {
+        "name": "empty_chunks",
+        "chunks_hex": [],
+        "digest_hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "name": "empty_single_chunk",
+        "chunks_hex": [
+          ""
+        ],
+        "digest_hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "name": "hello_bulk_world",
+        "chunks_hex": [
+          "68656c6c6f20",
+          "62756c6b20",
+          "776f726c64"
+        ],
+        "digest_hex": "2bbc2432f58f7a0357292fc55e86945079e9b69f11d527c3de5dc710e616b909"
+      },
+      {
+        "name": "binary_with_zeros_and_high_bytes",
+        "chunks_hex": [
+          "00ff",
+          "01020304",
+          "fe00"
+        ],
+        "digest_hex": "ed86d3e0abc3cb816518f53dd7caad410c02c7dde73dbaea4ac1f48fe8211c64"
+      }
+    ],
+    "receiver_scenarios": [
+      {
+        "name": "multi_chunk_transfer_completes_and_reads_back_via_stored_source",
+        "opener_device_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+        "transfer_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "store": {},
+        "steps": [
+          {
+            "op": "open",
+            "vector": "manage_request_v1_bulk_open_full",
+            "decision": {
+              "kind": "accept",
+              "window": 4096
+            },
+            "returns": "ok",
+            "code": null,
+            "ack_vector": "bulk_ack_v1_a_initial",
+            "store": {
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ack-seq": "30",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/window": "34303936"
+            }
+          },
+          {
+            "op": "open",
+            "vector": "manage_request_v1_bulk_open_minimal",
+            "decision": {
+              "kind": "accept",
+              "window": 4096
+            },
+            "returns": "error",
+            "code": "already_exists",
+            "ack_vector": null,
+            "store": {
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ack-seq": "30",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/window": "34303936"
+            }
+          },
+          {
+            "op": "data",
+            "vector": "bulk_data_v1_a_seq1",
+            "ack_vector": null,
+            "store": {
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ack-seq": "30",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/window": "34303936"
+            }
+          },
+          {
+            "op": "data",
+            "vector": "bulk_data_v1_a_seq0",
+            "ack_vector": "bulk_ack_v1_a_seq1",
+            "store": {
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ack-seq": "31",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/0": "68656c6c6f20",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/window": "34303936"
+            }
+          },
+          {
+            "op": "data",
+            "vector": "bulk_data_v1_a_seq1",
+            "ack_vector": "bulk_ack_v1_a_seq2",
+            "store": {
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ack-seq": "32",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/0": "68656c6c6f20",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/1": "62756c6b20",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/window": "34303936"
+            }
+          },
+          {
+            "op": "data",
+            "vector": "bulk_data_v1_a_seq2",
+            "ack_vector": "bulk_ack_v1_a_seq3",
+            "store": {
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ack-seq": "33",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/0": "68656c6c6f20",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/1": "62756c6b20",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/2": "776f726c64",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/window": "34303936"
+            }
+          },
+          {
+            "op": "end",
+            "vector": "bulk_end_v1_a_valid",
+            "complete": {
+              "ok": true,
+              "chunk_count": 3
+            },
+            "store": {
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ack-seq": "33",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/0": "68656c6c6f20",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/1": "62756c6b20",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/2": "776f726c64",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/window": "34303936"
+            }
+          },
+          {
+            "op": "stored_source",
+            "from_seq": 0,
+            "chunks_hex": [
+              "68656c6c6f20",
+              "62756c6b20",
+              "776f726c64"
+            ],
+            "store": {
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ack-seq": "33",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/0": "68656c6c6f20",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/1": "62756c6b20",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/2": "776f726c64",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/window": "34303936"
+            }
+          },
+          {
+            "op": "stored_source",
+            "from_seq": 1,
+            "chunks_hex": [
+              "62756c6b20",
+              "776f726c64"
+            ],
+            "store": {
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ack-seq": "33",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/0": "68656c6c6f20",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/1": "62756c6b20",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/2": "776f726c64",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/window": "34303936"
+            }
+          },
+          {
+            "op": "stored_source",
+            "from_seq": 3,
+            "chunks_hex": [],
+            "store": {
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ack-seq": "33",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/0": "68656c6c6f20",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/1": "62756c6b20",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/chunk/2": "776f726c64",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/window": "34303936"
+            }
+          }
+        ]
+      },
+      {
+        "name": "empty_transfer_with_extension_open_verifies_empty_sha256",
+        "opener_device_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+        "transfer_id_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "store": {},
+        "steps": [
+          {
+            "op": "open",
+            "vector": "manage_request_v1_bulk_open_with_extension",
+            "decision": {
+              "kind": "accept",
+              "window": 1024
+            },
+            "returns": "ok",
+            "code": null,
+            "ack_vector": "bulk_ack_v1_b_initial",
+            "store": {
+              "bulk/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/ack-seq": "30",
+              "bulk/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/window": "31303234"
+            }
+          },
+          {
+            "op": "end",
+            "vector": "bulk_end_v1_b_empty",
+            "complete": {
+              "ok": true,
+              "chunk_count": 0
+            },
+            "store": {
+              "bulk/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/ack-seq": "30",
+              "bulk/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/window": "31303234"
+            }
+          }
+        ]
+      },
+      {
+        "name": "digest_mismatch_on_bulk_end_is_reported_corrupt",
+        "opener_device_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+        "transfer_id_hex": "cccccccccccccccccccccccccccccccc",
+        "store": {},
+        "steps": [
+          {
+            "op": "open",
+            "vector": "manage_request_v1_bulk_open_c",
+            "decision": {
+              "kind": "accept",
+              "window": 4096
+            },
+            "returns": "ok",
+            "code": null,
+            "ack_vector": "bulk_ack_v1_c_initial",
+            "store": {
+              "bulk/cccccccccccccccccccccccccccccccc/ack-seq": "30",
+              "bulk/cccccccccccccccccccccccccccccccc/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/cccccccccccccccccccccccccccccccc/window": "34303936"
+            }
+          },
+          {
+            "op": "data",
+            "vector": "bulk_data_v1_c_seq0",
+            "ack_vector": "bulk_ack_v1_c_seq1",
+            "store": {
+              "bulk/cccccccccccccccccccccccccccccccc/ack-seq": "31",
+              "bulk/cccccccccccccccccccccccccccccccc/chunk/0": "7061796c6f6164",
+              "bulk/cccccccccccccccccccccccccccccccc/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/cccccccccccccccccccccccccccccccc/window": "34303936"
+            }
+          },
+          {
+            "op": "end",
+            "vector": "bulk_end_v1_c_mismatch",
+            "complete": {
+              "ok": false,
+              "chunk_count": 1
+            },
+            "store": {
+              "bulk/cccccccccccccccccccccccccccccccc/ack-seq": "31",
+              "bulk/cccccccccccccccccccccccccccccccc/chunk/0": "7061796c6f6164",
+              "bulk/cccccccccccccccccccccccccccccccc/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/cccccccccccccccccccccccccccccccc/window": "34303936"
+            }
+          }
+        ]
+      },
+      {
+        "name": "rejected_open_writes_nothing_and_ignores_subsequent_data",
+        "opener_device_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+        "transfer_id_hex": "dddddddddddddddddddddddddddddddd",
+        "store": {},
+        "steps": [
+          {
+            "op": "open",
+            "vector": "manage_request_v1_bulk_open_d",
+            "decision": {
+              "kind": "reject",
+              "reason": "no thanks"
+            },
+            "returns": "error",
+            "code": "denied",
+            "ack_vector": null,
+            "store": {}
+          },
+          {
+            "op": "data",
+            "vector": "bulk_data_v1_a_seq0",
+            "ack_vector": null,
+            "store": {}
+          }
+        ]
+      },
+      {
+        "name": "cancel_deregisters_connection_while_preserving_persisted_chunks",
+        "opener_device_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+        "transfer_id_hex": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "store": {},
+        "steps": [
+          {
+            "op": "open",
+            "vector": "manage_request_v1_bulk_open_e",
+            "decision": {
+              "kind": "accept",
+              "window": 2048
+            },
+            "returns": "ok",
+            "code": null,
+            "ack_vector": "bulk_ack_v1_e_initial",
+            "store": {
+              "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/ack-seq": "30",
+              "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/window": "32303438"
+            }
+          },
+          {
+            "op": "data",
+            "vector": "bulk_data_v1_e_seq0",
+            "ack_vector": "bulk_ack_v1_e_seq1",
+            "store": {
+              "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/ack-seq": "31",
+              "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/chunk/0": "7061796c6f6164",
+              "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/window": "32303438"
+            }
+          },
+          {
+            "op": "cancel",
+            "vector": "manage_request_v1_bulk_cancel_e_reason",
+            "returns": "ok",
+            "code": null,
+            "store": {
+              "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/ack-seq": "31",
+              "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/chunk/0": "7061796c6f6164",
+              "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/window": "32303438"
+            }
+          },
+          {
+            "op": "data",
+            "vector": "bulk_data_v1_e_seq1",
+            "ack_vector": null,
+            "store": {
+              "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/ack-seq": "31",
+              "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/chunk/0": "7061796c6f6164",
+              "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/opener": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bulk/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/window": "32303438"
+            }
+          }
+        ]
+      }
+    ],
+    "sender_command_cases": [
+      {
+        "name": "malformed_resume_with_short_transfer_id_is_refused",
+        "rust_only": false,
+        "open_transfer_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "open_target_device_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "command_wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a2646b696e6466666f6c64657264706174686a2f7472616e736665727367636f6d6d616e64a264766572626962756c6b3a7265616466706172616d73a364766572626b62756c6b2e726573756d656761636b2d736571006b7472616e736665722d696441aa6a726571756573742d69641864",
+        "requester_device_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "expected_outcome": "error",
+        "expected_code": "malformed"
+      },
+      {
+        "name": "malformed_resume_with_negative_ack_seq_is_refused",
+        "rust_only": false,
+        "open_transfer_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "open_target_device_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "command_wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a2646b696e6466666f6c64657264706174686a2f7472616e736665727367636f6d6d616e64a264766572626962756c6b3a7265616466706172616d73a364766572626b62756c6b2e726573756d656761636b2d736571206b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6a726571756573742d69641865",
+        "requester_device_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "expected_outcome": "error",
+        "expected_code": "malformed"
+      },
+      {
+        "name": "resume_for_unknown_transfer_is_refused",
+        "rust_only": false,
+        "open_transfer_id_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "open_target_device_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "command_wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a2646b696e6466666f6c64657264706174686a2f7472616e736665727367636f6d6d616e64a264766572626962756c6b3a7265616466706172616d73a364766572626b62756c6b2e726573756d656761636b2d736571016b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6a726571756573742d69641866",
+        "requester_device_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "expected_outcome": "error",
+        "expected_code": "unknown_transfer"
+      },
+      {
+        "name": "obligation_2_resume_from_wrong_peer_device_is_refused",
+        "rust_only": true,
+        "open_transfer_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "open_target_device_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "command_wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a2646b696e6466666f6c64657264706174686a2f7472616e736665727367636f6d6d616e64a264766572626962756c6b3a7265616466706172616d73a364766572626b62756c6b2e726573756d656761636b2d736571016b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6a726571756573742d69641867",
+        "requester_device_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+        "expected_outcome": "error",
+        "expected_code": "denied"
+      },
+      {
+        "name": "obligation_2_resume_from_unauthenticated_peer_is_refused",
+        "rust_only": true,
+        "open_transfer_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "open_target_device_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "command_wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a2646b696e6466666f6c64657264706174686a2f7472616e736665727367636f6d6d616e64a264766572626962756c6b3a7265616466706172616d73a364766572626b62756c6b2e726573756d656761636b2d736571016b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6a726571756573742d69641868",
+        "requester_device_hex": null,
+        "expected_outcome": "error",
+        "expected_code": "denied"
+      },
+      {
+        "name": "resume_from_matching_target_device_succeeds",
+        "rust_only": false,
+        "open_transfer_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "open_target_device_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "command_wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a2646b696e6466666f6c64657264706174686a2f7472616e736665727367636f6d6d616e64a264766572626962756c6b3a7265616466706172616d73a364766572626b62756c6b2e726573756d656761636b2d736571016b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6a726571756573742d69641869",
+        "requester_device_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "expected_outcome": "ok",
+        "expected_code": null
+      },
+      {
+        "name": "malformed_cancel_is_refused",
+        "rust_only": false,
+        "open_transfer_id_hex": null,
+        "open_target_device_hex": null,
+        "command_wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a2646b696e6466666f6c64657264706174686a2f7472616e736665727367636f6d6d616e64a264766572626a62756c6b3a777269746566706172616d73a264766572626b62756c6b2e63616e63656c6b7472616e736665722d69644201026a726571756573742d6964186a",
+        "requester_device_hex": null,
+        "expected_outcome": "error",
+        "expected_code": "malformed"
+      },
+      {
+        "name": "valid_cancel_succeeds",
+        "rust_only": false,
+        "open_transfer_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "open_target_device_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "command_wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a2646b696e6466666f6c64657264706174686a2f7472616e736665727367636f6d6d616e64a264766572626a62756c6b3a777269746566706172616d73a364766572626b62756c6b2e63616e63656c66726561736f6e64646f6e656b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6a726571756573742d6964186b",
+        "requester_device_hex": null,
+        "expected_outcome": "ok",
+        "expected_code": null
+      }
+    ],
+    "counts": {
+      "command_builders": 5,
+      "storage_keys": 2,
+      "digest_cases": 4,
+      "receiver_scenarios": 5,
+      "sender_command_cases": 8
+    }
+  }
+}
