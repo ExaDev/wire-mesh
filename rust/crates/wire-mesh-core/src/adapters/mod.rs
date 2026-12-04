@@ -4,6 +4,8 @@
 mod framing;
 #[cfg(feature = "fs")]
 pub mod fs_storage;
+#[cfg(feature = "lan-discovery")]
+pub mod lan_discovery;
 pub mod memory_storage;
 pub mod monotonic_clock;
 pub mod node_identity;
@@ -17,6 +19,11 @@ pub mod ws_transport;
 
 #[cfg(feature = "fs")]
 pub use fs_storage::FsStorage;
+#[cfg(feature = "lan-discovery")]
+pub use lan_discovery::{
+    LanDiscoveredPeer, LanDiscovery, LanDiscoveryConfig, DEFAULT_ANNOUNCE_INTERVAL,
+    DEFAULT_MULTICAST_GROUP, DEFAULT_MULTICAST_PORT,
+};
 pub use memory_storage::MemoryStorage;
 pub use monotonic_clock::MonotonicClock;
 pub use node_identity::NodeIdentity;
