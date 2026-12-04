@@ -335,7 +335,7 @@ async fn run_scenario(scenario: &Scenario) -> Check {
                 }
             }
         }
-        let held = snapshot(&root).map_err(&at)?;
+        let held = snapshot(&root).map_err(at)?;
         if held != step.directory {
             return Err(at(format!(
                 "expected the directory {:?}, got {:?}",
