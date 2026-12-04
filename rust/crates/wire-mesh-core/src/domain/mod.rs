@@ -2,6 +2,8 @@
 
 pub mod advert_extension_policy;
 pub mod bulk;
+pub mod capability_grant;
+pub mod capability_request;
 pub mod coordinator_election;
 pub mod cose;
 pub mod data_sync;
@@ -52,6 +54,20 @@ pub use bulk::{
 };
 #[cfg(feature = "net")]
 pub use bulk::{BulkOfferHandler, BulkResumedCallback, RelayedManageSender, SessionBulkLink};
+#[cfg(feature = "net")]
+pub use capability_grant::send_capability_grant_via;
+pub use capability_grant::{
+    build_capability_grant_command, parse_capability_grant, send_capability_grant,
+    CapabilityGrantCallback, CapabilityGrantEvent, CapabilityGrantHandler,
+    CapabilityGrantHandlerOptions, CAPABILITY_GRANT_VERB,
+};
+#[cfg(feature = "net")]
+pub use capability_request::request_capability_via;
+pub use capability_request::{
+    build_capability_request_command, request_capability, CapabilityGrantDecision,
+    CapabilityGrantRequestEvent, CapabilityRequestCallback, CapabilityRequestError,
+    CapabilityRequestHandler, CapabilityRequestHandlerOptions, MANAGE_REQUEST_CAPABILITY,
+};
 pub use coordinator_election::{
     is_supersedable_term, ClaimRefusal, CoordinatorClaim, CoordinatorElection, EvaluationOutcome,
 };
