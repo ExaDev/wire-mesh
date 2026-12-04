@@ -1733,8 +1733,8 @@ mod tests {
     #[tokio::test]
     async fn built_in_path_trace_and_overload_limit_work() {
         let (a, b) = tcp_pair().await;
-        let registry = HandlerRegistry::new()
-            .register("example.com/slow:op", Arc::new(NeverRespondsHandler));
+        let registry =
+            HandlerRegistry::new().register("example.com/slow:op", Arc::new(NeverRespondsHandler));
         let (session_a, _events_a) = Session::accept(a, [], HandlerRegistry::new())
             .await
             .expect("accept a");

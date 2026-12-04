@@ -71,7 +71,9 @@ impl From<Arc<dyn Connection>> for HubConnection {
 
 impl core::fmt::Debug for HubConnection {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("HubConnection").field("id", &self.id).finish()
+        f.debug_struct("HubConnection")
+            .field("id", &self.id)
+            .finish()
     }
 }
 
@@ -504,7 +506,9 @@ impl RelayHub {
             let _ = target.send(forwarded.clone()).await;
         }
         if !catch_up.is_empty() {
-            let _ = conn.send(Frame::Gossip(GossipFrame { peers: catch_up })).await;
+            let _ = conn
+                .send(Frame::Gossip(GossipFrame { peers: catch_up }))
+                .await;
         }
         Ok(())
     }
@@ -842,7 +846,10 @@ mod tests {
             .expect("send bad advert");
         // Verify bare Ping replies with Pong while connection stays open.
         alice_conn.send(Frame::Ping(PingFrame)).await.expect("ping");
-        assert_eq!(next_frame(&mut alice_rx).await, Some(Frame::Pong(PongFrame)));
+        assert_eq!(
+            next_frame(&mut alice_rx).await,
+            Some(Frame::Pong(PongFrame))
+        );
         assert_eq!(refused.lock().expect("lock").len(), 1);
 
         // Send valid advert for Alice.
@@ -942,10 +949,7 @@ mod tests {
             .send(Frame::Gossip(GossipFrame { peers: vec![a_adv] }))
             .await
             .expect("a gossip");
-        alice_c
-            .send(Frame::Ping(PingFrame))
-            .await
-            .expect("a ping");
+        alice_c.send(Frame::Ping(PingFrame)).await.expect("a ping");
         assert_eq!(next_frame(&mut a_rx).await, Some(Frame::Pong(PongFrame)));
 
         let mut bob_c = tcp.connect(&guard.address()).await.expect("bob connect");
@@ -955,8 +959,14 @@ mod tests {
             .await
             .expect("b gossip");
         // Drain initial cross-gossip/catch-up frames.
-        assert!(matches!(next_frame(&mut a_rx).await, Some(Frame::Gossip(_))));
-        assert!(matches!(next_frame(&mut b_rx).await, Some(Frame::Gossip(_))));
+        assert!(matches!(
+            next_frame(&mut a_rx).await,
+            Some(Frame::Gossip(_))
+        ));
+        assert!(matches!(
+            next_frame(&mut b_rx).await,
+            Some(Frame::Gossip(_))
+        ));
 
         // Alice pairs to Bob and sends relay-data, then Alice deposits a DataHave to the hub mailbox.
         alice_c
@@ -1006,13 +1016,11 @@ mod tests {
             }))
         );
         alice_c
-            .send(Frame::DataEntries(
-                wire_mesh_wire::data::DataEntriesFrame {
-                    peer: alice_dev,
-                    from_seq: 0,
-                    entries: vec![b"offline-msg".to_vec()],
-                },
-            ))
+            .send(Frame::DataEntries(wire_mesh_wire::data::DataEntriesFrame {
+                peer: alice_dev,
+                from_seq: 0,
+                entries: vec![b"offline-msg".to_vec()],
+            }))
             .await
             .expect("data-entries");
         alice_c.close().await.expect("close alice");
@@ -1027,13 +1035,11 @@ mod tests {
             .expect("bob data-request");
         assert_eq!(
             next_frame(&mut b_rx).await,
-            Some(Frame::DataEntries(
-                wire_mesh_wire::data::DataEntriesFrame {
-                    peer: alice_dev,
-                    from_seq: 0,
-                    entries: vec![b"offline-msg".to_vec()],
-                }
-            ))
+            Some(Frame::DataEntries(wire_mesh_wire::data::DataEntriesFrame {
+                peer: alice_dev,
+                from_seq: 0,
+                entries: vec![b"offline-msg".to_vec()],
+            }))
         );
         bob_c.close().await.expect("close bob");
 
@@ -1055,10 +1061,9 @@ mod tests {
             Session::accept(s_conn, domains.clone(), HandlerRegistry::new())
                 .await
                 .expect("s sess");
-        let (c_sess, mut c_events) =
-            Session::accept(c_conn, domains, HandlerRegistry::new())
-                .await
-                .expect("c sess");
+        let (c_sess, mut c_events) = Session::accept(c_conn, domains, HandlerRegistry::new())
+            .await
+            .expect("c sess");
         assert!(matches!(
             s_events.recv().await,
             Some(SessionEvent::HandshakeNegotiated { .. })
@@ -1073,7 +1078,9 @@ mod tests {
     #[tokio::test]
     async fn export_and_restore_connections_and_fronting_uplink() {
         let hub_id = Arc::new(NodeIdentity::generate_ed25519());
-        let upstream = Arc::new(RelayHub::new(RelayHubOptions::new(Arc::clone(&hub_id) as Arc<dyn Identity>)));
+        let upstream = Arc::new(RelayHub::new(RelayHubOptions::new(
+            Arc::clone(&hub_id) as Arc<dyn Identity>
+        )));
         let gateway = Arc::new(RelayHub::new(RelayHubOptions::new(hub_id)));
 
         let tcp = TcpTransport::new();
@@ -1108,7 +1115,10 @@ mod tests {
         let remote_id = NodeIdentity::generate_ed25519();
         let local_id = NodeIdentity::generate_ed25519();
 
-        let mut remote_c = tcp.connect(&up_guard.address()).await.expect("remote connect");
+        let mut remote_c = tcp
+            .connect(&up_guard.address())
+            .await
+            .expect("remote connect");
         let mut remote_rx = remote_c.receive().expect("remote rx");
         remote_c
             .send(Frame::Gossip(GossipFrame {
@@ -1117,11 +1127,17 @@ mod tests {
             .await
             .expect("remote gossip");
 
-        let gw_uplink = tcp.connect(&up_guard.address()).await.expect("uplink connect");
+        let gw_uplink = tcp
+            .connect(&up_guard.address())
+            .await
+            .expect("uplink connect");
         let gw_for_task = Arc::clone(&gateway);
         let uplink_task = tokio::spawn(async move { gw_for_task.handle_uplink(gw_uplink).await });
 
-        let mut local_c = tcp.connect(&gw_guard.address()).await.expect("local connect");
+        let mut local_c = tcp
+            .connect(&gw_guard.address())
+            .await
+            .expect("local connect");
         let mut local_rx = local_c.receive().expect("local rx");
         local_c
             .send(Frame::Gossip(GossipFrame {
@@ -1179,8 +1195,10 @@ mod tests {
         );
 
         // Verify export/restore preserves state in a successor hub.
-        let dummy1: Arc<dyn Connection> = Arc::from(tcp.connect(&up_guard.address()).await.expect("d1"));
-        let dummy2: Arc<dyn Connection> = Arc::from(tcp.connect(&up_guard.address()).await.expect("d2"));
+        let dummy1: Arc<dyn Connection> =
+            Arc::from(tcp.connect(&up_guard.address()).await.expect("d1"));
+        let dummy2: Arc<dyn Connection> =
+            Arc::from(tcp.connect(&up_guard.address()).await.expect("d2"));
         let hub1 = RelayHub::new(RelayHubOptions::new(Arc::new(
             NodeIdentity::generate_ed25519(),
         )));
