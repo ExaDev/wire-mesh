@@ -13,9 +13,8 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
-# None of the crates is on crates.io. cargo-deny treats a path dependency with no version in a publishable crate as a wildcard, so this is what lets `wildcards = "deny"` hold for third-party dependencies only; publishing a crate removes it for that crate.
-publish = false
 repository = "https://github.com/ExaDev/wire-mesh"
+homepage = "https://github.com/ExaDev/wire-mesh"
 
 [workspace.dependencies]
 # Pinned exactly, not a caret range: the 2.x line changed the Encode/Decode trait shapes and CborLen surface relative to the widely documented 0.2x series, and the hand-written impls here are written against 2.2.2's shapes.

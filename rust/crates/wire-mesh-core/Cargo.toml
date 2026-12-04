@@ -5,9 +5,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
 repository.workspace = true
-readme = "../README.md"
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["wire-mesh", "mesh", "p2p", "capability", "transport"]
+categories = ["network-programming", "asynchronous", "cryptography", "authentication"]
 
 [features]
 # "net" gates tcp_transport.rs's own tokio::net/mio dependency behind an opt-out feature, default-on so every existing native consumer is unaffected. A consumer that never needs TCP transport -- most concretely, wire-mesh-threshold-wasm, whose entire wasm32-unknown-unknown build target has no mio support at all -- depends on this crate with `default-features = false` to skip it, rather than pulling in a networking stack a WASM crypto binding has no use for.
@@ -25,7 +27,7 @@ lan-discovery = ["net", "dep:socket2"]
 conformance = []
 
 [dependencies]
-wire-mesh-wire = { path = "../wire-mesh-wire" }
+wire-mesh-wire = { path = "../wire-mesh-wire", version = "0.1.0" }
 async-trait = { workspace = true }
 futures-core = { workspace = true }
 # Not `{ workspace = true }`: the workspace-level tokio dependency pins a fixed feature set unconditionally (feature unification would otherwise always pull "net" in regardless of this crate's own Cargo feature), so "net"'s tokio features are added explicitly above instead.
