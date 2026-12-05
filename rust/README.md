@@ -4,6 +4,7 @@ The Rust implementation of wire-mesh: a Cargo workspace whose core crate mirrors
 
 ```
 crates/
+  wire-mesh/                   Unified Rust facade crate re-exporting wire-mesh-wire (`wire`), wire-mesh-core (`core`, `ports`, `domain`, `adapters`), and optional wire-mesh-threshold (`threshold` feature).
   wire-mesh-wire/              The CDDL model + CDE codec. One hand-written module per CDDL rule family
                                (identity, handshake, tokens, transport, management, streaming, exec,
                                data, discovery, frame, bulk, room, secure-channel, threshold, webrtc)
@@ -52,7 +53,7 @@ The root `justfile` already dispatches the workspace checks (`just build`, `just
 
 ## Publishing
 
-Three workspace crates are publishable to crates.io in dependency order (`wire-mesh-wire`, `wire-mesh-core`, `wire-mesh-threshold`), while `wire-mesh-threshold-wasm` and `wire-mesh-conformance` stay workspace-private with `publish = false`. All publishable crates share `[workspace.package].version` and declare matching sibling path+version constraints so multi-crate packaging and `cargo-deny` (`wildcards = "deny"`) succeed cleanly.
+Four workspace crates are publishable to crates.io in dependency order (`wire-mesh-wire`, `wire-mesh-core`, `wire-mesh-threshold`, `wire-mesh`), while `wire-mesh-threshold-wasm` and `wire-mesh-conformance` stay workspace-private with `publish = false`. All publishable crates share `[workspace.package].version` and declare matching sibling path+version constraints so multi-crate packaging and `cargo-deny` (`wildcards = "deny"`) succeed cleanly.
 
 CI verifies packaging on every run in the `crates` job of `.github/workflows/ci.yml` using `cargo metadata --locked --no-deps --format-version 1` and `jq` (checking that all publishable crates share `[workspace.package].version` and matching sibling path dependency constraints, and ordering them topologically), followed by `cargo package --locked --list` and `cargo publish --locked --dry-run`. Actual uploads run in `publish-crates` on `refs/tags/v*` pushes and manual `workflow_dispatch` runs using OIDC trusted publishing (`rust-lang/crates-io-auth-action`), querying `https://index.crates.io` with `curl` and `jq` so only versions not yet on crates.io are published in dependency order with `cargo publish --locked`. Because crates.io trusted publishing configures crates that already exist (or pending publishers), perform a one-time initial crates.io registration and first publish with an API token (or register a pending publisher) and configure each crate's trusted publisher for `ExaDev/wire-mesh` and `ci.yml` before `publish-crates` can upload releases automatically.
 

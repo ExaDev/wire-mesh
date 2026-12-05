@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/wire-mesh",
     "crates/wire-mesh-wire",
     "crates/wire-mesh-core",
     "crates/wire-mesh-conformance",
