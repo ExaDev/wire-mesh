@@ -206,6 +206,7 @@ allow = [
     { crate = "windows_x86_64_gnu", reason = "pulled in by windows-targets" },
     { crate = "windows_x86_64_gnullvm", reason = "pulled in by windows-targets" },
     { crate = "windows_x86_64_msvc", reason = "pulled in by windows-targets" },
+    { crate = "wire-mesh", reason = "workspace crate" },
     { crate = "wire-mesh-conformance", reason = "workspace crate" },
     { crate = "wire-mesh-core", reason = "workspace crate" },
     { crate = "wire-mesh-threshold", reason = "workspace crate" },
