@@ -128,7 +128,7 @@ allow = [
     { crate = "mio", reason = "pulled in by tokio" },
     { crate = "nu-ansi-term", reason = "pulled in by wasm-bindgen-test" },
     { crate = "num-traits", reason = "pulled in by crypto-bigint, wasm-bindgen-test" },
-    { crate = "once_cell", reason = "pulled in by primeorder, rustls, wasm-bindgen" },
+    { crate = "once_cell", reason = "pulled in by primeorder, rustls" },
     { crate = "oorandom", reason = "pulled in by wasm-bindgen-test" },
     { crate = "opaque-debug", reason = "pulled in by ghash, polyval" },
     { crate = "p256", reason = "ECDSA P-256 signatures and ECDH key agreement" },
