@@ -1,0 +1,29 @@
+[package]
+name = "wire-mesh"
+description = "Unified Rust facade for the wire-mesh peer-to-peer capability mesh protocol, re-exporting wire-mesh-wire, wire-mesh-core, and optional wire-mesh-threshold"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["wire-mesh", "mesh", "p2p", "capability", "transport"]
+categories = ["network-programming", "asynchronous", "cryptography", "authentication", "encoding"]
+
+[features]
+default = ["net", "fs", "tls"]
+net = ["wire-mesh-core/net"]
+fs = ["wire-mesh-core/fs"]
+tls = ["wire-mesh-core/tls"]
+websocket = ["wire-mesh-core/websocket"]
+lan-discovery = ["wire-mesh-core/lan-discovery"]
+threshold = ["dep:wire-mesh-threshold"]
+
+[dependencies]
+wire-mesh-wire = { path = "../wire-mesh-wire", version = "0.1.0" }
+wire-mesh-core = { path = "../wire-mesh-core", version = "0.1.0", default-features = false }
+wire-mesh-threshold = { path = "../wire-mesh-threshold", version = "0.1.0", optional = true }
+
+[lints]
+workspace = true
