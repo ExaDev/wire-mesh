@@ -306,3 +306,55 @@ describe("the public hub's extension policy", () => {
     expect(b.frames()).toHaveLength(1);
   });
 });
+
+describe("per-socket frame ordering and teardown", () => {
+  it("processes a concurrent gossip and relay-connect on one socket in FIFO order", async () => {
+    const peerA = await createTestPeer();
+    const peerB = await createTestPeer();
+    const a = new FakeHubSocket();
+    const b = new FakeHubSocket();
+    const hub = evict([a, b]);
+    hub.accept(a);
+    hub.accept(b);
+    await hub.message(b, arrayBufferFor(peerB.gossip));
+
+    await Promise.all([
+      hub.message(a, arrayBufferFor(peerA.gossip)),
+      hub.message(
+        a,
+        arrayBufferFor({ type: "relay-connect", "target-device": peerB.device }),
+      ),
+    ]);
+
+    expect(b.frames()).toEqual([
+      peerA.gossip,
+      {
+        type: "relay-inbound",
+        "source-device": peerA.device,
+        "target-device": peerB.device,
+      },
+    ]);
+  });
+
+  it("drops queued frames after forget is called while an earlier frame is in flight", async () => {
+    const peerA = await createTestPeer();
+    const peerB = await createTestPeer();
+    const a = new FakeHubSocket();
+    const b = new FakeHubSocket();
+    const hub = evict([a, b]);
+    hub.accept(a);
+    hub.accept(b);
+    await hub.message(b, arrayBufferFor(peerB.gossip));
+
+    const first = hub.message(a, arrayBufferFor(peerA.gossip));
+    const second = hub.message(
+      a,
+      arrayBufferFor({ type: "relay-connect", "target-device": peerB.device }),
+    );
+    hub.forget(a);
+    await Promise.all([first, second]);
+
+    expect(b.frames()).toEqual([]);
+    expect(a.deserializeAttachment()).toBeNull();
+  });
+});
