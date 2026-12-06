@@ -419,8 +419,10 @@ function createSessionCore(
       // relay-data's payload is a byte pipe the hub forwards blindly between an established pairing; only secure-hello and authenticated secure-data inner frames are ever acted on.
       await dispatchRelayedFrame({
         frame,
-        applyHello: async (hello, from) => relayChannels.applyHello(hello, from),
-        openSecureData: async (sealed, from) => relayChannels.open(sealed, from),
+        applyHello: async (hello, from) =>
+          relayChannels.applyHello(hello, from),
+        openSecureData: async (sealed, from) =>
+          relayChannels.open(sealed, from),
         recordReceived: (received) => {
           recordFrame({ direction: "received", frame: received });
         },

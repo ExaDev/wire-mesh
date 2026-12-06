@@ -322,7 +322,10 @@ describe("per-socket frame ordering and teardown", () => {
       hub.message(a, arrayBufferFor(peerA.gossip)),
       hub.message(
         a,
-        arrayBufferFor({ type: "relay-connect", "target-device": peerB.device }),
+        arrayBufferFor({
+          type: "relay-connect",
+          "target-device": peerB.device,
+        }),
       ),
     ]);
 
