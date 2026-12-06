@@ -1,3 +1,15 @@
+## [1.2.0](https://github.com/ExaDev/wire-mesh/compare/wire-mesh-sfu%401.1.32...wire-mesh-sfu%401.2.0) (2026-12-06)
+
+### Features
+
+* **core:** route relayed core/bulk frames through MeshSession ([2aaf60e](https://github.com/ExaDev/wire-mesh/commit/2aaf60efb7c6e15f5b68e3bca48e498f35ed1eda))
+
+
+### Dependencies
+
+- Updated wire-mesh-core to 4.4.0
+- Updated wire-mesh to 3.6.34
+
 ## [1.1.32](https://github.com/ExaDev/wire-mesh/compare/wire-mesh-sfu%401.1.31...wire-mesh-sfu%401.1.32) (2026-12-06)
 
 

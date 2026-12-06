@@ -1,3 +1,18 @@
+## [2.4.3](https://github.com/ExaDev/wire-mesh/compare/%40exadev%2Fwire-mesh-cloudflare-hub%402.4.2...%40exadev%2Fwire-mesh-cloudflare-hub%402.4.3) (2026-12-06)
+
+### Bug Fixes
+
+* **cloudflare-hub:** serialise incoming frames per socket in hibernating hub ([ddf054b](https://github.com/ExaDev/wire-mesh/commit/ddf054bcd8e36d1c0099150a3d8d524305650180))
+
+### Styles
+
+* format hub queue and relayed bulk files ([4f6a571](https://github.com/ExaDev/wire-mesh/commit/4f6a57197b8c4f78d8813db66c1257c0fe703e06))
+
+
+### Dependencies
+
+- Updated wire-mesh-core to 4.4.0
+
 ## [2.4.2](https://github.com/ExaDev/wire-mesh/compare/%40exadev%2Fwire-mesh-cloudflare-hub%402.4.1...%40exadev%2Fwire-mesh-cloudflare-hub%402.4.2) (2026-12-04)
 
 

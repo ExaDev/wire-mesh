@@ -1,3 +1,14 @@
+## [2.19.0](https://github.com/ExaDev/wire-mesh/compare/%40exadev%2Fwire-mesh-web-console%402.18.22...%40exadev%2Fwire-mesh-web-console%402.19.0) (2026-12-06)
+
+### Features
+
+* **core:** route relayed core/bulk frames through MeshSession ([2aaf60e](https://github.com/ExaDev/wire-mesh/commit/2aaf60efb7c6e15f5b68e3bca48e498f35ed1eda))
+
+
+### Dependencies
+
+- Updated wire-mesh-core to 4.4.0
+
 ## [2.18.22](https://github.com/ExaDev/wire-mesh/compare/%40exadev%2Fwire-mesh-web-console%402.18.21...%40exadev%2Fwire-mesh-web-console%402.18.22) (2026-12-06)
 
 ### Miscellaneous Chores

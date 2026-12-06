@@ -1,3 +1,13 @@
+## [4.4.0](https://github.com/ExaDev/wire-mesh/compare/wire-mesh-core%404.3.0...wire-mesh-core%404.4.0) (2026-12-06)
+
+### Features
+
+* **core:** route relayed core/bulk frames through MeshSession ([2aaf60e](https://github.com/ExaDev/wire-mesh/commit/2aaf60efb7c6e15f5b68e3bca48e498f35ed1eda))
+
+### Styles
+
+* format hub queue and relayed bulk files ([4f6a571](https://github.com/ExaDev/wire-mesh/commit/4f6a57197b8c4f78d8813db66c1257c0fe703e06))
+
 ## [4.3.0](https://github.com/ExaDev/wire-mesh/compare/wire-mesh-core%404.2.14...wire-mesh-core%404.3.0) (2026-12-04)
 
 ### Features
