@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MantineProvider } from "@mantine/core";
 import { CertificateTrustPanel } from "../src/components/CertificateTrustPanel.js";
-import { formatFingerprint } from "../src/certificate-trust.js";
+import { formatFingerprint } from "wire-mesh-browser/certificate-trust";
 import type {
   NodeCertificateChange,
   TrustPrompt,

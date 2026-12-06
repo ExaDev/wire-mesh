@@ -7,8 +7,8 @@ import type {
   TokenClaims,
 } from "wire-mesh-core/generated/protocol";
 import type { IdentityPort } from "wire-mesh-core/ports/identity";
-import { createWebCryptoIdentity } from "../src/adapters/web-crypto-identity.js";
-import { decodeGrantClaims, grantStatus } from "../src/grants.js";
+import { createWebCryptoIdentity } from "wire-mesh-browser/adapters/web-crypto-identity";
+import { decodeGrantClaims, grantStatus } from "wire-mesh-browser/grants";
 import { mintGrant } from "../src/mint-grant.js";
 import type { MintGrantInput } from "../src/mint-grant.js";
 

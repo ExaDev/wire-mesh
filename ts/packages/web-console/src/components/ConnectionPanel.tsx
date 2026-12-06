@@ -1,6 +1,6 @@
 // One open relay/hub connection's own UI: status line, ping/disconnect controls, peer directory, and frame log. All behaviour lives in wire-mesh-core's own mesh-session domain module; this component only renders whatever useMeshSessionEvents last reported and forwards clicks back onto the session.
 
-import { startInBackground } from "../background.js";
+import { startInBackground } from "wire-mesh-browser/background";
 import { Alert, Button, Card, Group, Text, Tooltip } from "@mantine/core";
 import type {
   MeshSession,
@@ -22,8 +22,8 @@ import { useConnectionHealth } from "../hooks/use-connection-health.js";
 import { useNow } from "../hooks/use-now.js";
 import { certificateActivity } from "../activity.js";
 import { formatAgo } from "../format-duration.js";
-import { presentedCertificates } from "../certificate-trust.js";
-import { toDialAddress } from "../dial-address.js";
+import { presentedCertificates } from "wire-mesh-browser/certificate-trust";
+import { toDialAddress } from "wire-mesh-browser/dial-address";
 import type { NodeCertificateChange } from "../hooks/use-certificate-trust.js";
 import { ActivityLog } from "./ActivityLog.js";
 import { ConnectionHealth } from "./ConnectionHealth.js";

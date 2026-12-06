@@ -3,6 +3,7 @@ import { createHash, webcrypto } from "node:crypto";
 import { encode, cdeEncodeOptions } from "cbor2";
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_IDENTITY_STORAGE_KEY,
   createPersistedWebCryptoIdentity,
   createWebCryptoIdentity,
   deriveDeviceId,
@@ -191,13 +192,31 @@ describe("createPersistedWebCryptoIdentity", () => {
       dbName: crypto.randomUUID(),
     });
     await storage.set(
-      "web-console/identity/es256",
+      DEFAULT_IDENTITY_STORAGE_KEY,
       new Uint8Array(encode({ garbage: true }, cdeEncodeOptions)),
     );
 
     await expect(createPersistedWebCryptoIdentity(storage)).rejects.toThrow(
       "stored identity envelope is malformed",
     );
+  });
+
+  it("isolates identities by storageKey when one is provided", async () => {
+    const storage = await createIndexedDbStorage({
+      dbName: crypto.randomUUID(),
+    });
+    const first = await createPersistedWebCryptoIdentity(storage, {
+      storageKey: "custom/identity/a",
+    });
+    const second = await createPersistedWebCryptoIdentity(storage, {
+      storageKey: "custom/identity/b",
+    });
+    const reloaded = await createPersistedWebCryptoIdentity(storage, {
+      storageKey: "custom/identity/a",
+    });
+
+    expect(bytesEqual(first.deviceId, second.deviceId)).toBe(false);
+    expect(bytesEqual(first.deviceId, reloaded.deviceId)).toBe(true);
   });
 });
 

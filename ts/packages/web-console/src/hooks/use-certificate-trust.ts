@@ -2,18 +2,18 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Clock } from "wire-mesh-core/ports/clock";
-import type { CertificateMemory } from "../certificate-memory.js";
+import type { CertificateMemory } from "wire-mesh-browser/certificate-memory";
 import { bytesToHex } from "wire-mesh-core/domain/device-id";
 import { withPinnedHashes } from "wire-mesh-core/domain/pinned-address";
 import {
   assessCertificates,
   observeCertificateChanges,
   presentedCertificates,
-} from "../certificate-trust.js";
+} from "wire-mesh-browser/certificate-trust";
 import type {
   CertificateAssessment,
   CertificateChange,
-} from "../certificate-trust.js";
+} from "wire-mesh-browser/certificate-trust";
 
 /** A decision waiting on the user: the assessment to show, and the promise the dial is waiting on. */
 export interface TrustPrompt {

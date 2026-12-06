@@ -4,12 +4,17 @@ import "@mantine/core/styles.css";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { MantineProvider } from "@mantine/core";
-import { createIndexedDbStorage } from "./adapters/indexeddb-storage.js";
-import { createPersistedWebCryptoIdentity } from "./adapters/web-crypto-identity.js";
-import { createCertificateMemory } from "./certificate-memory.js";
-import { createIdentityBackupService } from "./adapters/identity-backup.js";
-import { createGrantStore } from "./grant-store.js";
-import { createRevocationStore } from "./revocation-store.js";
+import {
+  CONSOLE_DB_NAME,
+  CONSOLE_IDENTITY_BACKUP_FORMAT,
+  CONSOLE_IDENTITY_STORAGE_KEY,
+} from "./console-storage-config.js";
+import { createIndexedDbStorage } from "wire-mesh-browser/adapters/indexeddb-storage";
+import { createPersistedWebCryptoIdentity } from "wire-mesh-browser/adapters/web-crypto-identity";
+import { createCertificateMemory } from "wire-mesh-browser/certificate-memory";
+import { createIdentityBackupService } from "wire-mesh-browser/adapters/identity-backup";
+import { createGrantStore } from "wire-mesh-browser/grant-store";
+import { createRevocationStore } from "wire-mesh-browser/revocation-store";
 import { createPreferencesStore } from "./preferences-store.js";
 import { createNameStore } from "./name-store.js";
 import { createMessageStore } from "./message-store.js";
@@ -17,23 +22,33 @@ import { App } from "./App.js";
 import { PwaUpdatePrompt } from "./components/PwaUpdatePrompt.js";
 import { defaultHubAddress } from "./default-hub-address.js";
 
-const identityStorage = await createIndexedDbStorage();
-const identity = await createPersistedWebCryptoIdentity(identityStorage);
+const dbOptions = { dbName: CONSOLE_DB_NAME };
+const identityStorage = await createIndexedDbStorage(dbOptions);
+const identity = await createPersistedWebCryptoIdentity(identityStorage, {
+  storageKey: CONSOLE_IDENTITY_STORAGE_KEY,
+});
 const clock = { now: () => Date.now() };
-const grants = createGrantStore(await createIndexedDbStorage());
+const grants = createGrantStore(await createIndexedDbStorage(dbOptions));
 const revocations = await createRevocationStore({
-  storage: await createIndexedDbStorage(),
+  storage: await createIndexedDbStorage(dbOptions),
   identity,
   clock,
 });
-const identityBackup = createIdentityBackupService(identityStorage);
-const messageStore = createMessageStore(await createIndexedDbStorage());
-const roomStorage = await createIndexedDbStorage();
-const certificateMemory = createCertificateMemory(
-  await createIndexedDbStorage(),
+const identityBackup = createIdentityBackupService(identityStorage, {
+  storageKey: CONSOLE_IDENTITY_STORAGE_KEY,
+  format: CONSOLE_IDENTITY_BACKUP_FORMAT,
+});
+const messageStore = createMessageStore(
+  await createIndexedDbStorage(dbOptions),
 );
-const nameStore = createNameStore(await createIndexedDbStorage());
-const preferences = createPreferencesStore(await createIndexedDbStorage());
+const roomStorage = await createIndexedDbStorage(dbOptions);
+const certificateMemory = createCertificateMemory(
+  await createIndexedDbStorage(dbOptions),
+);
+const nameStore = createNameStore(await createIndexedDbStorage(dbOptions));
+const preferences = createPreferencesStore(
+  await createIndexedDbStorage(dbOptions),
+);
 const address = defaultHubAddress(import.meta.env.DEV, window.location);
 
 const container = document.getElementById("root");

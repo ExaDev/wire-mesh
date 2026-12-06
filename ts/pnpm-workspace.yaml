@@ -27,5 +27,6 @@ minimumReleaseAgeExclude:
   - trilean-regex
   - trilean
   - web-ui-primitives
+  - wire-mesh-browser
   - wire-mesh-core
 saveExact: true

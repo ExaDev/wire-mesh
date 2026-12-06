@@ -8,8 +8,8 @@ import { MANAGE_REQUEST_CAPABILITY } from "wire-mesh-core/domain/capability-requ
 import { CapabilityRequestRefusedError } from "wire-mesh-core/domain/capability-request";
 import type { VerifyCapabilityTokenOptions } from "wire-mesh-core/domain/tokens";
 import { scopeNarrows } from "wire-mesh-core/domain/token-scope";
-import type { GrantStore } from "./grant-store.js";
-import { grantStatus } from "./grants.js";
+import type { GrantStore } from "wire-mesh-browser/grant-store";
+import { grantStatus } from "wire-mesh-browser/grants";
 
 /**
  * The first held manage:request this device can present for `capability` over `scope`, or undefined when it holds none that is valid now and covers the ask. A token naming a different verb, or a scope that does not contain the requested one, is skipped rather than presented to be refused.

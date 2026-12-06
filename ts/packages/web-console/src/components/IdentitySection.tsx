@@ -4,11 +4,11 @@ import { Accordion } from "@mantine/core";
 import type { RevocationEntry } from "wire-mesh-core/generated/protocol";
 import type { Clock } from "wire-mesh-core/ports/clock";
 import type { IdentityPort } from "wire-mesh-core/ports/identity";
-import type { IdentityBackupService } from "../adapters/identity-backup.js";
-import type { GrantStore } from "../grant-store.js";
+import type { IdentityBackupService } from "wire-mesh-browser/adapters/identity-backup";
+import type { GrantStore } from "wire-mesh-browser/grant-store";
 import { useGrants } from "../hooks/use-grants.js";
 import type { AnnounceResult } from "../hooks/use-grants.js";
-import type { RevocationStore } from "../revocation-store.js";
+import type { RevocationStore } from "wire-mesh-browser/revocation-store";
 import { GrantsPanel } from "./GrantsPanel.js";
 import { IdentityPanel } from "./IdentityPanel.js";
 

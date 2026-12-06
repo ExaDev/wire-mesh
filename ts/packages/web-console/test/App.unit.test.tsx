@@ -12,7 +12,7 @@ import { deviceIdToHex } from "wire-mesh-core/domain/device-id";
 import { dmRoomPath } from "wire-mesh-core/domain/room-path";
 import { formatPinnedAddress } from "wire-mesh-core/domain/pinned-address";
 import { signPeerAdvert } from "wire-mesh-core/domain/peer-advert";
-import { createWebCryptoIdentity } from "../src/adapters/web-crypto-identity.js";
+import { createWebCryptoIdentity } from "wire-mesh-browser/adapters/web-crypto-identity";
 import { createMemoryStorage } from "wire-mesh-core/adapters/memory-storage";
 import { createNameStore } from "../src/name-store.js";
 import {
@@ -20,7 +20,7 @@ import {
   selfNameExtension,
   shortId,
 } from "../src/peer-names.js";
-import { createCertificateMemory } from "../src/certificate-memory.js";
+import { createCertificateMemory } from "wire-mesh-browser/certificate-memory";
 import { bytesFromHex } from "./hex.js";
 import { type FakeWebSocket } from "./fake-websocket.js";
 import {

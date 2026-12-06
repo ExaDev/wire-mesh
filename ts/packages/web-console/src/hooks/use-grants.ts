@@ -4,17 +4,17 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { RevocationEntry } from "wire-mesh-core/generated/protocol";
 import type { Clock } from "wire-mesh-core/ports/clock";
 import type { IdentityPort } from "wire-mesh-core/ports/identity";
-import type { GrantRecord, GrantStore } from "../grant-store.js";
+import type { GrantRecord, GrantStore } from "wire-mesh-browser/grant-store";
 import {
   decodeGrantCode,
   describeGrantStatus,
   encodeGrantCode,
   grantStatus,
-} from "../grants.js";
-import type { GrantStatus } from "../grants.js";
+} from "wire-mesh-browser/grants";
+import type { GrantStatus } from "wire-mesh-browser/grants";
 import { mintGrant } from "../mint-grant.js";
 import type { MintGrantInput } from "../mint-grant.js";
-import type { RevocationStore } from "../revocation-store.js";
+import type { RevocationStore } from "wire-mesh-browser/revocation-store";
 
 /** How often every grant's status is judged again, so a grant that has expired since the last change stops reading as valid. */
 const STATUS_REFRESH_MS = 30_000;

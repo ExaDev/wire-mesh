@@ -19,7 +19,7 @@ import type { IdentityPort } from "wire-mesh-core/ports/identity";
 import {
   createPersistedWebCryptoIdentity,
   createWebCryptoIdentity,
-} from "../src/adapters/web-crypto-identity.js";
+} from "wire-mesh-browser/adapters/web-crypto-identity";
 import { useRoomMessaging } from "../src/hooks/use-room-messaging.js";
 import { testCapabilities } from "./capability-services.js";
 import type { TestCapabilities } from "./capability-services.js";

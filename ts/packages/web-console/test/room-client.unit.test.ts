@@ -22,7 +22,7 @@ import type {
 import { ROOM_MEMBER_CAPABILITY } from "wire-mesh-core/domain/room-token-verification";
 import { deviceIdToHex } from "wire-mesh-core/domain/device-id";
 import { ownerNamedRoomPath } from "wire-mesh-core/domain/room-path";
-import { createWebCryptoIdentity } from "../src/adapters/web-crypto-identity.js";
+import { createWebCryptoIdentity } from "wire-mesh-browser/adapters/web-crypto-identity";
 import {
   buildRoomSendCommand,
   createRoomRouter,

@@ -1,6 +1,6 @@
 // This device's identity as the console knows it, and the ceremony around losing or moving it. Exporting writes the private key into a file the person saves; it asks first, says what the file is, and never shows the key. Restoring replaces this device's identity, names both before it does, and takes effect on the next load.
 
-import { startInBackground } from "../background.js";
+import { startInBackground } from "wire-mesh-browser/background";
 import { useState } from "react";
 import {
   Alert,
@@ -19,7 +19,8 @@ import {
   parseIdentityBackup,
   type IdentityBackup,
   type IdentityBackupService,
-} from "../adapters/identity-backup.js";
+} from "wire-mesh-browser/adapters/identity-backup";
+import { CONSOLE_IDENTITY_BACKUP_FORMAT } from "../console-storage-config.js";
 import { saveTextFile } from "../save-file.js";
 
 const BACKUP_FILENAME = "wire-mesh-console-identity.json";
@@ -90,7 +91,9 @@ export function IdentityPanel({
     try {
       setStep({
         kind: "confirm-restore",
-        backup: await parseIdentityBackup(await file.text()),
+        backup: await parseIdentityBackup(await file.text(), {
+          format: CONSOLE_IDENTITY_BACKUP_FORMAT,
+        }),
       });
     } catch (error) {
       setStep({

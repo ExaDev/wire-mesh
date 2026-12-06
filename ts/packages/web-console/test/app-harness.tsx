@@ -7,10 +7,14 @@ import type { IdentityPort } from "wire-mesh-core/ports/identity";
 import type { KeyValueStorage } from "wire-mesh-core/ports/storage";
 import type { Clock } from "wire-mesh-core/ports/clock";
 import { createMemoryStorage } from "wire-mesh-core/adapters/memory-storage";
-import { createWebCryptoIdentity } from "../src/adapters/web-crypto-identity.js";
-import { createIdentityBackupService } from "../src/adapters/identity-backup.js";
-import { createCertificateMemory } from "../src/certificate-memory.js";
-import type { CertificateMemory } from "../src/certificate-memory.js";
+import { createWebCryptoIdentity } from "wire-mesh-browser/adapters/web-crypto-identity";
+import { createIdentityBackupService } from "wire-mesh-browser/adapters/identity-backup";
+import {
+  CONSOLE_IDENTITY_BACKUP_FORMAT,
+  CONSOLE_IDENTITY_STORAGE_KEY,
+} from "../src/console-storage-config.js";
+import { createCertificateMemory } from "wire-mesh-browser/certificate-memory";
+import type { CertificateMemory } from "wire-mesh-browser/certificate-memory";
 import { createNameStore } from "../src/name-store.js";
 import { createPreferencesStore } from "../src/preferences-store.js";
 import type { MessageStore, StoredMessage } from "../src/message-store.js";
@@ -102,7 +106,10 @@ export function renderApp(
         preferences={createPreferencesStore(preferencesStorage)}
         grants={suppliedCapabilities.grants}
         revocations={suppliedCapabilities.revocations}
-        identityBackup={createIdentityBackupService(identityBackupStorage)}
+        identityBackup={createIdentityBackupService(identityBackupStorage, {
+          storageKey: CONSOLE_IDENTITY_STORAGE_KEY,
+          format: CONSOLE_IDENTITY_BACKUP_FORMAT,
+        })}
         {...(discoverLocalNode === undefined ? {} : { discoverLocalNode })}
         {...(defaultAddress === undefined ? {} : { defaultAddress })}
       />

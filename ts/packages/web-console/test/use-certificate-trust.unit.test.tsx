@@ -11,7 +11,7 @@ import { bytesToHex } from "wire-mesh-core/domain/device-id";
 import {
   createCertificateMemory,
   type CertificateMemory,
-} from "../src/certificate-memory.js";
+} from "wire-mesh-browser/certificate-memory";
 import { useCertificateTrust } from "../src/hooks/use-certificate-trust.js";
 import { bytesFromHex } from "./hex.js";
 

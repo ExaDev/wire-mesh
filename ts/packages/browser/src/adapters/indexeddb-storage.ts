@@ -6,7 +6,7 @@ export interface IndexedDbStorageOptions {
   dbName?: string;
 }
 
-const DEFAULT_DB_NAME = "wire-mesh-web-console";
+const DEFAULT_DB_NAME = "wire-mesh";
 const STORE_NAME = "kv";
 // U+FFFF, the highest single-UTF-16-code-unit value. IndexedDB compares string keys by raw UTF-16 code unit, not Unicode code point, so the bound must itself be a single code unit greater than every code unit a key could contain -- \u{10FFFF} (the highest code POINT) is a surrogate PAIR whose lead unit is 0xDBFF, which is numerically less than plain BMP characters in U+E000-U+FFFF (private-use area, specials, U+FFFD, U+FFFF itself); using it as the suffix would wrongly exclude any key containing one of those characters from a prefix scan.
 const PREFIX_UPPER_BOUND_SUFFIX = "\uFFFF";

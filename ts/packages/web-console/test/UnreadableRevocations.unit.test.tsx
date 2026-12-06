@@ -14,9 +14,9 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MantineProvider } from "@mantine/core";
 import { createMemoryStorage } from "wire-mesh-core/adapters/memory-storage";
 import type { IdentityPort } from "wire-mesh-core/ports/identity";
-import { createWebCryptoIdentity } from "../src/adapters/web-crypto-identity.js";
+import { createWebCryptoIdentity } from "wire-mesh-browser/adapters/web-crypto-identity";
 import { UnreadableRevocations } from "../src/components/UnreadableRevocations.js";
-import { createRevocationStore } from "../src/revocation-store.js";
+import { createRevocationStore } from "wire-mesh-browser/revocation-store";
 import { stubMantineJsdomGlobals } from "./jsdom-mantine-polyfills.js";
 
 const BAD_KEY = "revocation/x/y";

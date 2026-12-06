@@ -4,7 +4,7 @@ import { Fragment, useState } from "react";
 import { Badge, Button, Group, Text } from "@mantine/core";
 import { deviceIdToHex } from "wire-mesh-core/domain/device-id";
 import { formatAgo, formatUntil } from "../format-duration.js";
-import { describeGrantStatus } from "../grants.js";
+import { describeGrantStatus } from "wire-mesh-browser/grants";
 import type { GrantRow } from "../hooks/use-grants.js";
 import { GrantDetails } from "./GrantDetails.js";
 import { PeerLabel } from "./PeerLabel.js";

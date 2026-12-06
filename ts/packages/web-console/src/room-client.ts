@@ -1,6 +1,6 @@
 // Drives core/room over an existing MeshSession -- the console's own client for sending/receiving room and DM messages and handling join/invite admission, kept free of DOM APIs (like webrtc-negotiation.ts beside it) so it is unit-testable against a fake MeshSession. One RoomRouter is constructed per session, mirroring how one WebrtcNegotiator is constructed per session: MeshSession.attach() gives this module a session over an already-negotiated Connection, and from that point this is the one place that speaks core/room on it.
 
-import { startInBackground } from "./background.js";
+import { startInBackground } from "wire-mesh-browser/background";
 import type {
   CapabilityToken,
   DeviceId,
