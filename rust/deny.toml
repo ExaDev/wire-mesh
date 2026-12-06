@@ -8,6 +8,7 @@ version = 2
 yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2023-0089", reason = "atomic-polyfill is flagged as unmaintained, not as vulnerable. frost-core reaches it through postcard and heapless for a polyfill of atomics on targets that lack them, and none of this workspace's own code calls it. Remove this entry when frost-core stops depending on that path." },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek has no patched release in the semver range required by ed25519-dalek and frost-ed25519. The AVX-512 backend bug is unreachable in this workspace because builds use stable Rust with the default backend, never nightly toolchains or explicit AVX-512 backend selection. Remove this entry when ed25519-dalek and frost-ed25519 upgrade to a patched major release." },
 ]
 
 [licenses]
@@ -205,6 +206,7 @@ allow = [
     { crate = "windows_x86_64_gnu", reason = "pulled in by windows-targets" },
     { crate = "windows_x86_64_gnullvm", reason = "pulled in by windows-targets" },
     { crate = "windows_x86_64_msvc", reason = "pulled in by windows-targets" },
+    { crate = "wire-mesh", reason = "workspace crate" },
     { crate = "wire-mesh-conformance", reason = "workspace crate" },
     { crate = "wire-mesh-core", reason = "workspace crate" },
     { crate = "wire-mesh-threshold", reason = "workspace crate" },
