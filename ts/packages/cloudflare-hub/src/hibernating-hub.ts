@@ -129,6 +129,7 @@ export function createHibernatingRelayHub(
   });
   const connections = new Map<Readonly<HubSocket>, Connection>();
   const sockets = new Map<Connection, Readonly<HubSocket>>();
+  const queues = new Map<Readonly<HubSocket>, Promise<void>>();
   let adopted = false;
 
   function persist(connection: Readonly<Connection>): void {
@@ -174,6 +175,7 @@ export function createHibernatingRelayHub(
 
   function forget(socket: Readonly<HubSocket>): void {
     adopt();
+    queues.delete(socket);
     const connection = connections.get(socket);
     if (connection === undefined) {
       return;
@@ -210,7 +212,24 @@ export function createHibernatingRelayHub(
 
         return;
       }
-      await hub.onFrame(connectionFor(socket), frame);
+      const connection = connectionFor(socket);
+      // Serialise frames per socket across async yields (such as self-advert signature verification) so a gossip frame always registers before a following relay-connect or data-request on the same connection is processed.
+      const previous = queues.get(socket) ?? Promise.resolve();
+      const next = previous.then(async () => {
+        if (connections.get(socket) !== connection) {
+          return;
+        }
+        await hub.onFrame(connection, frame);
+      });
+      const settled = next.catch(() => undefined);
+      queues.set(socket, settled);
+      try {
+        await next;
+      } finally {
+        if (queues.get(socket) === settled) {
+          queues.delete(socket);
+        }
+      }
     },
     forget,
   };
