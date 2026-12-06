@@ -1,3 +1,10 @@
+## [1.1.32](https://github.com/ExaDev/wire-mesh/compare/wire-mesh-sfu%401.1.31...wire-mesh-sfu%401.1.32) (2026-12-06)
+
+
+### Dependencies
+
+- Updated wire-mesh to 3.6.33
+
 ## [1.1.31](https://github.com/ExaDev/wire-mesh/compare/wire-mesh-sfu%401.1.30...wire-mesh-sfu%401.1.31) (2026-12-04)
 
 

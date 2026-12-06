@@ -1,6 +1,6 @@
 {
   "name": "@exadev/wire-mesh-web-console",
-  "version": "2.18.21",
+  "version": "2.18.22",
   "dependencies": {
     "@mantine/core": "9.6.0",
     "@mantine/hooks": "9.6.0",

@@ -1,6 +1,6 @@
 {
   "name": "wire-mesh",
-  "version": "3.6.32",
+  "version": "3.6.33",
   "bin": {
     "wire-mesh": "./dist/server.mjs"
   },
@@ -14,7 +14,7 @@
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",
     "@exadev/eslint-config": "3.0.0",
-    "@exadev/wire-mesh-web-console": "2.18.21",
+    "@exadev/wire-mesh-web-console": "2.18.22",
     "@types/node": "26.4.1",
     "@types/ws": "8.18.1",
     "eslint": "10.10.0",

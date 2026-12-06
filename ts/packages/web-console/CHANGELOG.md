@@ -1,3 +1,9 @@
+## [2.18.22](https://github.com/ExaDev/wire-mesh/compare/%40exadev%2Fwire-mesh-web-console%402.18.21...%40exadev%2Fwire-mesh-web-console%402.18.22) (2026-12-06)
+
+### Miscellaneous Chores
+
+* **deps:** bump the npm_and_yarn group across 2 directories with 5 updates ([e509ca8](https://github.com/ExaDev/wire-mesh/commit/e509ca89667b340b7ccf7c1c73e53c92041faced))
+
 ## [2.18.21](https://github.com/ExaDev/wire-mesh/compare/%40exadev%2Fwire-mesh-web-console%402.18.20...%40exadev%2Fwire-mesh-web-console%402.18.21) (2026-12-04)
 
 
