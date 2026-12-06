@@ -1,6 +1,6 @@
 // Top-level layout: the connect form, the list of currently open relay connection panels, and every peer-to-peer room-messaging panel. Owns only the set of live sessions and negotiators -- everything about rendering one relay session's own state lives in ConnectionPanel, and everything about a room session's own state lives in the useRoomMessaging hook plus RoomPanel.
 
-import { startInBackground } from "./background.js";
+import { startInBackground } from "wire-mesh-browser/background";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
@@ -30,11 +30,11 @@ import type {
 import { deviceIdToHex } from "wire-mesh-core/domain/device-id";
 import { dmRoomPath } from "wire-mesh-core/domain/room-path";
 import { reconnectPolicy } from "./reconnect-policy.js";
-import { createDialTransport } from "./adapters/dial-transport.js";
-import type { CertificateMemory } from "./certificate-memory.js";
-import { DEFAULT_ICE_SERVERS } from "./ice-servers.js";
-import { createWebrtcNegotiator } from "./webrtc-negotiation.js";
-import type { WebrtcNegotiator } from "./webrtc-negotiation.js";
+import { createDialTransport } from "wire-mesh-browser/adapters/dial-transport";
+import type { CertificateMemory } from "wire-mesh-browser/certificate-memory";
+import { DEFAULT_ICE_SERVERS } from "wire-mesh-browser/ice-servers";
+import { createWebrtcNegotiator } from "wire-mesh-browser/webrtc-negotiation";
+import type { WebrtcNegotiator } from "wire-mesh-browser/webrtc-negotiation";
 import { ConnectionPanel, deviceHex } from "./components/ConnectionPanel.js";
 import { DiscoveredPeersPanel } from "./components/DiscoveredPeersPanel.js";
 import type {
@@ -51,9 +51,9 @@ import { SearchPanel } from "./components/SearchPanel.js";
 import { IdentitySection } from "./components/IdentitySection.js";
 import { UnreadableRevocations } from "./components/UnreadableRevocations.js";
 import type { AnnounceResult } from "./hooks/use-grants.js";
-import type { IdentityBackupService } from "./adapters/identity-backup.js";
-import type { GrantStore } from "./grant-store.js";
-import type { RevocationStore } from "./revocation-store.js";
+import type { IdentityBackupService } from "wire-mesh-browser/adapters/identity-backup";
+import type { GrantStore } from "wire-mesh-browser/grant-store";
+import type { RevocationStore } from "wire-mesh-browser/revocation-store";
 import { useIntro } from "./hooks/use-intro.js";
 import type { PreferencesStore } from "./preferences-store.js";
 import type { NameStore } from "./name-store.js";
@@ -69,7 +69,7 @@ import { WEBRTC_SIGNAL_VERB } from "wire-mesh-core/domain/webrtc-signaling";
 import type { MessageStore } from "./message-store.js";
 import { discoverLocalNode as discoverLocalNodeDefault } from "./discover-local-node.js";
 import { appShell } from "./App.css.js";
-import { toDialAddress } from "./dial-address.js";
+import { toDialAddress } from "wire-mesh-browser/dial-address";
 
 export interface AppProps {
   identity: IdentityPort;

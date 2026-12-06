@@ -14,8 +14,12 @@ import type { KeyValueStorage } from "wire-mesh-core/ports/storage";
 
 const ES256 = -7;
 const EDDSA = -8;
-/** Where the persisted identity envelope lives, shared with the backup service so both read and write one record. */
-export const IDENTITY_STORAGE_KEY = "web-console/identity/es256";
+/** Where a persisted identity envelope lives by default when no custom storage key is passed. */
+export const DEFAULT_IDENTITY_STORAGE_KEY = "wire-mesh/identity/es256";
+
+export interface PersistedIdentityOptions {
+  storageKey?: string;
+}
 
 function algParams(alg: number): EcdsaParams | { name: "Ed25519" } {
   if (alg === ES256) {
@@ -247,8 +251,10 @@ export async function identityFromStoredEnvelope(
 /** An IdentityPort that survives a reload: the first call generates and persists a fresh ES256 identity, every subsequent call against the same storage re-derives the same IdentityPort from what's already there. A malformed stored envelope rejects loudly rather than silently regenerating -- silently minting a new identity on a corrupt read would change this device's identity without anyone deciding that. */
 export async function createPersistedWebCryptoIdentity(
   storage: Readonly<KeyValueStorage>,
+  options?: Readonly<PersistedIdentityOptions>,
 ): Promise<IdentityPort> {
-  const stored = await storage.get(IDENTITY_STORAGE_KEY);
+  const storageKey = options?.storageKey ?? DEFAULT_IDENTITY_STORAGE_KEY;
+  const stored = await storage.get(storageKey);
   if (stored !== undefined) {
     const decoded: unknown = decode(stored, cdeDecodeOptions);
     if (!isStoredIdentityEnvelope(decoded)) {
@@ -259,7 +265,7 @@ export async function createPersistedWebCryptoIdentity(
   }
   const envelope = await generateStoredIdentityEnvelope();
   await storage.set(
-    IDENTITY_STORAGE_KEY,
+    storageKey,
     new Uint8Array(encode(envelope, cdeEncodeOptions)),
   );
 

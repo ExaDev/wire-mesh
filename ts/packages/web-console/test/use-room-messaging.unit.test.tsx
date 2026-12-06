@@ -6,7 +6,7 @@ import { createMemoryStorage } from "wire-mesh-core/adapters/memory-storage";
 import type { IdentityPort } from "wire-mesh-core/ports/identity";
 import { deviceIdToHex } from "wire-mesh-core/domain/device-id";
 import { dmRoomPath } from "wire-mesh-core/domain/room-path";
-import { createWebCryptoIdentity } from "../src/adapters/web-crypto-identity.js";
+import { createWebCryptoIdentity } from "wire-mesh-browser/adapters/web-crypto-identity";
 import { useRoomMessaging } from "../src/hooks/use-room-messaging.js";
 import { testCapabilities } from "./capability-services.js";
 import { createMessageStore } from "../src/message-store.js";

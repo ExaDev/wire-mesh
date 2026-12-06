@@ -9,8 +9,12 @@ import type { IdentityPort } from "wire-mesh-core/ports/identity";
 import {
   createIdentityBackupService,
   parseIdentityBackup,
-} from "../src/adapters/identity-backup.js";
-import { createPersistedWebCryptoIdentity } from "../src/adapters/web-crypto-identity.js";
+} from "wire-mesh-browser/adapters/identity-backup";
+import { createPersistedWebCryptoIdentity } from "wire-mesh-browser/adapters/web-crypto-identity";
+import {
+  CONSOLE_IDENTITY_BACKUP_FORMAT,
+  CONSOLE_IDENTITY_STORAGE_KEY,
+} from "../src/console-storage-config.js";
 import { IdentityPanel } from "../src/components/IdentityPanel.js";
 import { WithNames } from "./names-harness.js";
 import { stubMantineJsdomGlobals } from "./jsdom-mantine-polyfills.js";
@@ -26,16 +30,23 @@ interface Rendered {
   reload: ReturnType<typeof vi.fn<() => void>>;
 }
 
+const BACKUP_OPTIONS = {
+  storageKey: CONSOLE_IDENTITY_STORAGE_KEY,
+  format: CONSOLE_IDENTITY_BACKUP_FORMAT,
+};
+
 async function renderPanel(): Promise<Rendered> {
   const storage = createMemoryStorage();
-  const identity = await createPersistedWebCryptoIdentity(storage);
+  const identity = await createPersistedWebCryptoIdentity(storage, {
+    storageKey: CONSOLE_IDENTITY_STORAGE_KEY,
+  });
   const save = vi.fn<Save>();
   const reload = vi.fn<() => void>();
   render(
     <WithNames>
       <IdentityPanel
         identity={identity}
-        backup={createIdentityBackupService(storage)}
+        backup={createIdentityBackupService(storage, BACKUP_OPTIONS)}
         save={save}
         reload={reload}
       />
@@ -101,7 +112,11 @@ describe("IdentityPanel", () => {
     expect(save).toHaveBeenCalledTimes(1);
     const [filename, text] = save.mock.calls[0] ?? [];
     expect(filename).toBe("wire-mesh-console-identity.json");
-    const privateScalar = (await parseIdentityBackup(text ?? "")).privateJwk.d;
+    const parsedBackup = await parseIdentityBackup(text ?? "", {
+      format: CONSOLE_IDENTITY_BACKUP_FORMAT,
+    });
+    expect(parsedBackup.format).toBe(CONSOLE_IDENTITY_BACKUP_FORMAT);
+    const privateScalar = parsedBackup.privateJwk.d;
     if (typeof privateScalar !== "string") {
       throw new Error("expected the backup to carry the private scalar");
     }
@@ -128,17 +143,22 @@ describe("IdentityPanel", () => {
   it("restores another identity only after naming both, then offers a reload", async () => {
     const { storage, identity, reload, save } = await renderPanel();
     const donor = createMemoryStorage();
-    const donorIdentity = await createPersistedWebCryptoIdentity(donor);
-    const backup = await createIdentityBackupService(donor).export();
+    const donorIdentity = await createPersistedWebCryptoIdentity(donor, {
+      storageKey: CONSOLE_IDENTITY_STORAGE_KEY,
+    });
+    const backup = await createIdentityBackupService(
+      donor,
+      BACKUP_OPTIONS,
+    ).export();
 
     chooseFile(JSON.stringify(backup));
 
     await screen.findByText("Replace this device's identity?");
     expect(screen.getByText(backup.deviceId)).toBeInTheDocument();
     expect(
-      await createPersistedWebCryptoIdentity(storage).then((loaded) =>
-        deviceIdToHex(loaded.deviceId),
-      ),
+      await createPersistedWebCryptoIdentity(storage, {
+        storageKey: CONSOLE_IDENTITY_STORAGE_KEY,
+      }).then((loaded) => deviceIdToHex(loaded.deviceId)),
     ).toBe(deviceIdToHex(identity.deviceId));
 
     fireEvent.click(
@@ -147,7 +167,13 @@ describe("IdentityPanel", () => {
 
     await screen.findByText("Identity restored");
     expect(
-      deviceIdToHex((await createPersistedWebCryptoIdentity(storage)).deviceId),
+      deviceIdToHex(
+        (
+          await createPersistedWebCryptoIdentity(storage, {
+            storageKey: CONSOLE_IDENTITY_STORAGE_KEY,
+          })
+        ).deviceId,
+      ),
     ).toBe(deviceIdToHex(donorIdentity.deviceId));
     fireEvent.click(screen.getByRole("button", { name: "Reload now" }));
     expect(reload).toHaveBeenCalledTimes(1);
@@ -157,16 +183,26 @@ describe("IdentityPanel", () => {
   it("leaves the identity alone when the restore is cancelled", async () => {
     const { storage, identity } = await renderPanel();
     const donor = createMemoryStorage();
-    await createPersistedWebCryptoIdentity(donor);
+    await createPersistedWebCryptoIdentity(donor, {
+      storageKey: CONSOLE_IDENTITY_STORAGE_KEY,
+    });
     chooseFile(
-      JSON.stringify(await createIdentityBackupService(donor).export()),
+      JSON.stringify(
+        await createIdentityBackupService(donor, BACKUP_OPTIONS).export(),
+      ),
     );
     await screen.findByText("Replace this device's identity?");
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
     expect(
-      deviceIdToHex((await createPersistedWebCryptoIdentity(storage)).deviceId),
+      deviceIdToHex(
+        (
+          await createPersistedWebCryptoIdentity(storage, {
+            storageKey: CONSOLE_IDENTITY_STORAGE_KEY,
+          })
+        ).deviceId,
+      ),
     ).toBe(deviceIdToHex(identity.deviceId));
   });
 
@@ -180,10 +216,14 @@ describe("IdentityPanel", () => {
 
   it("says so, and keeps the identity, when the restore cannot be written", async () => {
     const storage = createMemoryStorage();
-    const identity = await createPersistedWebCryptoIdentity(storage);
+    const identity = await createPersistedWebCryptoIdentity(storage, {
+      storageKey: CONSOLE_IDENTITY_STORAGE_KEY,
+    });
     const donor = createMemoryStorage();
-    await createPersistedWebCryptoIdentity(donor);
-    const real = createIdentityBackupService(storage);
+    await createPersistedWebCryptoIdentity(donor, {
+      storageKey: CONSOLE_IDENTITY_STORAGE_KEY,
+    });
+    const real = createIdentityBackupService(storage, BACKUP_OPTIONS);
     render(
       <WithNames>
         <IdentityPanel
@@ -198,7 +238,9 @@ describe("IdentityPanel", () => {
       </WithNames>,
     );
     chooseFile(
-      JSON.stringify(await createIdentityBackupService(donor).export()),
+      JSON.stringify(
+        await createIdentityBackupService(donor, BACKUP_OPTIONS).export(),
+      ),
     );
     await screen.findByText("Replace this device's identity?");
 
@@ -209,7 +251,13 @@ describe("IdentityPanel", () => {
     expect(await screen.findByText(STORAGE_FAILURE)).toBeInTheDocument();
     expect(screen.queryByText("Identity restored")).toBeNull();
     expect(
-      deviceIdToHex((await createPersistedWebCryptoIdentity(storage)).deviceId),
+      deviceIdToHex(
+        (
+          await createPersistedWebCryptoIdentity(storage, {
+            storageKey: CONSOLE_IDENTITY_STORAGE_KEY,
+          })
+        ).deviceId,
+      ),
     ).toBe(deviceIdToHex(identity.deviceId));
   });
 });

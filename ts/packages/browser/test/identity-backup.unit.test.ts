@@ -83,7 +83,7 @@ describe("parseIdentityBackup", () => {
   it("refuses text that is not JSON, and JSON that is not a backup", async () => {
     await expect(parseIdentityBackup("not json")).rejects.toThrow("not JSON");
     await expect(parseIdentityBackup("{}")).rejects.toThrow(
-      "not a wire-mesh console identity backup",
+      "not a wire-mesh identity backup",
     );
   });
 
@@ -182,5 +182,31 @@ describe("parseIdentityBackup", () => {
     await expect(
       parseIdentityBackup(JSON.stringify(backup)),
     ).resolves.toMatchObject({ deviceId: backup.deviceId });
+  });
+
+  it("supports custom storageKey and format options", async () => {
+    const options = {
+      storageKey: "custom/identity/es256",
+      format: "custom-app-identity",
+    };
+    const storage = createMemoryStorage();
+    const created = await createPersistedWebCryptoIdentity(storage, {
+      storageKey: options.storageKey,
+    });
+    const service = createIdentityBackupService(storage, options);
+
+    const backup = await service.export();
+    expect(backup.format).toBe(options.format);
+    expect(backup.deviceId).toBe(deviceIdToHex(created.deviceId));
+
+    const parsed = await parseIdentityBackup(JSON.stringify(backup), {
+      format: options.format,
+    });
+    const fresh = createMemoryStorage();
+    await createIdentityBackupService(fresh, options).restore(parsed);
+    const restored = await createPersistedWebCryptoIdentity(fresh, {
+      storageKey: options.storageKey,
+    });
+    expect(deviceIdToHex(restored.deviceId)).toBe(backup.deviceId);
   });
 });

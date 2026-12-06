@@ -2,7 +2,7 @@
 
 import { useSyncExternalStore } from "react";
 import { Alert, Button, Group, Stack, Text } from "@mantine/core";
-import type { RevocationStore } from "../revocation-store.js";
+import type { RevocationStore } from "wire-mesh-browser/revocation-store";
 
 export interface UnreadableRevocationsProps {
   revocations: Pick<

@@ -3,8 +3,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRequestDemux } from "../src/request-demux.js";
 import { createRoomRouter, buildRoomSendCommand } from "../src/room-client.js";
-import { createWebrtcNegotiator } from "../src/webrtc-negotiation.js";
-import { createWebCryptoIdentity } from "../src/adapters/web-crypto-identity.js";
+import { createWebrtcNegotiator } from "wire-mesh-browser/webrtc-negotiation";
+import { createWebCryptoIdentity } from "wire-mesh-browser/adapters/web-crypto-identity";
 import { buildIceCandidateCommand } from "wire-mesh-core/domain/webrtc-signaling";
 import type { IncomingManageRequest } from "wire-mesh-core/domain/mesh-session";
 import type {

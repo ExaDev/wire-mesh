@@ -16,8 +16,8 @@ import {
 const CLOSE_NORMAL = 1000;
 const CLOSE_PROTOCOL_ERROR = 1002;
 
-/** A console cannot accept inbound connections, so listen() always rejects -- the port is a client here, exactly like core's other edge adapters are servers where the runtime allows it. */
-const LISTEN_UNSUPPORTED = "the web console is a client only: it cannot listen";
+/** A browser peer cannot accept inbound connections, so listen() always rejects: the port is a client here, exactly like core's other edge adapters are servers where the runtime allows it. */
+const LISTEN_UNSUPPORTED = "a browser peer is a client only: it cannot listen";
 
 export function wrapWebSocket(ws: Readonly<WebSocket>): Connection {
   const pending: Frame[] = [];

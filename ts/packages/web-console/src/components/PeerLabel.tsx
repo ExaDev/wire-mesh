@@ -1,6 +1,6 @@
 // One peer as a person reads it: the label from the naming convention, the short id as a copy target for the full device-id, and an inline rename that sets this viewer's own petname.
 
-import { startInBackground } from "../background.js";
+import { startInBackground } from "wire-mesh-browser/background";
 import { useState } from "react";
 import {
   ActionIcon,

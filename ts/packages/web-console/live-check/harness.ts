@@ -2,13 +2,13 @@
 
 import type { Frame } from "wire-mesh-core/generated/protocol";
 import type { Connection } from "wire-mesh-core/ports/transport";
-import { createWebCryptoIdentity } from "../src/adapters/web-crypto-identity.js";
-import { createBrowserTransport } from "../src/adapters/websocket-transport.js";
+import { createWebCryptoIdentity } from "wire-mesh-browser/adapters/web-crypto-identity";
+import { createBrowserTransport } from "wire-mesh-browser/adapters/websocket-transport";
 import {
   createMeshSession,
   type SessionEvent,
 } from "wire-mesh-core/domain/mesh-session";
-import { createWebrtcNegotiator } from "../src/webrtc-negotiation.js";
+import { createWebrtcNegotiator } from "wire-mesh-browser/webrtc-negotiation";
 import type { WireGossip } from "./wire-gossip.js";
 
 /** Every byte of the advert survives this round trip unaltered, including the signature and the key it verifies under (wire-mesh#225): an advert that came back subtly different would be refused by whoever it was handed to next, exactly as a tampered one would. */

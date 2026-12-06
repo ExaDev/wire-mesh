@@ -4,19 +4,28 @@ import { cdeDecodeOptions, cdeEncodeOptions, decode, encode } from "cbor2";
 import { bytesToHex, deviceIdToHex } from "wire-mesh-core/domain/device-id";
 import type { KeyValueStorage } from "wire-mesh-core/ports/storage";
 import {
-  IDENTITY_STORAGE_KEY,
+  DEFAULT_IDENTITY_STORAGE_KEY,
   deriveDeviceId,
   identityFromStoredEnvelope,
   isStoredIdentityEnvelope,
 } from "./web-crypto-identity.js";
 
-export const IDENTITY_BACKUP_FORMAT = "wire-mesh-console-identity";
+export const IDENTITY_BACKUP_FORMAT = "wire-mesh-identity";
 export const IDENTITY_BACKUP_VERSION = 1;
 const ES256_NAME = "ES256";
 
+export interface IdentityBackupOptions {
+  storageKey?: string;
+  format?: string;
+}
+
+export interface ParseIdentityBackupOptions {
+  format?: string;
+}
+
 /** The contents of a backup file. */
 export interface IdentityBackup {
-  format: typeof IDENTITY_BACKUP_FORMAT;
+  format: string;
   version: typeof IDENTITY_BACKUP_VERSION;
   alg: typeof ES256_NAME;
   /** Hex device-id this key derives, so a person can tell which identity a file holds without opening it. */
@@ -136,7 +145,9 @@ async function assertKeyPair(
  */
 export async function parseIdentityBackup(
   text: string,
+  options?: Readonly<ParseIdentityBackupOptions>,
 ): Promise<IdentityBackup> {
+  const expectedFormat = options?.format ?? IDENTITY_BACKUP_FORMAT;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -145,14 +156,18 @@ export async function parseIdentityBackup(
   }
   if (
     !isRecord(parsed) ||
-    parsed.format !== IDENTITY_BACKUP_FORMAT ||
+    parsed.format !== expectedFormat ||
     parsed.version !== IDENTITY_BACKUP_VERSION ||
     parsed.alg !== ES256_NAME ||
     typeof parsed.deviceId !== "string" ||
     typeof parsed.publicKey !== "string" ||
     !isRecord(parsed.privateJwk)
   ) {
-    throw new Error("the file is not a wire-mesh console identity backup");
+    throw new Error(
+      expectedFormat === IDENTITY_BACKUP_FORMAT
+        ? "the file is not a wire-mesh identity backup"
+        : `the file is not a ${expectedFormat} identity backup`,
+    );
   }
   const privateJwk = privateP256From(parsed.privateJwk);
   const point = publicPointOf(privateJwk);
@@ -165,7 +180,7 @@ export async function parseIdentityBackup(
   await assertKeyPair(privateJwk, point);
 
   return {
-    format: IDENTITY_BACKUP_FORMAT,
+    format: expectedFormat,
     version: IDENTITY_BACKUP_VERSION,
     alg: ES256_NAME,
     deviceId: parsed.deviceId,
@@ -176,10 +191,14 @@ export async function parseIdentityBackup(
 
 export function createIdentityBackupService(
   storage: Readonly<KeyValueStorage>,
+  options?: Readonly<IdentityBackupOptions>,
 ): IdentityBackupService {
+  const storageKey = options?.storageKey ?? DEFAULT_IDENTITY_STORAGE_KEY;
+  const format = options?.format ?? IDENTITY_BACKUP_FORMAT;
+
   return {
     async export() {
-      const stored = await storage.get(IDENTITY_STORAGE_KEY);
+      const stored = await storage.get(storageKey);
       if (stored === undefined) {
         throw new Error("no identity is stored on this device");
       }
@@ -189,7 +208,7 @@ export function createIdentityBackupService(
       }
 
       return {
-        format: IDENTITY_BACKUP_FORMAT,
+        format,
         version: IDENTITY_BACKUP_VERSION,
         alg: ES256_NAME,
         deviceId: deviceIdToHex(await deriveDeviceId(envelope.publicKeyRaw)),
@@ -199,7 +218,7 @@ export function createIdentityBackupService(
     },
     async restore(backup) {
       await storage.set(
-        IDENTITY_STORAGE_KEY,
+        storageKey,
         new Uint8Array(
           encode(
             {

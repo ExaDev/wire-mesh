@@ -21,7 +21,7 @@ const SESSION_PATH = "/wire-mesh";
  */
 export const STREAM_OPEN_TIMEOUT_MS = 8000;
 
-const LISTEN_UNSUPPORTED = "the web console is a client only: it cannot listen";
+const LISTEN_UNSUPPORTED = "a browser peer is a client only: it cannot listen";
 
 /** Reads a stream of byte chunks to its end, in order. */
 async function readChunks(

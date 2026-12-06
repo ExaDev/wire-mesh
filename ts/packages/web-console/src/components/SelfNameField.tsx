@@ -1,6 +1,6 @@
 // The field for this console's own display name: what it publishes, signed by its device key, to every node it connects to. Empty means it publishes none and peers see only its short id.
 
-import { startInBackground } from "../background.js";
+import { startInBackground } from "wire-mesh-browser/background";
 import { useState } from "react";
 import { Button, Group, TextInput } from "@mantine/core";
 import { usePeerNames } from "../hooks/use-peer-names.js";

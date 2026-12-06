@@ -20,10 +20,10 @@ import {
 import { MantineProvider } from "@mantine/core";
 import { deviceIdToHex } from "wire-mesh-core/domain/device-id";
 import type { IdentityPort } from "wire-mesh-core/ports/identity";
-import { createWebCryptoIdentity } from "../src/adapters/web-crypto-identity.js";
+import { createWebCryptoIdentity } from "wire-mesh-browser/adapters/web-crypto-identity";
 import { MintGrantForm } from "../src/components/MintGrantForm.js";
 import type { GrantRow } from "../src/hooks/use-grants.js";
-import { decodeGrantClaims } from "../src/grants.js";
+import { decodeGrantClaims } from "wire-mesh-browser/grants";
 import { mintGrant } from "../src/mint-grant.js";
 import type { MintGrantInput } from "../src/mint-grant.js";
 import { stubMantineJsdomGlobals } from "./jsdom-mantine-polyfills.js";

@@ -8,7 +8,7 @@ import {
   type MeshSession,
 } from "wire-mesh-core/domain/mesh-session";
 import type { Transport } from "wire-mesh-core/ports/transport";
-import { createWebCryptoIdentity } from "../src/adapters/web-crypto-identity.js";
+import { createWebCryptoIdentity } from "wire-mesh-browser/adapters/web-crypto-identity";
 import { reconnectPolicy } from "../src/reconnect-policy.js";
 import { WithNames } from "./names-harness.js";
 import { ConnectionPanel } from "../src/components/ConnectionPanel.js";

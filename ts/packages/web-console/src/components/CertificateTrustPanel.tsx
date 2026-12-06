@@ -1,7 +1,7 @@
 // What the user sees at the trust moments: a first-use confirmation naming the node and its certificate, a warning when an address presents a different certificate than the remembered one, and a notice when a connected node announces certificates unrelated to the remembered ones. Decisions are reported upward; nothing here touches storage or a session.
 
 import { Alert, Button, Code, Group, Stack, Text } from "@mantine/core";
-import { formatFingerprint } from "../certificate-trust.js";
+import { formatFingerprint } from "wire-mesh-browser/certificate-trust";
 import type {
   NodeCertificateChange,
   TrustPrompt,

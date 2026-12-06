@@ -8,7 +8,7 @@ import {
 } from "wire-mesh-core/domain/tokens";
 import type { Clock } from "wire-mesh-core/ports/clock";
 import type { IdentityPort } from "wire-mesh-core/ports/identity";
-import { createWebCryptoIdentity } from "../src/adapters/web-crypto-identity.js";
+import { createWebCryptoIdentity } from "wire-mesh-browser/adapters/web-crypto-identity";
 import {
   createPersistentRoomKeyStore,
   createPersistentRoomTokenStore,

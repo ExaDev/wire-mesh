@@ -1,6 +1,6 @@
 // Splits one session's stream of incoming manage-requests by verb. A session's stream has a single backlog, so two consumers reading it race for each request and either can take one meant for the other. A hub connection needs more than one: the WebRTC negotiator answers webrtc:signal, and the conversations reached through that hub answer the room verbs. This is the one reader; each consumer gets a stream of just its own verb.
 
-import { startInBackground } from "./background.js";
+import { startInBackground } from "wire-mesh-browser/background";
 import { createAsyncQueue } from "wire-mesh-core/domain/async-queue";
 import {
   consumeEach,

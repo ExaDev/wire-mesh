@@ -8,9 +8,9 @@ import { createRevocationView } from "wire-mesh-core/domain/revocation-view";
 import { mintCapabilityToken } from "wire-mesh-core/domain/tokens";
 import type { CapabilityToken } from "wire-mesh-core/generated/protocol";
 import type { IdentityPort } from "wire-mesh-core/ports/identity";
-import { createWebCryptoIdentity } from "../src/adapters/web-crypto-identity.js";
-import { createGrantStore } from "../src/grant-store.js";
-import type { GrantDirection } from "../src/grant-store.js";
+import { createWebCryptoIdentity } from "wire-mesh-browser/adapters/web-crypto-identity";
+import { createGrantStore } from "wire-mesh-browser/grant-store";
+import type { GrantDirection } from "wire-mesh-browser/grant-store";
 import {
   describeRequestRefusal,
   heldRequestToken,

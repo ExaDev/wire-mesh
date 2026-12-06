@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    "allowImportingTsExtensions": true,
+    "types": ["node"]
+  },
+  "extends": "./tsconfig.json",
+  "include": ["tsdown.config.ts", "eslint.config.ts", "test/**/*.ts"]
+}

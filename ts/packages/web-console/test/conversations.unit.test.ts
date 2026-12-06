@@ -6,8 +6,8 @@ import {
   ownerNamedRoomPath,
 } from "wire-mesh-core/domain/room-path";
 import { deviceIdFromHex } from "wire-mesh-core/domain/device-id";
-import { createBrowserTransport } from "../src/adapters/websocket-transport.js";
-import { createWebCryptoIdentity } from "../src/adapters/web-crypto-identity.js";
+import { createBrowserTransport } from "wire-mesh-browser/adapters/websocket-transport";
+import { createWebCryptoIdentity } from "wire-mesh-browser/adapters/web-crypto-identity";
 import {
   mergeMessages,
   participantLabel,

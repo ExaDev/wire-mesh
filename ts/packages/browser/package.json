@@ -1,0 +1,117 @@
+{
+  "name": "wire-mesh-browser",
+  "description": "Browser adapters and persistent stores for wire-mesh.",
+  "version": "0.0.0",
+  "dependencies": {
+    "cbor2": "2.3.0",
+    "wire-mesh-core": "4.4.0"
+  },
+  "devDependencies": {
+    "@arethetypeswrong/cli": "0.18.5",
+    "@exadev/eslint-config": "3.0.0",
+    "@types/node": "26.4.1",
+    "eslint": "10.10.0",
+    "eslint-config-prettier": "10.1.8",
+    "eslint-plugin-prettier": "5.5.6",
+    "fake-indexeddb": "6.2.5",
+    "globals": "17.12.0",
+    "jiti": "2.7.0",
+    "prettier": "3.9.6",
+    "tsdown": "0.23.0",
+    "turbo": "2.10.12",
+    "typescript": "6.0.3",
+    "vitest": "5.0.0"
+  },
+  "exports": {
+    "./adapters/dial-transport": {
+      "import": "./dist/adapters/dial-transport.mjs",
+      "require": "./dist/adapters/dial-transport.cjs"
+    },
+    "./adapters/identity-backup": {
+      "import": "./dist/adapters/identity-backup.mjs",
+      "require": "./dist/adapters/identity-backup.cjs"
+    },
+    "./adapters/indexeddb-storage": {
+      "import": "./dist/adapters/indexeddb-storage.mjs",
+      "require": "./dist/adapters/indexeddb-storage.cjs"
+    },
+    "./adapters/web-crypto-identity": {
+      "import": "./dist/adapters/web-crypto-identity.mjs",
+      "require": "./dist/adapters/web-crypto-identity.cjs"
+    },
+    "./adapters/webrtc-transport": {
+      "import": "./dist/adapters/webrtc-transport.mjs",
+      "require": "./dist/adapters/webrtc-transport.cjs"
+    },
+    "./adapters/websocket-transport": {
+      "import": "./dist/adapters/websocket-transport.mjs",
+      "require": "./dist/adapters/websocket-transport.cjs"
+    },
+    "./adapters/webtransport-transport": {
+      "import": "./dist/adapters/webtransport-transport.mjs",
+      "require": "./dist/adapters/webtransport-transport.cjs"
+    },
+    "./background": {
+      "import": "./dist/background.mjs",
+      "require": "./dist/background.cjs"
+    },
+    "./certificate-memory": {
+      "import": "./dist/certificate-memory.mjs",
+      "require": "./dist/certificate-memory.cjs"
+    },
+    "./certificate-trust": {
+      "import": "./dist/certificate-trust.mjs",
+      "require": "./dist/certificate-trust.cjs"
+    },
+    "./dial-address": {
+      "import": "./dist/dial-address.mjs",
+      "require": "./dist/dial-address.cjs"
+    },
+    "./grant-store": {
+      "import": "./dist/grant-store.mjs",
+      "require": "./dist/grant-store.cjs"
+    },
+    "./grants": {
+      "import": "./dist/grants.mjs",
+      "require": "./dist/grants.cjs"
+    },
+    "./ice-servers": {
+      "import": "./dist/ice-servers.mjs",
+      "require": "./dist/ice-servers.cjs"
+    },
+    "./revocation-store": {
+      "import": "./dist/revocation-store.mjs",
+      "require": "./dist/revocation-store.cjs"
+    },
+    "./webrtc-negotiation": {
+      "import": "./dist/webrtc-negotiation.mjs",
+      "require": "./dist/webrtc-negotiation.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
+  "license": "MIT",
+  "packageManager": "pnpm@12.4.1+sha512.2e81e399d73fe8390dab25e06aa788ab7a5908248d2f5a370f82b481147a6a7a367bf8048f9a6fdb6460f21a66f0542dedb8b94ca2c8723596741920b1656d4c",
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ExaDev/wire-mesh.git",
+    "directory": "ts/packages/browser"
+  },
+  "scripts": {
+    "_build": "tsdown",
+    "_lint": "eslint . --fix --cache --max-warnings 0",
+    "_test": "vitest run",
+    "_typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.node.json --noEmit",
+    "build": "turbo run _build",
+    "lint": "turbo run _lint",
+    "test": "turbo run _test",
+    "typecheck": "turbo run _typecheck"
+  },
+  "type": "module"
+}

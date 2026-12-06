@@ -22,11 +22,15 @@ import { createMemoryStorage } from "wire-mesh-core/adapters/memory-storage";
 import { deviceIdToHex } from "wire-mesh-core/domain/device-id";
 import type { RevocationEntry } from "wire-mesh-core/generated/protocol";
 import type { IdentityPort } from "wire-mesh-core/ports/identity";
-import { createIdentityBackupService } from "../src/adapters/identity-backup.js";
-import { createWebCryptoIdentity } from "../src/adapters/web-crypto-identity.js";
+import { createIdentityBackupService } from "wire-mesh-browser/adapters/identity-backup";
+import {
+  CONSOLE_IDENTITY_BACKUP_FORMAT,
+  CONSOLE_IDENTITY_STORAGE_KEY,
+} from "../src/console-storage-config.js";
+import { createWebCryptoIdentity } from "wire-mesh-browser/adapters/web-crypto-identity";
 import { IdentitySection } from "../src/components/IdentitySection.js";
 import type { AnnounceResult } from "../src/hooks/use-grants.js";
-import { encodeGrantCode } from "../src/grants.js";
+import { encodeGrantCode } from "wire-mesh-browser/grants";
 import { mintGrant } from "../src/mint-grant.js";
 import { testCapabilities } from "./capability-services.js";
 import type { TestCapabilities } from "./capability-services.js";
@@ -71,7 +75,10 @@ function renderSection(
         clock={clock}
         grants={capabilities.grants}
         revocations={capabilities.revocations}
-        identityBackup={createIdentityBackupService(backupStorage)}
+        identityBackup={createIdentityBackupService(backupStorage, {
+          storageKey: CONSOLE_IDENTITY_STORAGE_KEY,
+          format: CONSOLE_IDENTITY_BACKUP_FORMAT,
+        })}
         announceRevocation={announce}
       />
     </WithNames>,

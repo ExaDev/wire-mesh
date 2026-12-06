@@ -13,11 +13,11 @@ import {
   WEBRTC_SIGNAL_SCOPE,
   buildOfferCommand,
 } from "wire-mesh-core/domain/webrtc-signaling";
-import { createWebCryptoIdentity } from "../src/adapters/web-crypto-identity.js";
-import { decodeGrantClaims } from "../src/grants.js";
+import { createWebCryptoIdentity } from "wire-mesh-browser/adapters/web-crypto-identity";
+import { decodeGrantClaims } from "wire-mesh-browser/grants";
 import { mintGrant } from "../src/mint-grant.js";
-import type { RevocationStore } from "../src/revocation-store.js";
-import { mintOfferToken } from "../src/webrtc-negotiation.js";
+import type { RevocationStore } from "wire-mesh-browser/revocation-store";
+import { mintOfferToken } from "wire-mesh-browser/webrtc-negotiation";
 import {
   appIdentity,
   arrayBuffer,

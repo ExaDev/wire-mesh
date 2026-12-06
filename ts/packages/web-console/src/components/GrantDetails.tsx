@@ -2,7 +2,7 @@
 
 import { Code, CopyButton, Button, Stack, Text, Textarea } from "@mantine/core";
 import { deviceIdToHex } from "wire-mesh-core/domain/device-id";
-import { encodeGrantCode, describeGrantStatus } from "../grants.js";
+import { encodeGrantCode, describeGrantStatus } from "wire-mesh-browser/grants";
 import type { GrantRow } from "../hooks/use-grants.js";
 import { PeerName } from "./PeerName.js";
 

@@ -4,10 +4,10 @@ import { createMemoryStorage } from "wire-mesh-core/adapters/memory-storage";
 import type { Clock } from "wire-mesh-core/ports/clock";
 import type { IdentityPort } from "wire-mesh-core/ports/identity";
 import type { CapabilityServices } from "../src/capability-services.js";
-import { createGrantStore } from "../src/grant-store.js";
-import type { GrantStore } from "../src/grant-store.js";
-import { createRevocationStore } from "../src/revocation-store.js";
-import type { RevocationStore } from "../src/revocation-store.js";
+import { createGrantStore } from "wire-mesh-browser/grant-store";
+import type { GrantStore } from "wire-mesh-browser/grant-store";
+import { createRevocationStore } from "wire-mesh-browser/revocation-store";
+import type { RevocationStore } from "wire-mesh-browser/revocation-store";
 
 export interface TestCapabilities {
   grants: GrantStore;

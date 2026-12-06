@@ -1,6 +1,6 @@
 // Adds a grant another device gave this one, from the grant code it copied. Core's verifier decides whether this device can hold it: it must name this device as bearer and still be valid.
 
-import { startInBackground } from "../background.js";
+import { startInBackground } from "wire-mesh-browser/background";
 import { useState } from "react";
 import { Alert, Button, Stack, Text, Textarea } from "@mantine/core";
 import type { GrantActionResult } from "../hooks/use-grants.js";
