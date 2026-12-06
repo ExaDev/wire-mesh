@@ -1,3 +1,9 @@
+## [4.3.0](https://github.com/ExaDev/wire-mesh/compare/wire-mesh-core%404.2.14...wire-mesh-core%404.3.0) (2026-12-04)
+
+### Features
+
+* **rust:** implement core/bulk and cross-language bulk.v1.json conformance ([2e30dae](https://github.com/ExaDev/wire-mesh/commit/2e30dae0cf092d2146c9531712cdecf75c3075c0))
+
 ## [4.2.14](https://github.com/ExaDev/wire-mesh/compare/wire-mesh-core%404.2.13...wire-mesh-core%404.2.14) (2026-11-26)
 
 ### Tests

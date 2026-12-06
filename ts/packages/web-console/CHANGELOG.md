@@ -1,3 +1,10 @@
+## [2.18.21](https://github.com/ExaDev/wire-mesh/compare/%40exadev%2Fwire-mesh-web-console%402.18.20...%40exadev%2Fwire-mesh-web-console%402.18.21) (2026-12-04)
+
+
+### Dependencies
+
+- Updated wire-mesh-core to 4.3.0
+
 ## [2.18.20](https://github.com/ExaDev/wire-mesh/compare/%40exadev%2Fwire-mesh-web-console%402.18.19...%40exadev%2Fwire-mesh-web-console%402.18.20) (2026-11-26)
 
 
