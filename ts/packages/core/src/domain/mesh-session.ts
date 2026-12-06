@@ -1,6 +1,9 @@
 // DOM-free connection session: everything the console does once "Connect" is clicked, kept free of browser APIs so it is unit-testable against a fake Transport. Owns the client side of the handshake exchange (send ours, negotiate against theirs, with an explicit unanswered state rather than hanging forever -- a relay-only node like the hub legitimately never answers a handshake), the peer directory assembled from received gossip frames, and the frame feed the UI renders.
 
 import {
+  type BulkAckFrame,
+  type BulkDataFrame,
+  type BulkEndFrame,
   type CapabilityScope,
   type CapabilityToken,
   type DataEntriesFrame,
@@ -8,7 +11,6 @@ import {
   type DataRequestFrame,
   type DeviceId,
   type Frame,
-  type GossipFrame,
   type HandshakeFrame,
   type ManageCommand,
   type ManageError,
@@ -17,10 +19,9 @@ import {
   type ManageResponseFrame,
   type PeerAdvert,
   type ProtocolVersion,
-  type RevocationAnnounceFrame,
-  type SecureHelloFrame,
   type RevocationEntry,
   type CoordinatorFrame,
+  type SecureHelloFrame,
   type TopologyPeers,
 } from "../generated/protocol.js";
 import { localHandshake, negotiate } from "./handshake.js";
@@ -30,26 +31,19 @@ import { createAsyncQueue } from "./async-queue.js";
 import { createBoundedLog } from "./bounded-log.js";
 import { createPingRoundTrips } from "./ping-round-trips.js";
 import { createTopologySnapshotTracker } from "./topology-snapshot.js";
-import {
-  TOPOLOGY_PEERS_GOSSIP_KEY,
-  validateGossipExtensions,
-} from "./gossip-extensions.js";
-import { signPeerAdvert, verifyPeerAdvert } from "./peer-advert.js";
 import type { LocalFaultHandler } from "./local-fault.js";
 import { createRelayChannels } from "./relay-channels.js";
 import { isDataFrame } from "./hub-mailbox.js";
+import {
+  applyVerifiedGossip,
+  createSignedSelfAdvert,
+} from "./session-gossip.js";
+import { dispatchRelayedFrame } from "./session-relay.js";
 import type { Clock } from "../ports/clock.js";
 import type { IdentityPort } from "../ports/identity.js";
 import type { Connection, Transport } from "../ports/transport.js";
-import { tryDecodeFrame, wrapRelayData } from "../adapters/frame-codec.js";
-import {
-  CORE_VERSION_GOSSIP_KEY,
-  OWN_VERSION,
-  isVersionGetCommand,
-  versionGetOutcome,
-} from "./own-version.js";
-
-const MS_PER_SECOND = 1000;
+import { wrapRelayData } from "../adapters/frame-codec.js";
+import { isVersionGetCommand, versionGetOutcome } from "./own-version.js";
 
 /** How long to wait for the node's handshake before calling it unanswered. A relay-only node never sends one; that is a state to display, not an error. */
 export const HANDSHAKE_TIMEOUT_MS = 3_000;
@@ -97,6 +91,27 @@ export interface IncomingDataFrame {
   toDevice?: DeviceId;
 }
 
+/** The core/bulk frames: chunks, cumulative acknowledgements and transfer completion. */
+export type BulkDomainFrame = BulkDataFrame | BulkAckFrame | BulkEndFrame;
+
+/** Returns `true` when `frame` is one of the core/bulk frames (`bulk-data`, `bulk-ack`, `bulk-end`). */
+export function isBulkFrame(frame: Readonly<Frame>): frame is BulkDomainFrame {
+  return (
+    frame.type === "bulk-data" ||
+    frame.type === "bulk-ack" ||
+    frame.type === "bulk-end"
+  );
+}
+
+/** One core/bulk frame this session received, surfaced for the application's bulk sender or receiver to handle. */
+export interface IncomingBulkFrame {
+  frame: BulkDomainFrame;
+  /** The device-id of the peer that sent this frame through a relay pairing, as the end-to-end secure channel it arrived through authenticated it (spec/secure-channel.cddl), never the `from-device` a hub stamps. Absent for a frame that arrived directly on the connection, whose sender is the connection's own peer. */
+  fromDevice?: DeviceId;
+  /** The device-id the frame's relay-data was addressed to, for a caller fronting several local devices behind one hub connection. Present only for a relayed frame that carried one. */
+  toDevice?: DeviceId;
+}
+
 export type HandshakeStatus =
   | { status: "pending" }
   | { status: "negotiated"; version: ProtocolVersion; sharedDomains: string[] }
@@ -137,6 +152,8 @@ export interface MeshSession {
   readonly incomingManageRequests: AsyncIterable<IncomingManageRequest>;
   /** Every core/data frame received, direct or through a relay pairing, in arrival order. A relayed one arrives only when it opened under the secure channel of the device that sent it, and names that device in `fromDevice`. What a frame means, and what to answer, is data-sync.ts's and the application's business, so the session only delivers it. */
   readonly incomingDataFrames: AsyncIterable<IncomingDataFrame>;
+  /** Every core/bulk frame received, direct or through a relay pairing, in arrival order. A relayed one arrives only when it opened under the secure channel of the device that sent it, and names that device in `fromDevice`. */
+  readonly incomingBulkFrames: AsyncIterable<IncomingBulkFrame>;
   /** Every `revocation-entry` received from the peer, in arrival order -- a `revocation-announce` frame's own `entries` array is flattened to one item per entry, since each entry is independently verifiable and independently meaningful regardless of which frame carried it. A consumer typically feeds each one into a RevocationView's own `record`. */
   readonly revocationAnnouncements: AsyncIterable<RevocationEntry>;
   /** Every `coordinator-frame` received from the peer, in arrival order: a gossiped, term-based claim to the rendezvous role (spec/transport.cddl), surfaced raw exactly like revocationAnnouncements because what a claim means is coordinator-election.ts's own business, not the session's. A consumer feeds each one into a CoordinatorElection's evaluate, and sends its own claims with sendCoordinatorClaim. */
@@ -170,6 +187,11 @@ export interface MeshSession {
   /** Sends one core/data frame (data-have, data-request, or data-entries): the transport half of an application's own noticeboard replication policy (data-sync.ts owns what the frames MEAN; this owns getting one onto the wire), the same layering sendRevocationAnnounce already established for its own frame kind. Without targetDevice it goes directly over this session's own connection, never relay-wrapped, which is how a hub's mailbox is addressed. With targetDevice it is routed to that specific peer through a relay pairing, sealed on the secure channel with that device like a manage-request (spec/secure-channel.cddl), so two devices that reach each other only through a hub can run the data-domain exchange; the hub sees ciphertext and its mailbox is not involved. The peer's own frames come back through incomingDataFrames. Rejects when not connected, exactly like every other send method here. */
   sendDataFrame: (
     frame: DataDomainFrame,
+    targetDevice?: DeviceId,
+  ) => Promise<void>;
+  /** Sends one core/bulk frame (`bulk-data`, `bulk-ack`, or `bulk-end`). Without targetDevice it goes directly over this session's own connection; with targetDevice it is sealed on the secure channel with that device and wrapped as relay-data. Rejects when not connected. */
+  sendBulkFrame: (
+    frame: BulkDomainFrame,
     targetDevice?: DeviceId,
   ) => Promise<void>;
   /** Sends a manage-request and resolves with the matching manage-response's outcome, correlated by request-id. When targetDevice is given, the request is routed to that specific peer via an established relay-connect pairing (wrapped as relay-data) rather than sent directly over this session's own Connection -- relay-hub deliberately drops manage-request/manage-response frames sent to it directly, since routing between two connected peers is not the relay role's business, so a specific peer reachable only through a relay hub can only be addressed this way. Absent, this sends directly over the Connection exactly as before. When token is given, it is attached to this one request instead of whatever setToken last set -- a single session routinely needs a different token per request when its peer shares more than one scope with this side (e.g. several core/room memberships over one connection), and a session-global token can only ever be correct for one of them. Absent, this request carries setToken's own session-global token exactly as before. When timeoutMs is given, the returned promise resolves with `{ result: "error", code: "timeout" }` rather than hanging forever if no manage-response arrives in time -- a held-open request (a human approval, a not-yet-online peer) otherwise has no way for the caller to give up on it. Absent, this request waits exactly as before, with no time limit of its own. */
@@ -264,6 +286,7 @@ function createSessionCore(
   const revocationQueue = createAsyncQueue<RevocationEntry>();
   const coordinatorQueue = createAsyncQueue<CoordinatorFrame>();
   const dataQueue = createAsyncQueue<IncomingDataFrame>();
+  const bulkQueue = createAsyncQueue<IncomingBulkFrame>();
   const pingRoundTrips = createPingRoundTrips();
 
   function snapshot(): SessionEvent {
@@ -393,42 +416,27 @@ function createSessionCore(
 
   async function applyFrame(frame: Frame): Promise<void> {
     if (frame.type === "relay-data") {
-      // relay-data's payload is a byte pipe the hub forwards blindly between an established pairing. What rides it is a secure channel's hello or sealed data (spec/secure-channel.cddl). A manage-request or manage-response that arrives as plain payload is dropped: accepting one would let a hub strip the protection, and it could not be attributed to anyone.
-      const inner = tryDecodeFrame(frame.payload);
-      if (inner?.type === "secure-hello") {
-        recordFrame({ direction: "received", frame: inner });
-        await relayChannels.applyHello(inner, frame["from-device"]);
-
-        return;
-      }
-      if (inner?.type === "secure-data") {
-        const opened = await relayChannels.open(inner, frame["from-device"]);
-        // Only a manage-request, manage-response or core/data frame is ever acted on, and always as coming from the device its channel authenticated.
-        if (opened?.frame.type === "manage-response") {
-          recordFrame({ direction: "received", frame: opened.frame });
-          applyManageResponse(opened.frame, opened.from);
-        } else if (opened !== undefined && isDataFrame(opened.frame)) {
-          recordFrame({ direction: "received", frame: opened.frame });
-          dataQueue.push({
-            frame: opened.frame,
-            fromDevice: opened.from,
-            ...(frame["to-device"] !== undefined
-              ? { toDevice: frame["to-device"] }
-              : {}),
-          });
-        } else if (opened?.frame.type === "manage-request") {
-          recordFrame({ direction: "received", frame: opened.frame });
-          applyManageRequest(opened.frame, {
-            fromDevice: opened.from,
-            ...(frame["to-device"] !== undefined
-              ? { toDevice: frame["to-device"] }
-              : {}),
-          });
-        }
-
-        return;
-      }
-      recordFrame({ direction: "received", frame });
+      // relay-data's payload is a byte pipe the hub forwards blindly between an established pairing; only secure-hello and authenticated secure-data inner frames are ever acted on.
+      await dispatchRelayedFrame({
+        frame,
+        applyHello: async (hello, from) => relayChannels.applyHello(hello, from),
+        openSecureData: async (sealed, from) => relayChannels.open(sealed, from),
+        recordReceived: (received) => {
+          recordFrame({ direction: "received", frame: received });
+        },
+        onManageResponse: (response, from) => {
+          applyManageResponse(response, from);
+        },
+        onManageRequest: (request, origin) => {
+          applyManageRequest(request, origin);
+        },
+        onDataFrame: (entry) => {
+          dataQueue.push(entry);
+        },
+        onBulkFrame: (entry) => {
+          bulkQueue.push(entry);
+        },
+      });
 
       return;
     }
@@ -436,19 +444,15 @@ function createSessionCore(
     if (frame.type === "handshake") {
       applyRemoteHandshake(frame);
     } else if (frame.type === "gossip") {
-      // Verified here, never taken on the sender's word: an advert reaching this session was very often forwarded by a hub or a gateway rather than sent by the device it names, and a hub is a facilitator for the directory rather than an authority over it (wire-mesh#225). An advert that fails is dropped on its own; the frame's remaining entries are unaffected, since one forged entry says nothing about the others.
-      const verdicts = await Promise.all(
-        frame.peers.map(async (advert) => verifyPeerAdvert(identity, advert)),
-      );
-      for (const advert of frame.peers.filter((_, i) => verdicts[i] === true)) {
-        // Newest advert per device wins, order preserved by first insertion -- a re-advert updates in place. Newest is by the device's own signed `snapshot-seconds`, never by arrival: a hub or gateway forwards adverts it holds from earlier, so an older one can arrive after a newer one, and applying it would roll the device back (and, on every later event, the same device alternates between its two versions).
-        const deviceHex = deviceIdToHex(advert.device);
-        const held = directory.get(deviceHex)?.advert["snapshot-seconds"];
-        if (held !== undefined && advert["snapshot-seconds"] < held) continue;
-        directory.set(deviceHex, { device: advert.device, advert });
-        topology.recordAdvert(advert.device);
-        onPeerAdvert?.(advert);
-      }
+      await applyVerifiedGossip({
+        identity,
+        peers: frame.peers,
+        directory,
+        recordAdvert: (device) => {
+          topology.recordAdvert(device);
+        },
+        ...(onPeerAdvert !== undefined ? { onPeerAdvert } : {}),
+      });
     } else if (frame.type === "relay-inbound") {
       // The target-role side of a relay-connect pairing learns who dialed it only via this frame -- there is no ack frame for relay-connect itself, so an initiator simply proceeds to relay-data right after sending it.
       relayPairings.add(frame["source-device"]);
@@ -464,6 +468,8 @@ function createSessionCore(
       }
     } else if (isDataFrame(frame)) {
       dataQueue.push({ frame });
+    } else if (isBulkFrame(frame)) {
+      bulkQueue.push({ frame });
     } else if (frame.type === "coordinator") {
       // The frame reaches this session the same way gossip does, forwarded by whichever peers carried it; this layer only delivers it, and coordinator-election.ts owns what it means (a gossiped, term-based claim whose evaluation supersedes or retains an incumbent).
       coordinatorQueue.push(frame);
@@ -485,6 +491,20 @@ function createSessionCore(
     recordFrame({ direction: "sent", frame: relayConnect });
     await connection.send(relayConnect);
     relayPairings.add(targetDevice);
+    emit();
+  }
+
+  async function sendSessionFrame(
+    frame: Frame,
+    targetDevice?: DeviceId,
+  ): Promise<void> {
+    requireConnectedLink();
+    if (targetDevice !== undefined) {
+      await ensureRelayPairing(targetDevice);
+      requireConnectedLink();
+    }
+    recordFrame({ direction: "sent", frame });
+    await transmit(frame, targetDevice);
     emit();
   }
 
@@ -583,24 +603,15 @@ function createSessionCore(
     }
   }
 
-  /** Builds this side's own self-advert and signs it with this node's own key (wire-mesh#225), which is what makes it usable by a receiver that learned of it through a hub or a gateway rather than directly from here. this node's own directly-reachable addresses (wire-mesh#38) are advertised, or none for a caller with nothing to offer (a browser client, which cannot accept inbound connections) -- either is an honest advert, not a stopgap. extensions merge onto peer-advert's own open `* tstr => any` tail -- the mechanism sendGossipUpdate uses to keep a gossiped fact (presence status, an accept/refuse policy, or any future domain's own) live over the connection's lifetime, and every such key is covered by the signature. Extensions, CORE_VERSION_GOSSIP_KEY, and topology/peers are all spread before the mandatory fields (never after) so a caller-supplied key of the same name can never shadow them on the wire -- validateGossipExtensions already rejects every such collision loudly, but the field order is kept safe in its own right rather than relying solely on the guard staying in sync. topology/peers (wire-mesh#180) is recomputed fresh on every call, the same "always current, never cached" treatment snapshot-seconds already gets, since a session's own connection identity and relay pairings can change between one self-advert and the next. */
-  async function buildSelfAdvert(
-    extensions?: Record<string, unknown>,
-  ): Promise<GossipFrame> {
-    if (extensions !== undefined) {
-      validateGossipExtensions(extensions);
-    }
-    const advert = await signPeerAdvert(identity, {
-      ...extensions,
-      [CORE_VERSION_GOSSIP_KEY]: OWN_VERSION,
-      [TOPOLOGY_PEERS_GOSSIP_KEY]: topology.compute(),
-      device: identity.deviceId,
-      addresses: [...addresses],
-      "snapshot-seconds": Math.floor(clock.now() / MS_PER_SECOND),
-      "identity-key": identity.identityKey,
+  /** Builds this side's own signed self-advert with current topology snapshot and optional extensions. */
+  async function buildSelfAdvert(extensions?: Record<string, unknown>) {
+    return createSignedSelfAdvert({
+      identity,
+      clock,
+      addresses,
+      topologyPeers: topology.compute(),
+      ...(extensions !== undefined ? { extensions } : {}),
     });
-
-    return { type: "gossip", peers: [advert] };
   }
 
   /** Everything a connection needs once it exists, regardless of whether it was dialled (createMeshSession's own doConnect, below) or handed over already established (acceptMeshSession): send this side's handshake and self-advert, arm the handshake timeout, and start consuming frames. The two entry points differ only in how link itself came to exist and what address means for it -- a real dial target for one, a caller-chosen label for the other, since the Connection/Transport ports expose no remote-address concept of their own for an accepted connection. */
@@ -677,6 +688,7 @@ function createSessionCore(
       revocationAnnouncements: revocationQueue.stream,
       coordinatorFrames: coordinatorQueue.stream,
       incomingDataFrames: dataQueue.stream,
+      incomingBulkFrames: bulkQueue.stream,
       async connect(address, localDomains): Promise<void> {
         if (connection !== null) {
           throw new Error(
@@ -780,51 +792,20 @@ function createSessionCore(
           clearTimeout(requestTimer);
         });
       },
-      async sendRevocationAnnounce(
-        entries: readonly RevocationEntry[],
-      ): Promise<void> {
-        requireConnectedLink();
-        const frame: RevocationAnnounceFrame = {
+      sendRevocationAnnounce: async (entries) =>
+        sendSessionFrame({
           type: "revocation-announce",
           entries: [...entries],
-        };
-        recordFrame({ direction: "sent", frame });
-        await transmit(frame);
-        emit();
-      },
-      async sendCoordinatorClaim(
-        frame: Readonly<CoordinatorFrame>,
-      ): Promise<void> {
+        }),
+      sendCoordinatorClaim: async (frame) => sendSessionFrame({ ...frame }),
+      sendGossipUpdate: async (extensions) => {
         requireConnectedLink();
-        const claim: CoordinatorFrame = { ...frame };
-        recordFrame({ direction: "sent", frame: claim });
-        await transmit(claim);
-        emit();
+
+        return sendSessionFrame(await buildSelfAdvert(extensions));
       },
-      async sendGossipUpdate(
-        extensions?: Record<string, unknown>,
-      ): Promise<void> {
-        requireConnectedLink();
-        const frame = await buildSelfAdvert(extensions);
-        recordFrame({ direction: "sent", frame });
-        await transmit(frame);
-        emit();
-      },
-      getTopologyPeers(): TopologyPeers {
-        return topology.compute();
-      },
-      async sendDataFrame(
-        frame: DataDomainFrame,
-        targetDevice?: DeviceId,
-      ): Promise<void> {
-        requireConnectedLink();
-        if (targetDevice !== undefined) {
-          await ensureRelayPairing(targetDevice);
-        }
-        recordFrame({ direction: "sent", frame });
-        await transmit(frame, targetDevice);
-        emit();
-      },
+      getTopologyPeers: () => topology.compute(),
+      sendDataFrame: sendSessionFrame,
+      sendBulkFrame: sendSessionFrame,
       async close(): Promise<void> {
         feedCancelled = true;
         if (handshakeTimer !== null) {

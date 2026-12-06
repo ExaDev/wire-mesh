@@ -17,7 +17,11 @@ import {
   type Frame,
   type ManageCommand,
 } from "../generated/protocol.js";
-import type { IncomingManageRequest, MeshSession } from "./mesh-session.js";
+import {
+  isBulkFrame,
+  type IncomingManageRequest,
+  type MeshSession,
+} from "./mesh-session.js";
 import type { Connection } from "../ports/transport.js";
 import type { KeyValueStorage } from "../ports/storage.js";
 import { bytesToHex } from "./device-id.js";
@@ -754,5 +758,32 @@ export function createBulkReceiver(
         await incoming.respond({ result: "ok" });
       };
     },
+  };
+}
+
+/**
+ * Adapts one `MeshSession` (direct when `targetDevice` is absent, or sealed over a relay pairing when given) to the `Connection` port `createBulkSender` and `createBulkReceiver` expect. Keep and reuse the returned instance across open, frame handling and resumption because `createBulkReceiver` tracks each transfer by `connection` object identity. Inbound frames arrive on `session.incomingBulkFrames` rather than through `receive()`.
+ */
+export function createSessionBulkConnection(
+  session: Readonly<MeshSession>,
+  targetDevice?: DeviceId,
+): Connection {
+  return {
+    send: async (frame) => {
+      if (!isBulkFrame(frame)) {
+        throw new Error(
+          `createSessionBulkConnection only sends core/bulk frames, got ${frame.type}`,
+        );
+      }
+      await session.sendBulkFrame(frame, targetDevice);
+    },
+    receive: () => ({
+      [Symbol.asyncIterator]: () => ({
+        next: async (): Promise<IteratorResult<Frame>> =>
+          Promise.resolve({ value: undefined, done: true }),
+      }),
+    }),
+    close: async () => Promise.resolve(),
+    ...(targetDevice !== undefined ? { peerDeviceId: targetDevice } : {}),
   };
 }

@@ -148,6 +148,7 @@ function createFakeSession(): FakeSession {
     revocationAnnouncements: emptyAsyncIterable(),
     coordinatorFrames: emptyAsyncIterable(),
     incomingDataFrames: emptyAsyncIterable(),
+    incomingBulkFrames: emptyAsyncIterable(),
     connect: async (): Promise<void> =>
       Promise.reject(new Error("not used in these tests")),
     sendPing: async (): Promise<void> => Promise.resolve(),
@@ -159,6 +160,7 @@ function createFakeSession(): FakeSession {
     sendGossipUpdate: async (): Promise<void> => Promise.resolve(),
     getTopologyPeers: () => ({ direct: [], relayed: [] }),
     sendDataFrame: async (): Promise<void> => Promise.resolve(),
+    sendBulkFrame: async (): Promise<void> => Promise.resolve(),
     sendManageRequest: async (command): Promise<ManageOutcome> => {
       sent.push(command);
 

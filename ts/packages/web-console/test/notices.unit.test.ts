@@ -142,6 +142,7 @@ function fakeSession(): MeshSession & {
     revocationAnnouncements: emptyStream(),
     coordinatorFrames: emptyStream(),
     incomingDataFrames: emptyStream(),
+    incomingBulkFrames: emptyStream(),
     connect: () => unimplemented("connect"),
     sendPing: () => unimplemented("sendPing"),
     sendPingMeasureRtt: () => unimplemented("sendPingMeasureRtt"),
@@ -156,6 +157,7 @@ function fakeSession(): MeshSession & {
 
       return Promise.resolve();
     },
+    sendBulkFrame: () => unimplemented("sendBulkFrame"),
     sendManageRequest: async (command: ManageCommand) => {
       commands.push(command);
 

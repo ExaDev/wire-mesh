@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 const INCOMING_STREAMS = [
   "incomingManageRequests",
   "incomingDataFrames",
+  "incomingBulkFrames",
   "revocationAnnouncements",
   "coordinatorFrames",
   "events",

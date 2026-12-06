@@ -22,6 +22,8 @@ const INTERNAL_MODULES = [
   "src/domain/relay-channels.ts",
   "src/domain/relay-pairing.ts",
   "src/domain/secure-channel.ts",
+  "src/domain/session-gossip.ts",
+  "src/domain/session-relay.ts",
   "src/domain/sharded-delivery.ts",
   "src/domain/threshold-network.ts",
   "src/domain/threshold-share-envelope.ts",

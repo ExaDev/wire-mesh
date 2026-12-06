@@ -711,6 +711,37 @@ describeRust("the Rust relay client against the TypeScript hub", () => {
       },
       CASE_TIMEOUT_MS,
     );
+
+    it(
+      "acts on a core/bulk frame opened under a channel and drops one sent in the clear",
+      async () => {
+        const { hub, rust, peer, rustDevice } = await serving();
+        try {
+          const bulkFrame: Frame = {
+            type: "bulk-data",
+            "transfer-id": bytesFromHex("42424242424242424242424242424242"),
+            seq: 0,
+            bytes: new TextEncoder().encode("bulk-payload"),
+          };
+          await peer.connection.send({
+            type: "relay-connect",
+            "target-device": rustDevice,
+          });
+          await peer.relay(bulkFrame, rustDevice);
+          await wait(SETTLE_MS);
+          expect(rust.count("BULK")).toBe(0);
+
+          await peer.openChannelTo(rustDevice);
+          await peer.sealTo(bulkFrame, rustDevice);
+          expect(await rust.line("BULK ")).toBe(deviceIdToHex(peer.device));
+        } finally {
+          rust.stop();
+          await peer.close();
+          await hub.close();
+        }
+      },
+      CASE_TIMEOUT_MS,
+    );
   });
 
   it(

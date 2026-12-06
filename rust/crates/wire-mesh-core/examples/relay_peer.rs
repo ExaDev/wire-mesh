@@ -6,7 +6,7 @@
 //! relay_peer <hub host:port> gossip
 //! ```
 //!
-//! Lines: `DEVICE <hex>` (this node's device-id, first), `RESULT <outcome>` (one per request: `ok`, `timeout` or `error <code>`), `HANDLED <verb>` (a request reached a handler) and `DATA <from hex>` (a core/data frame arrived through a relay).
+//! Lines: `DEVICE <hex>` (this node's device-id, first), `RESULT <outcome>` (one per request: `ok`, `timeout` or `error <code>`), `HANDLED <verb>` (a request reached a handler), `DATA <from hex>` (a core/data frame arrived through a relay), and `BULK <from hex>` (a core/bulk frame arrived through a relay).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -130,6 +130,9 @@ async fn main() -> Result<(), String> {
         while let Some(event) = events.recv().await {
             match event {
                 SessionEvent::RelayedData { from, .. } => println!("DATA {}", hex(&from.0)),
+                SessionEvent::Bulk {
+                    from: Some(from), ..
+                } => println!("BULK {}", hex(&from.0)),
                 SessionEvent::DirectoryChanged { device } => {
                     println!("DIRECTORY {}", hex(&device.0));
                 }
