@@ -182,7 +182,10 @@ describe("core/bulk frames through a MeshSession", () => {
       receiverIdentity,
       testClock,
     );
-    await receiverSession.connect("ws://node", ["core/management", "core/bulk"]);
+    await receiverSession.connect("ws://node", [
+      "core/management",
+      "core/bulk",
+    ]);
 
     const payloadChunks = [
       new TextEncoder().encode("chunk-one"),
