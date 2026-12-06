@@ -1,7 +1,7 @@
 {
   "name": "wire-mesh-browser",
   "description": "Browser adapters and persistent stores for wire-mesh.",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "dependencies": {
     "cbor2": "2.3.0",
     "wire-mesh-core": "4.4.0"
