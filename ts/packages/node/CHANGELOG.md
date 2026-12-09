@@ -1,3 +1,11 @@
+## [3.6.36](https://github.com/ExaDev/wire-mesh/compare/wire-mesh%403.6.35...wire-mesh%403.6.36) (2026-12-09)
+
+
+### Dependencies
+
+- Updated wire-mesh-core to 4.4.1
+- Updated @exadev/wire-mesh-web-console to 2.20.1
+
 ## [3.6.35](https://github.com/ExaDev/wire-mesh/compare/wire-mesh%403.6.34...wire-mesh%403.6.35) (2026-12-06)
 
 

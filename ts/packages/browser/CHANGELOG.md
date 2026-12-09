@@ -1,3 +1,10 @@
+## [1.0.1](https://github.com/ExaDev/wire-mesh/compare/wire-mesh-browser%401.0.0...wire-mesh-browser%401.0.1) (2026-12-09)
+
+
+### Dependencies
+
+- Updated wire-mesh-core to 4.4.1
+
 ## 1.0.0 (2026-12-06)
 
 ### Features

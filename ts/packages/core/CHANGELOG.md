@@ -1,3 +1,9 @@
+## [4.4.1](https://github.com/ExaDev/wire-mesh/compare/wire-mesh-core%404.4.0...wire-mesh-core%404.4.1) (2026-12-09)
+
+### Bug Fixes
+
+* **core:** keep peer-qualified snapshot keys distinct in zod lockfile test ([98ff678](https://github.com/ExaDev/wire-mesh/commit/98ff678f712a4ae3586b9b95e0fa2fd9c959a9fa))
+
 ## [4.4.0](https://github.com/ExaDev/wire-mesh/compare/wire-mesh-core%404.3.0...wire-mesh-core%404.4.0) (2026-12-06)
 
 ### Features

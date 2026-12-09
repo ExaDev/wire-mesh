@@ -1,3 +1,10 @@
+## [2.4.4](https://github.com/ExaDev/wire-mesh/compare/%40exadev%2Fwire-mesh-cloudflare-hub%402.4.3...%40exadev%2Fwire-mesh-cloudflare-hub%402.4.4) (2026-12-09)
+
+
+### Dependencies
+
+- Updated wire-mesh-core to 4.4.1
+
 ## [2.4.3](https://github.com/ExaDev/wire-mesh/compare/%40exadev%2Fwire-mesh-cloudflare-hub%402.4.2...%40exadev%2Fwire-mesh-cloudflare-hub%402.4.3) (2026-12-06)
 
 ### Bug Fixes
