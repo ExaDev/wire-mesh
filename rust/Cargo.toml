@@ -18,8 +18,8 @@ repository = "https://github.com/ExaDev/wire-mesh"
 homepage = "https://github.com/ExaDev/wire-mesh"
 
 [workspace.dependencies]
-# Pinned exactly, not a caret range: the 2.x line changed the Encode/Decode trait shapes and CborLen surface relative to the widely documented 0.2x series, and the hand-written impls here are written against 2.2.2's shapes.
-minicbor = { version = "=2.2.2", default-features = false, features = ["alloc"] }
+# Pinned exactly, not a caret range: the 2.x line changed the Encode/Decode trait shapes and CborLen surface relative to the widely documented 0.2x series, and the hand-written impls here are written against 2.3.1's shapes.
+minicbor = { version = "=2.3.1", default-features = false, features = ["alloc"] }
 async-trait = { version = "0.1", default-features = false }
 futures-core = { version = "0.3", default-features = false, features = ["alloc"] }
 tokio = { version = "1", default-features = false, features = [
