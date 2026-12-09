@@ -51,8 +51,8 @@ function parseLock(text: string): Lock {
     if (section !== "importers" && section !== "snapshots") continue;
     const target = section === "importers" ? importers : snapshots;
     if (indent === INDENT_IMPORTER_KEY) {
-      // A snapshot installed with different peer dependencies has one key per variant: they are one package here, so their dependencies are merged.
-      owner = bareVersion(unquote(content.replace(/:( \{\})?$/u, "")));
+      // Peer-qualified snapshot keys (for example `pkg@1.0.0(zod@2.0.0)`) are distinct nodes, so a dev-only peer variant never merges its dependencies into the runtime graph.
+      owner = unquote(content.replace(/:( \{\})?$/u, ""));
       block = "";
       if (!target.has(owner)) target.set(owner, []);
       continue;
@@ -69,12 +69,12 @@ function parseLock(text: string): Lock {
     if (section === "snapshots" && indent === INDENT_ENTRY) {
       const separator = content.lastIndexOf(": ");
       const name = unquote(content.slice(0, separator));
-      entries.push(`${name}@${bareVersion(content.slice(separator + 2))}`);
+      entries.push(`${name}@${unquote(content.slice(separator + 2))}`);
     } else if (section === "importers" && indent === INDENT_ENTRY) {
       pendingName = unquote(content.replace(/:$/u, ""));
     } else if (section === "importers" && content.startsWith("version: ")) {
       entries.push(
-        `${pendingName}@${bareVersion(content.slice("version: ".length))}`,
+        `${pendingName}@${unquote(content.slice("version: ".length))}`,
       );
     }
   }
@@ -100,7 +100,7 @@ function reachable(lock: Lock, start: readonly string[]): Set<string> {
 function zodVersions(keys: ReadonlySet<string>): string[] {
   return [...keys]
     .filter((key) => key.startsWith("zod@"))
-    .map((key) => key.slice("zod@".length))
+    .map((key) => bareVersion(key.slice("zod@".length)))
     .sort();
 }
 
@@ -164,5 +164,42 @@ describe("the lockfile's zod copies reachable from wire-mesh-core's runtime depe
     expect(
       zodVersions(reachable(lock, lock.importers.get("packages/core") ?? [])),
     ).toEqual(["4.6.6"]);
+  });
+
+  it("keeps distinct peer-qualified snapshot variants separate across devDependencies and dependencies", () => {
+    const lock = parseLock(
+      [
+        "importers:",
+        "  packages/core:",
+        "    dependencies:",
+        "      a:",
+        "        specifier: 1.0.0",
+        "        version: 1.0.0(zod@2.0.0)",
+        "      zod:",
+        "        specifier: 2.0.0",
+        "        version: 2.0.0",
+        "    devDependencies:",
+        "      released:",
+        "        specifier: 1.0.0",
+        "        version: 1.0.0",
+        "snapshots:",
+        "  'a@1.0.0(zod@1.0.0)':",
+        "    dependencies:",
+        "      zod: 1.0.0",
+        "  'a@1.0.0(zod@2.0.0)':",
+        "    dependencies:",
+        "      zod: 2.0.0",
+        "  released@1.0.0:",
+        "    dependencies:",
+        "      a: 1.0.0(zod@1.0.0)",
+        "      zod: 1.0.0",
+        "  zod@1.0.0: {}",
+        "  zod@2.0.0: {}",
+      ].join("\n"),
+    );
+
+    expect(
+      zodVersions(reachable(lock, lock.importers.get("packages/core") ?? [])),
+    ).toEqual(["2.0.0"]);
   });
 });
