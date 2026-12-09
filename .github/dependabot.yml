@@ -15,3 +15,13 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    ignore:
+      # `aes` is only listed to enable `zeroize` on the `aes 0.8` copy used by `aes-gcm 0.10`, and `0.9` raises MSRV to 1.89 above workspace 1.88; remove when `aes-gcm` upgrades off `aes 0.8`.
+      - dependency-name: "aes"
+        versions: [">= 0.9.0"]
+      # `wire-mesh-threshold` pins `curve25519-dalek 4.x` to match `frost-ed25519` and `ed25519-dalek`; remove when both move to `5.x`.
+      - dependency-name: "curve25519-dalek"
+        versions: [">= 5.0.0"]
+      # `ed25519-dalek 2` and `frost-ed25519 2` use `rand_core 0.6` from `rand 0.8`; remove when both move off `rand_core 0.6`.
+      - dependency-name: "rand"
+        versions: [">= 0.9.0"]
