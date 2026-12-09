@@ -130,9 +130,46 @@ impl RevocationCheck for RevocationView {
     }
 }
 
+async fn verify_revocation_entry(
+    entry: &RevocationEntry,
+    identity: &dyn Identity,
+) -> Result<RevocationClaims, RevocationError> {
+    let claims = entry.decode_claims()?;
+    let payload =
+        entry.0.payload.as_deref().ok_or_else(|| {
+            RevocationError::Malformed("revocation-entry payload is nil".to_owned())
+        })?;
+    let message = sig_structure(&entry.0.protected, payload);
+    if !identity
+        .verify(&claims.issuer_key, &message, &entry.0.signature)
+        .await?
+    {
+        return Err(RevocationError::BadSignature);
+    }
+    if identity.derive_device_id(&claims.issuer_key.public_key) != claims.issuer {
+        return Err(RevocationError::IssuerMismatch);
+    }
+    Ok(claims)
+}
+
 impl RevocationView {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn insert_verified(&mut self, claims: RevocationClaims) {
+        let bucket = self.entries.entry(claims.token_id.clone()).or_default();
+        match bucket
+            .iter_mut()
+            .find(|existing| existing.issuer == claims.issuer)
+        {
+            Some(existing) => {
+                if claims.revoked_at >= existing.revoked_at {
+                    *existing = claims;
+                }
+            }
+            None => bucket.push(claims),
+        }
     }
 
     /// Verify a gossiped entry — signature over the revocation-claims per
@@ -149,32 +186,8 @@ impl RevocationView {
         entry: &RevocationEntry,
         identity: &dyn Identity,
     ) -> Result<(), RevocationError> {
-        let claims = entry.decode_claims()?;
-        let payload = entry.0.payload.as_deref().ok_or_else(|| {
-            RevocationError::Malformed("revocation-entry payload is nil".to_owned())
-        })?;
-        let message = sig_structure(&entry.0.protected, payload);
-        if !identity
-            .verify(&claims.issuer_key, &message, &entry.0.signature)
-            .await?
-        {
-            return Err(RevocationError::BadSignature);
-        }
-        if identity.derive_device_id(&claims.issuer_key.public_key) != claims.issuer {
-            return Err(RevocationError::IssuerMismatch);
-        }
-        let bucket = self.entries.entry(claims.token_id.clone()).or_default();
-        match bucket
-            .iter_mut()
-            .find(|existing| existing.issuer == claims.issuer)
-        {
-            Some(existing) => {
-                if claims.revoked_at >= existing.revoked_at {
-                    *existing = claims;
-                }
-            }
-            None => bucket.push(claims),
-        }
+        let claims = verify_revocation_entry(entry, identity).await?;
+        self.insert_verified(claims);
         Ok(())
     }
 
@@ -210,8 +223,8 @@ fn revocation_storage_key(token_id: &[u8], issuer: &wire_mesh_wire::identity::De
 /// verified again on [`RevocationStore::load`] before entering the in-memory view.
 pub struct RevocationStore {
     storage: Arc<dyn KeyValueStorage>,
-    view: tokio::sync::RwLock<RevocationView>,
-    raw_entries: tokio::sync::RwLock<BTreeMap<String, RevocationEntry>>,
+    view: std::sync::RwLock<RevocationView>,
+    raw_entries: std::sync::RwLock<BTreeMap<String, RevocationEntry>>,
 }
 
 impl RevocationStore {
@@ -236,8 +249,8 @@ impl RevocationStore {
         }
         Ok(RevocationStore {
             storage,
-            view: tokio::sync::RwLock::new(view),
-            raw_entries: tokio::sync::RwLock::new(raw_entries),
+            view: std::sync::RwLock::new(view),
+            raw_entries: std::sync::RwLock::new(raw_entries),
         })
     }
 
@@ -248,24 +261,34 @@ impl RevocationStore {
         identity: &dyn Identity,
         entry: RevocationEntry,
     ) -> Result<(), RevocationError> {
-        let claims = entry.decode_claims()?;
-        let mut view = self.view.write().await;
-        view.verify_and_insert(&entry, identity).await?;
+        let claims = verify_revocation_entry(&entry, identity).await?;
         let key = revocation_storage_key(&claims.token_id, &claims.issuer);
         let bytes = to_vec(&entry.0);
         self.storage.set(&key, bytes).await?;
-        self.raw_entries.write().await.insert(key, entry);
+        self.view
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert_verified(claims);
+        self.raw_entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, entry);
         Ok(())
     }
 
     /// Returns a snapshot of all admitted raw revocation entries for gossiping.
     pub async fn entries(&self) -> Vec<RevocationEntry> {
-        self.raw_entries.read().await.values().cloned().collect()
+        self.raw_entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Returns a cloned snapshot of the current in-memory [`RevocationView`].
     pub async fn view_snapshot(&self) -> RevocationView {
-        self.view.read().await.clone()
+        self.view.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -275,7 +298,9 @@ impl RevocationCheck for RevocationStore {
         &self,
         token_id: &[u8],
     ) -> Result<Vec<RevocationClaims>, RevocationUnavailable> {
-        let view = self.view.read().await;
+        let view = self.view.read().map_err(|e| RevocationUnavailable {
+            reason: format!("revocation view lock poisoned: {e}"),
+        })?;
         Ok(view.entries_for(token_id).to_vec())
     }
 }

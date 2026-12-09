@@ -1,9 +1,7 @@
 //! An in-memory `BTreeMap`-backed KeyValueStorage adapter, the first-pass storage implementation and the test harness default. Real deployments swap in a persistent adapter behind the same port.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-
-use tokio::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use crate::ports::{CoreError, KeyValueStorage};
 
@@ -21,24 +19,36 @@ impl MemoryStorage {
 #[async_trait::async_trait]
 impl KeyValueStorage for MemoryStorage {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, CoreError> {
-        let map = self.map.read().await;
+        let map = self
+            .map
+            .read()
+            .map_err(|e| CoreError::Storage(format!("memory storage lock poisoned: {e}")))?;
         Ok(map.get(key).cloned())
     }
 
     async fn set(&self, key: &str, value: Vec<u8>) -> Result<(), CoreError> {
-        let mut map = self.map.write().await;
+        let mut map = self
+            .map
+            .write()
+            .map_err(|e| CoreError::Storage(format!("memory storage lock poisoned: {e}")))?;
         map.insert(key.to_owned(), value);
         Ok(())
     }
 
     async fn delete(&self, key: &str) -> Result<(), CoreError> {
-        let mut map = self.map.write().await;
+        let mut map = self
+            .map
+            .write()
+            .map_err(|e| CoreError::Storage(format!("memory storage lock poisoned: {e}")))?;
         map.remove(key);
         Ok(())
     }
 
     async fn keys(&self, prefix: &str) -> Result<Vec<String>, CoreError> {
-        let map = self.map.read().await;
+        let map = self
+            .map
+            .read()
+            .map_err(|e| CoreError::Storage(format!("memory storage lock poisoned: {e}")))?;
         Ok(map
             .range(prefix.to_owned()..)
             .take_while(|(k, _)| k.starts_with(prefix))

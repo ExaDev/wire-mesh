@@ -928,14 +928,14 @@ impl BulkSender {
             active.waiters.push_back(tx);
             rx
         };
-        #[cfg(feature = "net")]
+        #[cfg(feature = "session")]
         {
             match tokio::time::timeout(self.ack_timeout, rx).await {
                 Ok(Ok(Ok(ack))) => Ok(ack),
                 Ok(Ok(Err(()))) | Ok(Err(_)) | Err(_) => Err(()),
             }
         }
-        #[cfg(not(feature = "net"))]
+        #[cfg(not(feature = "session"))]
         {
             let _ = self.ack_timeout;
             match rx.await {
@@ -1650,10 +1650,10 @@ pub fn parse_device_id_hex(hex: &str) -> Option<DeviceId> {
 }
 
 /* ---------------------------------------------------------------------
-Session integration (feature = "net")
+Session integration (feature = "session")
 --------------------------------------------------------------------- */
 
-#[cfg(feature = "net")]
+#[cfg(feature = "session")]
 mod net_support {
     use std::sync::OnceLock;
 
@@ -1930,7 +1930,7 @@ mod net_support {
     }
 }
 
-#[cfg(feature = "net")]
+#[cfg(feature = "session")]
 pub use net_support::{
     BulkOfferHandler, BulkResumedCallback, RelayedManageSender, SessionBulkLink,
 };

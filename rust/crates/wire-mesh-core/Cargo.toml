@@ -12,11 +12,13 @@ keywords = ["wire-mesh", "mesh", "p2p", "capability", "transport"]
 categories = ["network-programming", "asynchronous", "cryptography", "authentication"]
 
 [features]
+# "session" gates the async session dispatch runtime (`domain::session`) and the tokio runtime dependency it uses. `net` implies it; both are default-on so native consumers are unaffected, while sans-IO domain consumers and wasm32 targets use `default-features = false`.
+default = ["session", "net", "fs", "tls"]
+session = ["dep:tokio"]
 # "net" gates tcp_transport.rs's own tokio::net/mio dependency behind an opt-out feature, default-on so every existing native consumer is unaffected. A consumer that never needs TCP transport -- most concretely, wire-mesh-threshold-wasm, whose entire wasm32-unknown-unknown build target has no mio support at all -- depends on this crate with `default-features = false` to skip it, rather than pulling in a networking stack a WASM crypto binding has no use for.
-default = ["net", "fs", "tls"]
-net = ["tokio/net", "tokio/io-util", "tokio/rt-multi-thread", "tokio/time"]
+net = ["session", "tokio/net", "tokio/io-util", "tokio/rt-multi-thread"]
 # "fs" gates the filesystem storage adapter's tokio::fs dependency, default-on like "net": a wasm32 consumer has no filesystem and depends on this crate with `default-features = false`. The layout it implements (`domain::fs_layout`) is pure and always present.
-fs = ["tokio/fs"]
+fs = ["dep:tokio", "tokio/fs"]
 # "tls" gates the mutual-TLS transport adapter (rustls + tokio-rustls) and WebPKI root verification for wss:// (webpki-roots), and is default-on on native targets; wasm32 consumers opt out with `default-features = false`.
 tls = ["net", "dep:rustls", "dep:tokio-rustls", "dep:webpki-roots"]
 # "websocket" gates the RFC 6455 WebSocket transport adapter (optionally layered over TLS when "tls" is enabled).
@@ -31,7 +33,7 @@ wire-mesh-wire = { path = "../wire-mesh-wire", version = "0.1.0" }
 async-trait = { workspace = true }
 futures-core = { workspace = true }
 # Not `{ workspace = true }`: the workspace-level tokio dependency pins a fixed feature set unconditionally (feature unification would otherwise always pull "net" in regardless of this crate's own Cargo feature), so "net"'s tokio features are added explicitly above instead.
-tokio = { version = "1", default-features = false, features = ["sync", "macros", "rt"] }
+tokio = { version = "1", default-features = false, features = ["sync", "macros", "rt", "time"], optional = true }
 sha2 = { workspace = true }
 ed25519-dalek = { workspace = true }
 zeroize = { workspace = true }
@@ -58,6 +60,7 @@ name = "relay_peer"
 required-features = ["net"]
 
 [dev-dependencies]
+tokio = { workspace = true }
 tokio-stream = { version = "0.1", default-features = false }
 
 [lints]

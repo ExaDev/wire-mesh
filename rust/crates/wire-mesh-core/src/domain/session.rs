@@ -1362,7 +1362,7 @@ pub async fn dial_with_reconnect(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "net"))]
 mod tests {
     use super::*;
     use crate::adapters::TcpTransport;
@@ -1845,6 +1845,6 @@ mod tests {
 #[path = "session_relay_tests.rs"]
 mod relay_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "net"))]
 #[path = "session_gossip_tests.rs"]
 mod gossip_tests;

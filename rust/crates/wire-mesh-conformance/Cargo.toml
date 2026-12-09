@@ -10,8 +10,8 @@ repository.workspace = true
 
 [dependencies]
 wire-mesh-wire = { path = "../wire-mesh-wire" }
-# Without "net": this binary checks vectors, and needs only the crypto behind the Identity port to reach a peer-advert verdict, never a socket.
-wire-mesh-core = { path = "../wire-mesh-core", default-features = false, features = ["conformance", "fs"] }
+# Without "net": this binary checks vectors, and needs only the crypto behind the Identity port and the session state machines, never a socket.
+wire-mesh-core = { path = "../wire-mesh-core", default-features = false, features = ["conformance", "fs", "session"] }
 serde_json = { workspace = true }
 # The scripted peer of the introspection cases implements the core crate's async `ManageRequestSender`.
 async-trait = { workspace = true }

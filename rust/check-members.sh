@@ -60,6 +60,9 @@ while read -r kind name; do
     member)
       run -p "$name" --all-targets
       run -p "$name" --all-targets --no-default-features
+      if [ "$name" = "wire-mesh-core" ]; then
+        run -p "$name" --no-default-features --features session
+      fi
       ;;
     forbidden-conformance-feature)
       echo "FAILED: $name enables the conformance feature of wire-mesh-core, which only wire-mesh-conformance may"

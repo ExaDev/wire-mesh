@@ -86,7 +86,7 @@ pub async fn send_capability_grant(
 /// # Errors
 ///
 /// Propagates transport, relay, or session errors from `session`.
-#[cfg(feature = "net")]
+#[cfg(feature = "session")]
 pub async fn send_capability_grant_via(
     session: &crate::domain::session::Session,
     target: DeviceId,
@@ -216,7 +216,7 @@ impl CapabilityGrantHandler {
     }
 }
 
-#[cfg(feature = "net")]
+#[cfg(feature = "session")]
 #[async_trait::async_trait]
 impl crate::domain::session::ManageRequestHandler for CapabilityGrantHandler {
     async fn handle(
