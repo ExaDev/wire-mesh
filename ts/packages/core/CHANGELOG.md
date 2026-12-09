@@ -1,3 +1,9 @@
+## [4.4.2](https://github.com/ExaDev/wire-mesh/compare/wire-mesh-core%404.4.1...wire-mesh-core%404.4.2) (2026-12-09)
+
+### Miscellaneous Chores
+
+* **deps:** update npm dependencies from Dependabot [#461](https://github.com/ExaDev/wire-mesh/issues/461) ([3f19bad](https://github.com/ExaDev/wire-mesh/commit/3f19badb984d931c37c46efc7242aba8f5a1edd1))
+
 ## [4.4.1](https://github.com/ExaDev/wire-mesh/compare/wire-mesh-core%404.4.0...wire-mesh-core%404.4.1) (2026-12-09)
 
 ### Bug Fixes

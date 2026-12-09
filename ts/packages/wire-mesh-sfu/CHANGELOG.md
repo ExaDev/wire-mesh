@@ -1,3 +1,15 @@
+## [1.2.3](https://github.com/ExaDev/wire-mesh/compare/wire-mesh-sfu%401.2.2...wire-mesh-sfu%401.2.3) (2026-12-09)
+
+### Miscellaneous Chores
+
+* **deps:** update npm dependencies from Dependabot [#461](https://github.com/ExaDev/wire-mesh/issues/461) ([3f19bad](https://github.com/ExaDev/wire-mesh/commit/3f19badb984d931c37c46efc7242aba8f5a1edd1))
+
+
+### Dependencies
+
+- Updated wire-mesh-core to 4.4.2
+- Updated wire-mesh to 3.6.37
+
 ## [1.2.2](https://github.com/ExaDev/wire-mesh/compare/wire-mesh-sfu%401.2.1...wire-mesh-sfu%401.2.2) (2026-12-09)
 
 

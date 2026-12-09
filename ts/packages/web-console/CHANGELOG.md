@@ -1,3 +1,11 @@
+## [2.20.2](https://github.com/ExaDev/wire-mesh/compare/%40exadev%2Fwire-mesh-web-console%402.20.1...%40exadev%2Fwire-mesh-web-console%402.20.2) (2026-12-09)
+
+
+### Dependencies
+
+- Updated wire-mesh-core to 4.4.2
+- Updated wire-mesh-browser to 1.0.2
+
 ## [2.20.1](https://github.com/ExaDev/wire-mesh/compare/%40exadev%2Fwire-mesh-web-console%402.20.0...%40exadev%2Fwire-mesh-web-console%402.20.1) (2026-12-09)
 
 
