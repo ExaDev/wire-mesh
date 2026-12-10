@@ -193,67 +193,77 @@ impl Decode<'_, ()> for ManageParams {
 }
 
 pub(crate) fn manage_params_from(d: &mut Decoder<'_>) -> Result<ManageParams, DecodeError> {
-    // The inner `verb` key identifies the shape, but a CDE-encoded params
-    // map need not start with it (a shorter key sorts first — `cwd` and
-    // `env` both do). Two passes over the same definite map: find the
-    // `verb` literal, rewind, decode through the matching typed arm.
+    // When an inner text `verb` key identifies a typed schema arm, rewind
+    // and decode through that typed struct; otherwise fall through to the
+    // open `ManageParams::Json` catch-all (`* tstr => any`).
     let start = d.position();
     let mut map = strict::MapDecoder::new(d)?;
     let mut verb: Option<String> = None;
+    let mut seen_verb = false;
     while let Some(key) = map.next_key(d)? {
         if key == "verb" {
-            if verb.is_some() {
+            if seen_verb {
                 return Err(DecodeError::DuplicateKey);
             }
-            verb = Some(strict::text_value(d)?);
+            seen_verb = true;
+            if matches!(
+                d.datatype().map_err(DecodeError::from_minicbor)?,
+                minicbor::data::Type::String
+            ) {
+                verb = Some(strict::text_value(d)?);
+            } else {
+                d.skip().map_err(DecodeError::from_minicbor)?;
+            }
         } else {
             d.skip().map_err(DecodeError::from_minicbor)?;
         }
     }
-    let verb = verb.ok_or(DecodeError::MissingField("verb"))?;
     d.set_position(start);
-    match verb.as_str() {
-        PtySpawn::VERB => Ok(ManageParams::PtySpawn(PtySpawn::from_map(d)?)),
-        PtyWrite::VERB => Ok(ManageParams::PtyWrite(PtyWrite::from_map(d)?)),
-        PtyResize::VERB => Ok(ManageParams::PtyResize(PtyResize::from_map(d)?)),
-        PtyKill::VERB => Ok(ManageParams::PtyKill(PtyKill::from_map(d)?)),
-        ProcSpawn::VERB => Ok(ManageParams::ProcSpawn(ProcSpawn::from_map(d)?)),
-        ProcSignal::VERB => Ok(ManageParams::ProcSignal(ProcSignal::from_map(d)?)),
-        ProcKill::VERB => Ok(ManageParams::ProcKill(ProcKill::from_map(d)?)),
-        ExecList::VERB => Ok(ManageParams::ExecList(ExecList::from_map(d)?)),
-        WebrtcOffer::VERB => Ok(ManageParams::WebrtcOffer(WebrtcOffer::from_map(d)?)),
-        WebrtcAnswer::VERB => Ok(ManageParams::WebrtcAnswer(WebrtcAnswer::from_map(d)?)),
-        WebrtcIceCandidate::VERB => Ok(ManageParams::WebrtcIceCandidate(
+    match verb.as_deref() {
+        Some(PtySpawn::VERB) => Ok(ManageParams::PtySpawn(PtySpawn::from_map(d)?)),
+        Some(PtyWrite::VERB) => Ok(ManageParams::PtyWrite(PtyWrite::from_map(d)?)),
+        Some(PtyResize::VERB) => Ok(ManageParams::PtyResize(PtyResize::from_map(d)?)),
+        Some(PtyKill::VERB) => Ok(ManageParams::PtyKill(PtyKill::from_map(d)?)),
+        Some(ProcSpawn::VERB) => Ok(ManageParams::ProcSpawn(ProcSpawn::from_map(d)?)),
+        Some(ProcSignal::VERB) => Ok(ManageParams::ProcSignal(ProcSignal::from_map(d)?)),
+        Some(ProcKill::VERB) => Ok(ManageParams::ProcKill(ProcKill::from_map(d)?)),
+        Some(ExecList::VERB) => Ok(ManageParams::ExecList(ExecList::from_map(d)?)),
+        Some(WebrtcOffer::VERB) => Ok(ManageParams::WebrtcOffer(WebrtcOffer::from_map(d)?)),
+        Some(WebrtcAnswer::VERB) => Ok(ManageParams::WebrtcAnswer(WebrtcAnswer::from_map(d)?)),
+        Some(WebrtcIceCandidate::VERB) => Ok(ManageParams::WebrtcIceCandidate(
             WebrtcIceCandidate::from_map(d)?,
         )),
-        ThresholdCommit::VERB => Ok(ManageParams::ThresholdCommit(ThresholdCommit::from_map(d)?)),
-        ThresholdSign::VERB => Ok(ManageParams::ThresholdSign(ThresholdSign::from_map(d)?)),
-        ThresholdAbort::VERB => Ok(ManageParams::ThresholdAbort(ThresholdAbort::from_map(d)?)),
-        ThresholdKeygenRound1::VERB => Ok(ManageParams::ThresholdKeygenRound1(
+        Some(ThresholdCommit::VERB) => {
+            Ok(ManageParams::ThresholdCommit(ThresholdCommit::from_map(d)?))
+        }
+        Some(ThresholdSign::VERB) => Ok(ManageParams::ThresholdSign(ThresholdSign::from_map(d)?)),
+        Some(ThresholdAbort::VERB) => {
+            Ok(ManageParams::ThresholdAbort(ThresholdAbort::from_map(d)?))
+        }
+        Some(ThresholdKeygenRound1::VERB) => Ok(ManageParams::ThresholdKeygenRound1(
             ThresholdKeygenRound1::from_map(d)?,
         )),
-        ThresholdKeygenRound2::VERB => Ok(ManageParams::ThresholdKeygenRound2(
+        Some(ThresholdKeygenRound2::VERB) => Ok(ManageParams::ThresholdKeygenRound2(
             ThresholdKeygenRound2::from_map(d)?,
         )),
-        ThresholdKeygenConfirm::VERB => Ok(ManageParams::ThresholdKeygenConfirm(
+        Some(ThresholdKeygenConfirm::VERB) => Ok(ManageParams::ThresholdKeygenConfirm(
             ThresholdKeygenConfirm::from_map(d)?,
         )),
-        RoomSend::VERB => Ok(ManageParams::RoomSend(RoomSend::from_map(d)?)),
-        RoomRead::VERB => Ok(ManageParams::RoomRead(RoomRead::from_map(d)?)),
-        RoomLeave::VERB => Ok(ManageParams::RoomLeave(RoomLeave::from_map(d)?)),
-        RoomInvite::VERB => Ok(ManageParams::RoomInvite(RoomInvite::from_map(d)?)),
-        CapabilityRequest::VERB => Ok(ManageParams::CapabilityRequest(
+        Some(RoomSend::VERB) => Ok(ManageParams::RoomSend(RoomSend::from_map(d)?)),
+        Some(RoomRead::VERB) => Ok(ManageParams::RoomRead(RoomRead::from_map(d)?)),
+        Some(RoomLeave::VERB) => Ok(ManageParams::RoomLeave(RoomLeave::from_map(d)?)),
+        Some(RoomInvite::VERB) => Ok(ManageParams::RoomInvite(RoomInvite::from_map(d)?)),
+        Some(CapabilityRequest::VERB) => Ok(ManageParams::CapabilityRequest(
             CapabilityRequest::from_map(d)?,
         )),
-        PathTrace::VERB => Ok(ManageParams::PathTrace(PathTrace::from_map(d)?)),
-        TopologyGet::VERB => Ok(ManageParams::TopologyGet(TopologyGet::from_map(d)?)),
-        _ => {
-            let count = strict::definite_map(d)?;
+        Some(PathTrace::VERB) => Ok(ManageParams::PathTrace(PathTrace::from_map(d)?)),
+        Some(TopologyGet::VERB) => Ok(ManageParams::TopologyGet(TopologyGet::from_map(d)?)),
+        None | Some(_) => {
+            let mut decoder = strict::MapDecoder::new(d)?;
             let mut map = CanonicalMap::new();
-            for _ in 0..count {
-                let key = strict::text_key(d)?.to_owned();
+            while let Some(key) = decoder.next_key(d)? {
                 let value = CborValue::decode_strict(d)?;
-                map.insert(key, value)?;
+                map.insert(key.to_owned(), value)?;
             }
             Ok(ManageParams::Json(map))
         }
@@ -924,5 +934,32 @@ mod tests {
         let mut sorted = order.clone();
         sorted.sort_unstable();
         assert_eq!(order, sorted);
+    }
+
+    #[test]
+    fn open_params_without_inner_verb_round_trips_through_json_variant() {
+        let mut inner = CanonicalMap::new();
+        inner
+            .insert(
+                CborValue::Text("method".to_owned()),
+                CborValue::Text("peer_left".to_owned()),
+            )
+            .expect("unique");
+        inner
+            .insert(
+                CborValue::Text("peerId".to_owned()),
+                CborValue::Text("abc".to_owned()),
+            )
+            .expect("unique");
+        let mut params = CanonicalMap::new();
+        params
+            .insert("message".to_owned(), CborValue::Map(inner))
+            .expect("unique");
+        let command = ManageCommand {
+            verb: CapabilityVerb("exadev.io/agent-comms-v1:frame".to_owned()),
+            params: ManageParams::Json(params),
+        };
+        assert_eq!(&encode(&command), &command);
+        assert_eq!(command.params.command_verb(), "");
     }
 }
