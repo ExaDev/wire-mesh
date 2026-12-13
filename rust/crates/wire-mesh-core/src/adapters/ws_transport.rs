@@ -579,9 +579,21 @@ impl WsConnection {
         let reader_task = tokio::spawn(async move {
             let mut fragmented: Option<Vec<u8>> = None;
             loop {
-                let Ok((fin, opcode, payload)) = read_ws_frame(&mut reader, is_client).await else {
-                    break;
-                };
+                let buffered_len = fragmented.as_ref().map_or(0, Vec::len);
+                let (fin, opcode, payload) =
+                    match read_ws_frame(&mut reader, is_client, buffered_len).await {
+                        Ok(parts) => parts,
+                        Err(WsReadError::MessageTooBig) => {
+                            let _ = control_tx
+                                .send(OutboundWsFrame {
+                                    opcode: OP_CLOSE,
+                                    payload: CLOSE_MESSAGE_TOO_BIG.to_be_bytes().to_vec(),
+                                })
+                                .await;
+                            break;
+                        }
+                        Err(WsReadError::Other(_)) => break,
+                    };
                 match opcode {
                     OP_CLOSE => {
                         let code_bytes = if payload.len() >= 2 {
@@ -788,10 +800,23 @@ fn encode_ws_frame(opcode: u8, payload: &[u8], mask: bool) -> Vec<u8> {
     out
 }
 
+#[derive(Debug)]
+enum WsReadError {
+    MessageTooBig,
+    Other(#[allow(dead_code)] CoreError),
+}
+
+impl From<CoreError> for WsReadError {
+    fn from(value: CoreError) -> Self {
+        Self::Other(value)
+    }
+}
+
 async fn read_ws_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     expect_server_side_unmasked: bool,
-) -> Result<(bool, u8, Vec<u8>), CoreError> {
+    buffered_len: usize,
+) -> Result<(bool, u8, Vec<u8>), WsReadError> {
     let mut hdr = [0u8; 2];
     reader
         .read_exact(&mut hdr)
@@ -800,22 +825,22 @@ async fn read_ws_frame<R: AsyncRead + Unpin>(
     let fin = (hdr[0] & 0x80) != 0;
     let rsv = hdr[0] & 0x70;
     if rsv != 0 {
-        return Err(CoreError::Transport(
+        return Err(WsReadError::Other(CoreError::Transport(
             "ws frame carried unsupported RSV bits".to_owned(),
-        ));
+        )));
     }
     let opcode = hdr[0] & 0x0f;
     let masked = (hdr[1] & 0x80) != 0;
     // RFC 6455 §5.1: client->server frames MUST be masked; server->client MUST NOT be masked.
     if expect_server_side_unmasked && masked {
-        return Err(CoreError::Transport(
+        return Err(WsReadError::Other(CoreError::Transport(
             "server sent masked ws frame".to_owned(),
-        ));
+        )));
     }
     if !expect_server_side_unmasked && !masked {
-        return Err(CoreError::Transport(
+        return Err(WsReadError::Other(CoreError::Transport(
             "client sent unmasked ws frame".to_owned(),
-        ));
+        )));
     }
     let len_code = hdr[1] & 0x7f;
     let len: usize = if len_code < 126 {
@@ -834,11 +859,15 @@ async fn read_ws_frame<R: AsyncRead + Unpin>(
             .await
             .map_err(|e| CoreError::Transport(format!("ws ext64 read failed: {e}")))?;
         let raw = u64::from_be_bytes(ext);
-        usize::try_from(raw)
-            .map_err(|_| CoreError::Transport("ws frame length overflow".to_owned()))?
+        usize::try_from(raw).map_err(|_| WsReadError::MessageTooBig)?
     };
-    if len > MAX_FRAME_BYTES {
-        return Err(CoreError::Transport("ws frame exceeds size cap".to_owned()));
+    let exceeds_limit = if opcode == OP_CONT {
+        buffered_len.saturating_add(len) > MAX_FRAME_BYTES
+    } else {
+        len > MAX_FRAME_BYTES
+    };
+    if exceeds_limit {
+        return Err(WsReadError::MessageTooBig);
     }
     let mask_key = if masked {
         let mut k = [0u8; 4];
@@ -1194,6 +1223,103 @@ mod tests {
             .await
             .expect("send");
         assert_eq!(server_frames.next().await, Some(Frame::Ping(PingFrame)));
+    }
+
+    #[tokio::test]
+    async fn ws_transport_closes_1009_before_buffering_oversized_single_frame_header() {
+        let server_transport = WsTransport::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Box<dyn Connection>>();
+        let guard = server_transport
+            .listen(
+                "127.0.0.1:0",
+                Arc::new(move |conn| {
+                    let _ = tx.send(conn);
+                }),
+            )
+            .await
+            .expect("listen");
+
+        let addr: SocketAddr = guard.address().parse().expect("addr");
+        let stream = TcpStream::connect(addr).await.expect("tcp");
+        let (mut reader, mut writer) = stream.into_split();
+        client_handshake(&mut reader, &mut writer, &addr.to_string(), "/")
+            .await
+            .expect("handshake");
+        let _server_conn = rx.recv().await.expect("accepted");
+
+        // Header-only single binary frame declaring MAX_FRAME_BYTES + 1 bytes; 0 mask/payload bytes sent.
+        let mut hdr = Vec::with_capacity(10);
+        hdr.push(0x80 | OP_BINARY);
+        hdr.push(0x80 | 127);
+        hdr.extend_from_slice(&((MAX_FRAME_BYTES + 1) as u64).to_be_bytes());
+        writer.write_all(&hdr).await.expect("write header");
+        writer.flush().await.expect("flush");
+
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_ws_frame(&mut reader, true, 0),
+        )
+        .await
+        .expect("timed out waiting for close frame")
+        .expect("expected close frame");
+        assert_eq!(reply.1, OP_CLOSE);
+        assert!(reply.2.len() >= 2);
+        assert_eq!(
+            u16::from_be_bytes([reply.2[0], reply.2[1]]),
+            CLOSE_MESSAGE_TOO_BIG
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_transport_closes_1009_before_buffering_oversized_fragmented_header() {
+        let server_transport = WsTransport::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Box<dyn Connection>>();
+        let guard = server_transport
+            .listen(
+                "127.0.0.1:0",
+                Arc::new(move |conn| {
+                    let _ = tx.send(conn);
+                }),
+            )
+            .await
+            .expect("listen");
+
+        let addr: SocketAddr = guard.address().parse().expect("addr");
+        let stream = TcpStream::connect(addr).await.expect("tcp");
+        let (mut reader, mut writer) = stream.into_split();
+        client_handshake(&mut reader, &mut writer, &addr.to_string(), "/")
+            .await
+            .expect("handshake");
+        let _server_conn = rx.recv().await.expect("accepted");
+
+        // First fragment: 1024 bytes, FIN=0.
+        let first_payload = vec![0x61u8; 1024];
+        let mut f1 = encode_ws_frame(OP_BINARY, &first_payload, true);
+        f1[0] &= 0x7f;
+        writer.write_all(&f1).await.expect("write first fragment");
+
+        // Second fragment header only: FIN=1 OP_CONT pushing total to MAX_FRAME_BYTES + 1; 0 payload bytes.
+        let overflow_fragment_len = (MAX_FRAME_BYTES - first_payload.len() + 1) as u64;
+        let mut hdr = Vec::with_capacity(10);
+        hdr.push(0x80 | OP_CONT);
+        hdr.push(0x80 | 127);
+        hdr.extend_from_slice(&overflow_fragment_len.to_be_bytes());
+        writer.write_all(&hdr).await.expect("write cont header");
+        writer.flush().await.expect("flush");
+
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_ws_frame(&mut reader, true, 0),
+        )
+        .await
+        .expect("timed out waiting for close frame")
+        .expect("expected close frame");
+        assert_eq!(reply.1, OP_CLOSE);
+        assert!(reply.2.len() >= 2);
+        assert_eq!(
+            u16::from_be_bytes([reply.2[0], reply.2[1]]),
+            CLOSE_MESSAGE_TOO_BIG
+        );
     }
 
     #[cfg(feature = "tls")]
