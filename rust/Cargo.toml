@@ -7,6 +7,9 @@ members = [
     "crates/wire-mesh-conformance",
     "crates/wire-mesh-threshold",
     "crates/wire-mesh-threshold-wasm",
+    "crates/wire-mesh-kernel",
+    "crates/wire-mesh-bindings",
+    "crates/xtask",
 ]
 
 [workspace.package]
@@ -19,7 +22,7 @@ homepage = "https://github.com/ExaDev/wire-mesh"
 
 [workspace.dependencies]
 # Pinned exactly, not a caret range: the 2.x line changed the Encode/Decode trait shapes and CborLen surface relative to the widely documented 0.2x series, and the hand-written impls here are written against 2.3.1's shapes.
-minicbor = { version = "=2.3.1", default-features = false, features = ["alloc"] }
+minicbor = { version = "=2.3.1", default-features = false, features = ["alloc", "derive"] }
 async-trait = { version = "0.1", default-features = false }
 futures-core = { version = "0.3", default-features = false, features = ["alloc"] }
 tokio = { version = "1", default-features = false, features = [
@@ -48,6 +51,11 @@ aes = { version = "0.8", default-features = false, features = ["zeroize"] }
 rand = { version = "0.8", default-features = false, features = ["std", "std_rng"] }
 # "float_roundtrip" makes a decimal literal read to the nearest double, as JSON.parse does; without it serde_json can differ in the last place, and a reader of the shared vector files would disagree with the TypeScript at numeric boundaries. A test in wire-mesh-conformance fails without it.
 serde_json = { version = "1", default-features = false, features = ["std", "float_roundtrip"] }
+blake3 = { version = "1.5", default-features = false }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+thiserror = { version = "2", default-features = false }
+clap = { version = "4", features = ["derive"] }
+cbindgen = "0.28"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -1,0 +1,17 @@
+[package]
+name = "wire-mesh-bindings"
+description = "C-ABI bindings crate emitted by cbindgen in CI for wire-mesh-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+wire-mesh-kernel = { path = "../wire-mesh-kernel" }
+
+[lints]
+workspace = true
