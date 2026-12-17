@@ -1,0 +1,21 @@
+[package]
+name = "xtask"
+description = "Pure-Rust vector emission, non-Rust source guard, and cbindgen C-header builder for wire-mesh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+wire-mesh-kernel = { path = "../wire-mesh-kernel" }
+cbindgen.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+minicbor.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
