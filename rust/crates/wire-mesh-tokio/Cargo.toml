@@ -1,0 +1,21 @@
+[package]
+name = "wire-mesh-tokio"
+description = "Tokio async 3-lane MeshTransport adapter for wire-mesh-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+wire-mesh-kernel = { path = "../wire-mesh-kernel" }
+wire-mesh-domains = { path = "../wire-mesh-domains" }
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", tag = "m1-verified" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", tag = "m1-verified" }
+async-trait.workspace = true
+blake3.workspace = true
+minicbor.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -613,6 +613,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabric-schema"
+version = "0.1.0"
+source = "git+https://github.com/ExaDev/fabric.git?tag=m1-verified#700c196def7b27a1b08ada1cf43296e58ece3a51"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "fabric-schema-macros",
+ "minicbor",
+ "rustix",
+ "serde",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
+name = "fabric-schema-macros"
+version = "0.1.0"
+source = "git+https://github.com/ExaDev/fabric.git?tag=m1-verified#700c196def7b27a1b08ada1cf43296e58ece3a51"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "fabric-traits"
+version = "0.1.0"
+source = "git+https://github.com/ExaDev/fabric.git?tag=m1-verified#700c196def7b27a1b08ada1cf43296e58ece3a51"
+dependencies = [
+ "async-trait",
+ "fabric-schema",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1962,6 +1998,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wire-mesh-domains"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "wire-mesh-kernel"
 version = "0.1.0"
 dependencies = [
@@ -2001,6 +2044,20 @@ dependencies = [
  "wasm-bindgen-test",
  "wire-mesh-threshold",
  "wire-mesh-wire",
+]
+
+[[package]]
+name = "wire-mesh-tokio"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "fabric-schema",
+ "fabric-traits",
+ "minicbor",
+ "tokio",
+ "wire-mesh-domains",
+ "wire-mesh-kernel",
 ]
 
 [[package]]
