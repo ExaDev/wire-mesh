@@ -8,6 +8,8 @@
 //! - UDP hole-punch candidate exchange & loopback echo probing + HRW blind relay fallback
 //! - Implementation of `fabric_traits::MeshTransport`
 
+pub mod cluster_rpc;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};

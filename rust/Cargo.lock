@@ -2052,9 +2052,12 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "blake3",
+ "ed25519-dalek",
  "fabric-schema",
  "fabric-traits",
  "minicbor",
+ "rustix",
+ "tempfile",
  "tokio",
  "wire-mesh-domains",
  "wire-mesh-kernel",
