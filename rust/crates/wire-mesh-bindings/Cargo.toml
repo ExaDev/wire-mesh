@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [lib]
-crate-type = ["rlib", "staticlib"]
+crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
 wire-mesh-kernel = { path = "../wire-mesh-kernel" }
