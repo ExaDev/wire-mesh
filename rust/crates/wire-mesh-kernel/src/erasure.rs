@@ -252,14 +252,21 @@ pub fn reconstruct(
     let shard_len = shard_len.unwrap_or(0);
 
     // Fast path: all k systematic data shards already intact.
-    let all_data_present = present.iter().take(k).enumerate().all(|(i, (idx, _))| *idx == i);
+    let all_data_present = present
+        .iter()
+        .take(k)
+        .enumerate()
+        .all(|(i, (idx, _))| *idx == i);
     if all_data_present {
         let refs: Vec<&[u8]> = present.iter().map(|(_, s)| *s).collect();
         return encode_table(&refs, m);
     }
 
     let matrix = build_cauchy_matrix(k, m);
-    let sub: Vec<Vec<u8>> = present.iter().map(|(idx, _)| matrix[*idx].clone()).collect();
+    let sub: Vec<Vec<u8>> = present
+        .iter()
+        .map(|(idx, _)| matrix[*idx].clone())
+        .collect();
     let inv = invert_matrix(sub);
 
     let mut data_shards = vec![vec![0u8; shard_len]; k];

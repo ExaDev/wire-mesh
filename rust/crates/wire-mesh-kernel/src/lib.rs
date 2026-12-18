@@ -23,10 +23,10 @@ mod tests {
     };
     use super::erasure::{encode_scalar, encode_table, gf_mul_scalar, gf_mul_table, reconstruct};
     use super::frame::{
-        CipherSuite, FramePayload, GossipSubFrame, Opcode, RelaySubFrame, negotiate_cipher,
+        negotiate_cipher, CipherSuite, FramePayload, GossipSubFrame, Opcode, RelaySubFrame,
     };
     use super::state::{
-        GossipDirectory, KernelAction, KernelEvent, MeshKernel, compute_resume_mac,
+        compute_resume_mac, GossipDirectory, KernelAction, KernelEvent, MeshKernel,
     };
     use alloc::collections::{BTreeMap, BTreeSet};
     use alloc::string::String;
@@ -80,7 +80,9 @@ mod tests {
                 qos_class: 1,
                 domain_id: String::from("fabric/sched"),
                 cap_cose1_cbor: vec![0x84, 0x40],
-                traceparent: Some(String::from("00-11111111111111111111111111111111-2222222222222222-01")),
+                traceparent: Some(String::from(
+                    "00-11111111111111111111111111111111-2222222222222222-01",
+                )),
             },
             FramePayload::StreamData {
                 stream_id: [4u8; 16],
@@ -112,10 +114,7 @@ mod tests {
             assert_eq!(consumed, encoded.len());
             assert_eq!(&decoded, frame);
         }
-        assert_eq!(
-            Opcode::from_u8(0x0A).unwrap(),
-            Opcode::StreamResume
-        );
+        assert_eq!(Opcode::from_u8(0x0A).unwrap(), Opcode::StreamResume);
         assert_eq!(
             negotiate_cipher(
                 &[CipherSuite::X25519MlKem768Aes256Gcm],
@@ -139,7 +138,10 @@ mod tests {
         trusted.insert(mid_id, mid_sk.verifying_key());
 
         let mut ext = BTreeMap::new();
-        ext.insert(String::from("fabric/tier"), CborBstr::from(b"tier-a".to_vec()));
+        ext.insert(
+            String::from("fabric/tier"),
+            CborBstr::from(b"tier-a".to_vec()),
+        );
 
         let root_tok = CapabilityToken {
             token_id: [1u8; 16],
@@ -179,9 +181,14 @@ mod tests {
             nonce: [11u8; 16],
             ext,
         };
-        let child_env =
-            CoseSign1::sign_ed25519(&mid_sk, mid_id, None, minicbor::to_vec(&child_tok).unwrap(), b"wm")
-                .unwrap();
+        let child_env = CoseSign1::sign_ed25519(
+            &mid_sk,
+            mid_id,
+            None,
+            minicbor::to_vec(&child_tok).unwrap(),
+            b"wm",
+        )
+        .unwrap();
 
         let revoked = BTreeSet::new();
         let params = VerificationParams {
@@ -196,7 +203,9 @@ mod tests {
         };
         let mut v = CapabilityVerifier::new();
         assert_eq!(
-            v.verify_chain(&[&root_env, &child_env], &params).unwrap().subject_id,
+            v.verify_chain(&[&root_env, &child_env], &params)
+                .unwrap()
+                .subject_id,
             leaf_id
         );
 
@@ -235,9 +244,14 @@ mod tests {
         let mut esc = child_tok.clone();
         esc.capabilities.push(String::from("admin.root"));
         esc.nonce = [12u8; 16];
-        let esc_env =
-            CoseSign1::sign_ed25519(&mid_sk, mid_id, None, minicbor::to_vec(&esc).unwrap(), b"wm")
-                .unwrap();
+        let esc_env = CoseSign1::sign_ed25519(
+            &mid_sk,
+            mid_id,
+            None,
+            minicbor::to_vec(&esc).unwrap(),
+            b"wm",
+        )
+        .unwrap();
         assert!(matches!(
             v2.verify_chain(&[&root_env, &esc_env], &params),
             Err(CoseError::ObligationFailed { obligation: 5, .. })
@@ -278,9 +292,18 @@ mod tests {
             epoch: 2,
             expires_at_ms: 20_000,
         };
-        assert_eq!(minicbor::decode::<RevocationEntry>(&minicbor::to_vec(&rev).unwrap()).unwrap(), rev);
-        assert_eq!(minicbor::decode::<PeerAdvert>(&minicbor::to_vec(&adv).unwrap()).unwrap(), adv);
-        assert_eq!(minicbor::decode::<HandleRecord>(&minicbor::to_vec(&handle).unwrap()).unwrap(), handle);
+        assert_eq!(
+            minicbor::decode::<RevocationEntry>(&minicbor::to_vec(&rev).unwrap()).unwrap(),
+            rev
+        );
+        assert_eq!(
+            minicbor::decode::<PeerAdvert>(&minicbor::to_vec(&adv).unwrap()).unwrap(),
+            adv
+        );
+        assert_eq!(
+            minicbor::decode::<HandleRecord>(&minicbor::to_vec(&handle).unwrap()).unwrap(),
+            handle
+        );
     }
 
     #[test]

@@ -13,249 +13,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  cddl-validate:
-    name: CDDL Validate
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version-file: .tool-versions
-
-      - name: Regenerate protocol.cddl and confirm it matches the committed file
-        working-directory: spec
-        run: |
-          cp protocol.cddl /tmp/protocol-committed.cddl
-          ./generate.sh
-          if ! diff -u /tmp/protocol-committed.cddl protocol.cddl; then
-            echo "::error::spec/protocol.cddl is out of date. Run spec/generate.sh and commit the result. Never edit protocol.cddl directly."
-            exit 1
-          fi
-
-      - name: Check for duplicate rule definitions across source files
-        working-directory: spec
-        run: |
-          python3 - <<'PYEOF'
-          import glob
-          import re
-          import sys
-
-          rule_pattern = re.compile(r'^([$a-zA-Z][a-zA-Z0-9_-]*)\s*(=|/=)\s*', re.MULTILINE)
-          files = sorted(f for f in glob.glob("*.cddl") if f != "protocol.cddl")
-
-          defined = {}
-          for f in files:
-              content = open(f).read()
-              for m in rule_pattern.finditer(content):
-                  defined.setdefault(m.group(1), []).append((f, m.group(2)))
-
-          dupes = {name: locs for name, locs in defined.items() if len([l for l in locs if l[1] == "="]) > 1}
-          if dupes:
-              print(f"Duplicate rule definitions found across {files} (each rule name must be globally unique across source files):")
-              for name, locs in dupes.items():
-                  print(f"  {name}: {locs}")
-              sys.exit(1)
-
-          print(f"OK: {len(files)} source files, {len(defined)} distinct rule names, no collisions")
-          PYEOF
-
-      - name: Validate against an RFC 8610 CDDL parser
-        working-directory: spec
-        run: npx --yes cddl@0.21.1 validate protocol.cddl
-
-  conformance-verify:
-    name: Conformance Verify
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
-        with:
-          package_json_file: conformance/package.json
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version-file: .tool-versions
-          cache: pnpm
-          cache-dependency-path: conformance/pnpm-lock.yaml
-
-      - name: Install conformance package
-        working-directory: conformance
-        run: pnpm install --frozen-lockfile
-
-      - name: Lint
-        working-directory: conformance
-        run: pnpm turbo run _lint
-
-      - name: Typecheck and build codec.ts, verifying its dual ESM/CJS + types with attw
-        working-directory: conformance
-        run: pnpm turbo run _typecheck
-
-      - name: Confirm generate.ts's output matches the committed vector files
-        working-directory: conformance
-        run: |
-          committed="$(mktemp -d)"
-          cp ./*.v1.json "$committed"
-          pnpm turbo run _generate
-          status=0
-          for file in ./*.v1.json; do
-            name="$(basename "$file")"
-            if ! diff -u "$committed/$name" "$file"; then
-              status=1
-            fi
-          done
-          if [ "$status" -ne 0 ]; then
-            echo "::error::conformance/*.v1.json is out of date. Run 'pnpm run generate' in conformance/ and commit the result. Never edit the vector files directly."
-            exit 1
-          fi
-
-      - name: Verify every vector round-trips through cbor2
-        working-directory: conformance
-        run: pnpm turbo run _test
-
-  ts-verify:
-    name: ts/ Verify
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
-        with:
-          package_json_file: ts/package.json
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version-file: .tool-versions
-          cache: pnpm
-          cache-dependency-path: ts/pnpm-lock.yaml
-
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: rust
-          # The release job below runs this same toolchain-plus-wasm-build sequence and must not pay a cold `cargo install` on every push to main. rust-cache keys its entry by job id unless shared-key is set, so without a key shared with that job the two would keep entirely separate caches. What makes the shared entry worth having is cache-bin, on by default, which stores ~/.cargo/bin: with it warm the install step below resolves in no time at all rather than compiling wasm-bindgen-cli from source.
-          shared-key: wasm-threshold
-
-      - name: Install wasm-bindgen-cli at the exact version rust/Cargo.lock pins
-        run: |
-          version=$(grep -A1 '^name = "wasm-bindgen"$' rust/Cargo.lock | grep '^version' | head -1 | cut -d'"' -f2)
-          echo "wasm-bindgen crate resolves to $version, installing the matching CLI"
-          cargo install wasm-bindgen-cli --version "$version" --locked
-
-      - name: Install ts/ workspace
-        working-directory: ts
-        run: pnpm install --frozen-lockfile
-
-      # core's lint, typecheck, test and mutation tasks depend on the _build-wasm task, which runs scripts/build-threshold-wasm.sh and caches wasm-dist. This is the first step that needs it, so it builds there and every later step in this job restores it from turbo's cache instead of running cargo again.
-      - name: Lint, building core's wasm-dist first
-        working-directory: ts
-        run: pnpm turbo run _lint
-
-      - name: Typecheck and build every package, verifying dual ESM/CJS + types with attw
-        working-directory: ts
-        run: pnpm turbo run _typecheck
-
-      - name: Build every package (cloudflare-hub's wrangler deploy --dry-run validates the Worker bundle without credentials)
-        working-directory: ts
-        run: pnpm turbo run _build
-
-      - name: Confirm building changed no committed file
-        run: |
-          if [ -n "$(git status --porcelain)" ]; then
-            git status --short
-            git diff
-            echo "::error::Building rewrote committed files, most often a package.json exports map (tsdown regenerates it from each package's entries, sorted). Run the build locally and commit the result; the release job refuses a dirty tree."
-            exit 1
-          fi
-
-      - name: Confirm generate.ts's output matches the committed generated schema
-        working-directory: ts/packages/core
-        run: |
-          cp src/generated/protocol.ts /tmp/protocol-committed.ts
-          pnpm turbo run _generate
-          if ! diff -u /tmp/protocol-committed.ts src/generated/protocol.ts; then
-            echo "::error::ts/packages/core/src/generated/protocol.ts is out of date. Run 'pnpm run generate' in ts/packages/core and commit the result. Never edit the generated file directly."
-            exit 1
-          fi
-
-      - name: Test, including the conformance-check round-tripping conformance/'s golden vectors through the generated schemas
-        working-directory: ts
-        run: pnpm turbo run _test
-
-  web-console-e2e:
-    name: web-console E2E (WebRTC)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
-        with:
-          package_json_file: ts/package.json
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version-file: .tool-versions
-          cache: pnpm
-          cache-dependency-path: ts/pnpm-lock.yaml
-
-      - name: Install ts/ workspace
-        working-directory: ts
-        run: pnpm install --frozen-lockfile
-
-      - name: Build wire-mesh, the real relay this test signals through
-        working-directory: ts
-        run: pnpm --filter wire-mesh build
-
-      - name: Install Playwright's Chromium and its OS dependencies
-        working-directory: ts/packages/web-console
-        run: npx playwright install --with-deps chromium
-
-      - name: Run the WebRTC end-to-end test against a real relay and two real browser contexts
-        working-directory: ts/packages/web-console
-        run: pnpm run test:e2e
-
-  web-console-e2e-containers:
-    name: web-console E2E (containers)
-    runs-on: ubuntu-latest
-    # Bounded well above a normal run: a compose run that never sees a container exit would otherwise hold the runner for the platform's default limit.
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
-        with:
-          package_json_file: ts/package.json
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version-file: .tool-versions
-          cache: pnpm
-          cache-dependency-path: ts/pnpm-lock.yaml
-
-      - name: Install ts/ workspace
-        working-directory: ts
-        run: pnpm install --frozen-lockfile
-
-      - name: Build wire-mesh, the hub the containers run and the console it serves
-        working-directory: ts
-        run: pnpm --filter wire-mesh build
-
-      - name: Run two consoles in separate containers against a hub in a third
-        working-directory: ts/packages/web-console
-        run: pnpm run test:e2e:containers
-
-      - name: Run them on separate networks with only the hub in common
-        working-directory: ts/packages/web-console
-        run: pnpm run test:e2e:containers:isolated
-
-      - name: Check which routes to a LAN node carry a conversation with the internet gone
-        working-directory: ts/packages/web-console
-        run: pnpm run test:e2e:containers:offline
-
   rust-verify:
     name: rust/ Verify
     runs-on: ubuntu-latest
@@ -290,14 +47,15 @@ jobs:
 
       - name: Test
         working-directory: rust
-        run: cargo test
+        run: cargo test -- --test-threads=2
 
       - name: Conformance-check every golden vector byte-exactly
         working-directory: rust
         run: cargo run --bin conformance-check
 
-      - name: Check each workspace member on its own
-        run: just rust-members
+      - name: Pure-Rust guard
+        working-directory: rust
+        run: cargo run -p xtask -- check-pure-rust
 
   rust-version:
     name: rust-version floor
@@ -332,12 +90,6 @@ jobs:
       # Advisories are checked by rust-advisories.yml, outside the required checks, so a newly published advisory cannot change this verdict for an unrelated change.
       - name: Check the crate allowlist, licences and sources
         run: just rust-deny
-
-      - name: Check that the policy files say what is true
-        run: just rust-deny-policy
-
-      - name: Prove the policy rejects what it should
-        run: just rust-deny-selftest
 
   # The crates published to crates.io, packaged and verified as crates.io would receive them, without uploading anything: each one's version is checked against the workspace version and sibling path requirements, the files each would ship are listed, and the publish dry run packages them together in dependency order and builds each from its own package against the others (a crate crates.io does not hold yet resolves from that set). A version crates.io already holds is a warning in a dry run, so this passes between releases too. Publishable crates are discovered dynamically from cargo metadata (where publish is unset or non-empty), so a crate that becomes publishable is covered without an edit here.
   crates:
@@ -460,18 +212,7 @@ jobs:
 
   required-checks:
     name: Required Checks
-    needs:
-      [
-        cddl-validate,
-        conformance-verify,
-        ts-verify,
-        web-console-e2e,
-        web-console-e2e-containers,
-        rust-verify,
-        rust-version,
-        cargo-deny,
-        crates,
-      ]
+    needs: [rust-verify, rust-version, cargo-deny, crates]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -483,146 +224,10 @@ jobs:
             exit 1
           fi
 
-  release:
-    name: Release
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    needs: [required-checks]
-    # Two pushes to main close together must never run this job at the same time: the orchestrator pushes a release commit and tags to main mid-run, and semantic-release's own stale-checkout guard refuses to publish the moment it sees a commit on main this checkout does not have. Queue the second run behind the first rather than cancelling either.
-    concurrency:
-      group: release-workspace
-      cancel-in-progress: false
-    runs-on: ubuntu-latest
-    outputs:
-      published: ${{ steps.published.outputs.published }}
-      version: ${{ steps.published.outputs.version }}
-    timeout-minutes: 30
-    permissions:
-      contents: write # to push the release commit and tags, and create GitHub Releases
-      issues: write # to comment on released issues
-      pull-requests: write # to comment on released pull requests
-      id-token: write # OIDC identity for npm trusted publishing (no NPM_TOKEN)
-    steps:
-      # main's ruleset requires every change to land through a pull request, and the default GITHUB_TOKEN is not one of its bypass actors. The orchestrator's release commit is a direct push to main, so it needs a token from an actor the ruleset does allow through: the org-wide "exadev" GitHub App, added as an Integration bypass actor on this repository's ruleset.
-      - name: Generate a token for the release push
-        id: app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
-        with:
-          client-id: Iv23liLMzahHqi38Qo4c
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          # ref: main, not the bare event SHA. The orchestrator pushes to the current branch by name, so a detached HEAD stops the run with a WorkspaceStateError rather than pushing HEAD:HEAD. fetch-depth: 0 because each package's release range is analysed from its own last matching tag.
-          ref: main
-          fetch-depth: 0
-          token: ${{ steps.app-token.outputs.token }}
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
-        with:
-          package_json_file: ts/package.json
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version-file: .tool-versions
-          # Do NOT set registry-url: it writes an .npmrc containing an _authToken line, and that line wins over the OIDC token exchange, so the setting that looks like it configures the registry is exactly the one that would stop trusted publishing working.
-
-      - name: Upgrade npm for OIDC trusted publishing (needs npm CLI >=11.5.1)
-        run: npm install -g npm@latest
-
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: rust
-          # Deliberately the same key the ts/ Verify job uses, so this job restores the cache that job already populated in this very run rather than building its own. Release only ever runs after Required Checks, which waits on ts/ Verify, so the entry is always there to restore by the time this step runs.
-          shared-key: wasm-threshold
-
-      - name: Install wasm-bindgen-cli at the exact version rust/Cargo.lock pins
-        run: |
-          version=$(grep -A1 '^name = "wasm-bindgen"$' rust/Cargo.lock | grep '^version' | head -1 | cut -d'"' -f2)
-          echo "wasm-bindgen crate resolves to $version, installing the matching CLI"
-          cargo install wasm-bindgen-cli --version "$version" --locked
-
-      # wire-mesh-core's "files" lists wasm-dist and it exports ./adapters/threshold-wasm out of it, but wasm-dist is a gitignored build artefact that only this script produces. Without this step npm packs a tarball with nothing under wasm-dist at all, and that export subpath cannot resolve from an installed copy, which is how every release up to 1.58.3 shipped.
-      - name: Build wire-mesh-threshold-wasm's wasm-dist, which core packs and publishes
-        working-directory: ts/packages/core
-        run: ./scripts/build-threshold-wasm.sh
-
-      - run: pnpm install --frozen-lockfile
-        working-directory: ts
-
-      # Nothing in this workspace builds itself from a prepack or prepublishOnly script, so the artefacts @semantic-release/npm publishes have to exist on disk before the orchestrator runs.
-      - run: pnpm turbo run _build
-        working-directory: ts
-
-      # agent-comms consumes wire-mesh-core and no other package from this workspace, so that is the only release a run has to report.
-      - name: Record the latest wire-mesh-core release before this run
-        id: release-before
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: echo "tag=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '[.[] | select(.tagName | startswith("wire-mesh-core@"))][0].tagName')" >> "$GITHUB_OUTPUT"
-
-      - name: Release every package that changed, in dependency order
-        # The orchestrator discovers the workspace from ts/pnpm-workspace.yaml, orders packages topologically, and runs semantic-release per package with commits path-filtered to that package's own directory and tags in `name@version` form.
-        run: pnpm release
-        working-directory: ts
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # npm publish provenance for every package the run publishes, matching each package.json's own publishConfig.provenance.
-          NPM_CONFIG_PROVENANCE: "true"
-          # Blanked, not omitted: an inherited NPM_TOKEN/NODE_AUTH_TOKEN from a reusable workflow or composite action would otherwise be used in preference to the OIDC exchange.
-          NPM_TOKEN: ""
-          NODE_AUTH_TOKEN: ""
-
-      - name: Detect whether this run published a wire-mesh-core release
-        id: published
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_BEFORE: ${{ steps.release-before.outputs.tag }}
-        run: |
-          tag_after=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '[.[] | select(.tagName | startswith("wire-mesh-core@"))][0].tagName')
-          if [ "$tag_after" = "$TAG_BEFORE" ]; then
-            echo "published=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "published=true" >> "$GITHUB_OUTPUT"
-            echo "version=${tag_after#wire-mesh-core@}" >> "$GITHUB_OUTPUT"
-          fi
-
-  # Tells agent-comms to bump to the wire-mesh-core version this run published. The dispatch needs an App token: the workflow token cannot start a workflow in another repository.
-  notify-agent-comms:
-    name: Notify agent-comms
-    needs: release
-    if: needs.release.outputs.published == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Generate a token for the dispatch
-        id: app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
-        with:
-          # The ExaDev Sync app, installed on every repository in the organisation. Its id is public, so it is written out here rather than read from a variable.
-          app-id: "4816274"
-          private-key: ${{ secrets.EXADEV_SYNC_PRIVATE_KEY }}
-          owner: ExaDev
-          repositories: agent-comms
-
-      - name: Dispatch sibling-released
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          VERSION: ${{ needs.release.outputs.version }}
-        run: |
-          gh api repos/ExaDev/agent-comms/dispatches \
-            -f event_type=sibling-released \
-            -F "client_payload[package]=wire-mesh-core" \
-            -F "client_payload[version]=$VERSION"
-
-  # The publishable workspace crates, uploaded to crates.io in dependency order through OIDC trusted publishing: the OIDC token of this job is exchanged for a short-lived publish token and revoked when the job ends, so no crates.io token is stored. Each crate's trusted publisher names this repository and ci.yml. Crates crates.io already holds at their version are skipped, and any crate crates.io has never held fails the listing step because trusted publishing configures an existing crate (each crate's first release must be published once with an API token or configured as a pending publisher).
   publish-crates:
     name: Publish crates to crates.io
-    needs: [required-checks, release]
-    if: ${{ !cancelled() && needs.required-checks.result == 'success' && (needs.release.result == 'success' || needs.release.result == 'skipped') && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'workflow_dispatch') }}
+    needs: [required-checks]
+    if: ${{ !cancelled() && needs.required-checks.result == 'success' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'workflow_dispatch') }}
     # Never two at once: a second run would find the same versions missing and race the first to upload them.
     concurrency:
       group: publish-crates

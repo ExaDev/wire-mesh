@@ -22,3 +22,9 @@ check-pure-rust:
 emit-c-header:
     cargo run --manifest-path rust/Cargo.toml -p xtask -- emit-c-header
     gcc -fsyntax-only rust/target/bindings/wire_mesh.h
+
+rust-deny:
+    cd rust && cargo deny check bans licenses sources
+
+rust-advisories:
+    cd rust && cargo deny check advisories
