@@ -18,16 +18,18 @@ use async_trait::async_trait;
 use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::identity::HostId;
 use fabric_schema::otel::W3cTraceContext;
-use fabric_traits::{FabricError, FabricResult, MeshTransport, QosClass, StreamHandle, TransportEvent};
+use fabric_traits::{
+    FabricError, FabricResult, MeshTransport, QosClass, StreamHandle, TransportEvent,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use wire_mesh_domains::{DomainEnvelope, DomainMux};
 use wire_mesh_kernel::frame::{
-    BinaryFrameHeader, CipherSuite, FRAME_HEADER_LEN, FramePayload, GossipSubFrame, Opcode,
-    RelaySubFrame,
+    BinaryFrameHeader, CipherSuite, FramePayload, GossipSubFrame, Opcode, RelaySubFrame,
+    FRAME_HEADER_LEN,
 };
-use wire_mesh_kernel::state::{KernelAction, KernelEvent, MeshKernel, compute_resume_mac};
+use wire_mesh_kernel::state::{compute_resume_mac, KernelAction, KernelEvent, MeshKernel};
 
 /// Map `QosClass` onto 3 HoL-isolated TCP transport lanes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -108,7 +110,9 @@ pub async fn read_kernel_frame(stream: &mut TcpStream) -> FabricResult<FramePayl
     let (frame, consumed) = FramePayload::decode_frame(&full)
         .map_err(|e| FabricError::InvalidState(format!("body decode: {e}")))?;
     if consumed != full.len() {
-        return Err(FabricError::InvalidState("trailing frame bytes on tcp read".into()));
+        return Err(FabricError::InvalidState(
+            "trailing frame bytes on tcp read".into(),
+        ));
     }
     Ok(frame)
 }
@@ -386,9 +390,9 @@ impl TokioMeshTransport {
         lane: TrafficLane,
     ) -> FabricResult<Arc<AsyncMutex<TcpStream>>> {
         let mut peers = self.peers.lock().await;
-        let entry = peers
-            .get_mut(&peer_id)
-            .ok_or_else(|| FabricError::NotFound(format!("unknown peer address for {peer_id:?}")))?;
+        let entry = peers.get_mut(&peer_id).ok_or_else(|| {
+            FabricError::NotFound(format!("unknown peer address for {peer_id:?}"))
+        })?;
         if let Some(existing) = entry.slot_mut(lane).as_ref() {
             return Ok(Arc::clone(existing));
         }
@@ -474,7 +478,12 @@ impl TokioMeshTransport {
 
     /// Queue unacked data directly in server-side `MeshKernel` so a client reconnect with
     /// `STREAM_RESUME` recovers queued server-originated frames in 1 RTT!
-    pub fn queue_kernel_outbound(&self, stream_id: [u8; 16], seq: u64, payload: Vec<u8>) -> FabricResult<()> {
+    pub fn queue_kernel_outbound(
+        &self,
+        stream_id: [u8; 16],
+        seq: u64,
+        payload: Vec<u8>,
+    ) -> FabricResult<()> {
         let mut k = self
             .kernel
             .lock()
@@ -488,7 +497,12 @@ impl TokioMeshTransport {
     }
 
     /// Compute keyed 1-RTT `STREAM_RESUME` MAC matching `wire-mesh-kernel::compute_resume_mac`.
-    pub fn resume_mac_for(&self, remote_peer: HostId, stream_id: [u8; 16], ack_seq: u64) -> [u8; 32] {
+    pub fn resume_mac_for(
+        &self,
+        remote_peer: HostId,
+        stream_id: [u8; 16],
+        ack_seq: u64,
+    ) -> [u8; 32] {
         let session_key = Self::derive_stream_session_key(&remote_peer, &stream_id);
         compute_resume_mac(&session_key, &stream_id, ack_seq)
     }
@@ -538,7 +552,11 @@ impl TokioMeshTransport {
     }
 
     /// Exchange UDP hole-punch candidate probe packets across local underlay sockets.
-    pub async fn probe_udp_candidate(&self, target_addr: SocketAddr, nonce: u64) -> FabricResult<u64> {
+    pub async fn probe_udp_candidate(
+        &self,
+        target_addr: SocketAddr,
+        nonce: u64,
+    ) -> FabricResult<u64> {
         let sock = {
             let guard = self.udp_socket.lock().await;
             guard
@@ -720,7 +738,9 @@ impl MeshTransport for TokioMeshTransport {
                 }
             }
             FramePayload::Close { reason, .. } => {
-                return Err(FabricError::Denied(format!("stream resume rejected: {reason}")));
+                return Err(FabricError::Denied(format!(
+                    "stream resume rejected: {reason}"
+                )));
             }
             _ => {}
         }
@@ -769,11 +789,16 @@ impl MeshTransport for TokioMeshTransport {
                 .get(&relay.0)
                 .cloned()
                 .ok_or_else(|| {
-                    FabricError::Denied("emergency relay absent or excluded by residency_allow".into())
+                    FabricError::Denied(
+                        "emergency relay absent or excluded by residency_allow".into(),
+                    )
                 })?
         };
 
-        if let Ok(sock) = self.get_or_connect_lane(peer, TrafficLane::Lane0Control).await {
+        if let Ok(sock) = self
+            .get_or_connect_lane(peer, TrafficLane::Lane0Control)
+            .await
+        {
             let mut guard = sock.lock().await;
             let frame = FramePayload::Relay(RelaySubFrame::Connect {
                 target_peer: relay.0,

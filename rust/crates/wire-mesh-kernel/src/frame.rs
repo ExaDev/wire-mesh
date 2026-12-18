@@ -93,7 +93,10 @@ impl CipherSuite {
 }
 
 /// Negotiate the highest-preference cipher suite mutually offered in `HELLO`.
-pub fn negotiate_cipher(local_prefs: &[CipherSuite], remote_offers: &[CipherSuite]) -> Option<CipherSuite> {
+pub fn negotiate_cipher(
+    local_prefs: &[CipherSuite],
+    remote_offers: &[CipherSuite],
+) -> Option<CipherSuite> {
     local_prefs
         .iter()
         .copied()

@@ -47,7 +47,18 @@ pub struct CoseProtectedHeader {
 
 /// Canonical CBOR byte string wrapper so `{ "<domain>/<key>": bstr }` is encoded strictly as `bstr`.
 #[derive(
-    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize, Encode, Decode,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    Encode,
+    Decode,
 )]
 #[cbor(transparent)]
 pub struct CborBstr(#[cbor(with = "minicbor::bytes")] pub Vec<u8>);
@@ -72,7 +83,11 @@ pub struct CoseSign1 {
     pub signature: Vec<u8>,
 }
 
-fn sig_structure_sign1(protected_bytes: &[u8], external_aad: &[u8], payload: &[u8]) -> Result<Vec<u8>, CoseError> {
+fn sig_structure_sign1(
+    protected_bytes: &[u8],
+    external_aad: &[u8],
+    payload: &[u8],
+) -> Result<Vec<u8>, CoseError> {
     #[derive(Encode)]
     struct SigStruct<'a>(
         #[n(0)] &'a str,
@@ -80,8 +95,13 @@ fn sig_structure_sign1(protected_bytes: &[u8], external_aad: &[u8], payload: &[u
         #[cbor(n(2), with = "minicbor::bytes")] &'a [u8],
         #[cbor(n(3), with = "minicbor::bytes")] &'a [u8],
     );
-    minicbor::to_vec(SigStruct("Signature1", protected_bytes, external_aad, payload))
-        .map_err(|e| CoseError::Encode(e.to_string()))
+    minicbor::to_vec(SigStruct(
+        "Signature1",
+        protected_bytes,
+        external_aad,
+        payload,
+    ))
+    .map_err(|e| CoseError::Encode(e.to_string()))
 }
 
 impl CoseSign1 {
@@ -98,7 +118,8 @@ impl CoseSign1 {
             content_type: content_type.map(ToOwned::to_owned),
             kid: Some(kid),
         };
-        let protected_bytes = minicbor::to_vec(&header).map_err(|e| CoseError::Encode(e.to_string()))?;
+        let protected_bytes =
+            minicbor::to_vec(&header).map_err(|e| CoseError::Encode(e.to_string()))?;
         let tbs = sig_structure_sign1(&protected_bytes, external_aad, &payload)?;
         let signature = signing_key.sign(&tbs).to_bytes().to_vec();
         Ok(Self {
@@ -114,8 +135,8 @@ impl CoseSign1 {
         vk: &VerifyingKey,
         external_aad: &[u8],
     ) -> Result<CoseProtectedHeader, CoseError> {
-        let header: CoseProtectedHeader =
-            minicbor::decode(&self.protected_bytes).map_err(|e| CoseError::Decode(e.to_string()))?;
+        let header: CoseProtectedHeader = minicbor::decode(&self.protected_bytes)
+            .map_err(|e| CoseError::Decode(e.to_string()))?;
         if header.alg == CoseAlg::None || header.alg != CoseAlg::EdDsa {
             return Err(CoseError::ObligationFailed {
                 obligation: 1,
@@ -130,20 +151,21 @@ impl CoseSign1 {
                 });
             }
         }
-        let sig_arr: [u8; 64] = self
-            .signature
-            .as_slice()
-            .try_into()
-            .map_err(|_| CoseError::ObligationFailed {
-                obligation: 1,
-                reason: String::from("invalid Ed25519 signature byte length"),
-            })?;
+        let sig_arr: [u8; 64] =
+            self.signature
+                .as_slice()
+                .try_into()
+                .map_err(|_| CoseError::ObligationFailed {
+                    obligation: 1,
+                    reason: String::from("invalid Ed25519 signature byte length"),
+                })?;
         let sig = Signature::from_bytes(&sig_arr);
         let tbs = sig_structure_sign1(&self.protected_bytes, external_aad, &self.payload)?;
-        vk.verify(&tbs, &sig).map_err(|_| CoseError::ObligationFailed {
-            obligation: 1,
-            reason: String::from("invalid Ed25519 signature"),
-        })?;
+        vk.verify(&tbs, &sig)
+            .map_err(|_| CoseError::ObligationFailed {
+                obligation: 1,
+                reason: String::from("invalid Ed25519 signature"),
+            })?;
         Ok(header)
     }
 }
@@ -390,7 +412,9 @@ impl CapabilityVerifier {
             } else if tok.hop_count != 0 || tok.parent_token_digest.is_some() {
                 return Err(CoseError::ObligationFailed {
                     obligation: 7,
-                    reason: String::from("root token must have hop_count=0 and parent_token_digest=None"),
+                    reason: String::from(
+                        "root token must have hop_count=0 and parent_token_digest=None",
+                    ),
                 });
             }
 
@@ -413,7 +437,8 @@ impl CapabilityVerifier {
             });
         }
         if let Some(region) = params.target_region {
-            if !leaf.residency_allow.is_empty() && !leaf.residency_allow.iter().any(|r| r == region) {
+            if !leaf.residency_allow.is_empty() && !leaf.residency_allow.iter().any(|r| r == region)
+            {
                 return Err(CoseError::ObligationFailed {
                     obligation: 6,
                     reason: format!("region '{region}' disallowed"),

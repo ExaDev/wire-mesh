@@ -59,7 +59,10 @@ async fn real_tcp_3lane_open_opaque_domain_and_nat_drop_stream_resume() {
     let mut opened = false;
     for _ in 0..50 {
         let evs = server.poll_events().await.unwrap();
-        if evs.iter().any(|e| matches!(e, TransportEvent::StreamOpened { .. })) {
+        if evs
+            .iter()
+            .any(|e| matches!(e, TransportEvent::StreamOpened { .. }))
+        {
             opened = true;
             break;
         }
@@ -109,7 +112,9 @@ async fn real_tcp_3lane_open_opaque_domain_and_nat_drop_stream_resume() {
 
     // 3. OOB PSK_* rejects wg-* and succeeds over physical eth0.
     assert!(matches!(
-        client.send_oob_psk_on_underlay("wg-lan0", server_id, vec![1, 2, 3]).await,
+        client
+            .send_oob_psk_on_underlay("wg-lan0", server_id, vec![1, 2, 3])
+            .await,
         Err(FabricError::InvalidState(_))
     ));
     client
@@ -146,8 +151,14 @@ async fn udp_hole_punch_and_residency_relay_promotion() {
     let a = TokioMeshTransport::new(HostId([1u8; 32]), "uk-lon", ["uk-lon".into()]);
     let b = TokioMeshTransport::new(HostId([2u8; 32]), "uk-lon", ["uk-lon".into()]);
 
-    let _addr_a = a.bind_udp_punch_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let addr_b = b.bind_udp_punch_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let _addr_a = a
+        .bind_udp_punch_socket("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr_b = b
+        .bind_udp_punch_socket("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
 
     a.probe_udp_candidate(addr_b, 99).await.unwrap();
     let (_src, frame) = b.recv_udp_candidate().await.unwrap();

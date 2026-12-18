@@ -121,12 +121,14 @@ impl DomainMux {
         max_queue_depth: usize,
     ) -> Result<DomainKind, DomainMuxError> {
         let kind = DomainKind::classify(domain_id)?;
-        self.channels.entry(domain_id.to_string()).or_insert(RegisteredChannel {
-            kind,
-            max_queue_depth: max_queue_depth.max(1),
-            inbox: VecDeque::new(),
-            stats: DomainStats::default(),
-        });
+        self.channels
+            .entry(domain_id.to_string())
+            .or_insert(RegisteredChannel {
+                kind,
+                max_queue_depth: max_queue_depth.max(1),
+                inbox: VecDeque::new(),
+                stats: DomainStats::default(),
+            });
         Ok(kind)
     }
 
@@ -190,7 +192,10 @@ mod tests {
             .unwrap();
         assert_eq!(k2, DomainKind::OpaqueFabric);
 
-        assert_eq!(mux.pop_domain(DOMAIN_CORE_DATA).unwrap().payload, vec![1, 2, 3]);
+        assert_eq!(
+            mux.pop_domain(DOMAIN_CORE_DATA).unwrap().payload,
+            vec![1, 2, 3]
+        );
         assert_eq!(
             mux.pop_domain(DOMAIN_FABRIC_LEASE_FS).unwrap().payload,
             b"opaque-fabric-payload"

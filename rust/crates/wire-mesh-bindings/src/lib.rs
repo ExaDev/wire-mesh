@@ -4,7 +4,7 @@
 //! generates `target/bindings/wire_mesh.h` from this crate during build/CI.
 
 use wire_mesh_kernel::erasure::gf_mul_table;
-use wire_mesh_kernel::frame::{BinaryFrameHeader, FRAME_HEADER_LEN, Opcode, PROTOCOL_VERSION};
+use wire_mesh_kernel::frame::{BinaryFrameHeader, Opcode, FRAME_HEADER_LEN, PROTOCOL_VERSION};
 
 /// Fixed 6-byte wire frame header representation exposed across C ABI.
 #[repr(C)]

@@ -162,10 +162,7 @@ struct WalSnapshot {
 /// (`CasPutChunk`, `CasGetChunk`, `CasWalReplicate`, `RemoteExecReq`, etc.).
 #[async_trait]
 pub trait ClusterRpcHandler: Send + Sync {
-    async fn handle_rpc(
-        &self,
-        env: ClusterRpcEnvelope,
-    ) -> FabricResult<(ClusterRpcOp, Vec<u8>)>;
+    async fn handle_rpc(&self, env: ClusterRpcEnvelope) -> FabricResult<(ClusterRpcOp, Vec<u8>)>;
 }
 
 fn envelope_signing_digest(
@@ -206,8 +203,7 @@ pub fn sign_envelope(
 
 /// Verify an incoming `ClusterRpcEnvelope` signature against a trusted peer verifying key.
 pub fn verify_envelope(env: &ClusterRpcEnvelope, verifying_key: &VerifyingKey) -> FabricResult<()> {
-    let digest =
-        envelope_signing_digest(env.request_id, &env.sender_host_id, env.op, &env.payload);
+    let digest = envelope_signing_digest(env.request_id, &env.sender_host_id, env.op, &env.payload);
     let sig = Signature::from_bytes(&env.signature);
     verifying_key
         .verify(&digest, &sig)
@@ -684,7 +680,9 @@ impl ClusterRpcNode {
                 let req: ChallengeRequest = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode challenge: {e}")))?;
                 if req.client_host_id != env.sender_host_id {
-                    return Err(FabricError::Denied("handshake client_host_id mismatch".into()));
+                    return Err(FabricError::Denied(
+                        "handshake client_host_id mismatch".into(),
+                    ));
                 }
                 let server_nonce = self.next_nonce();
                 self.pending_nonces
@@ -697,8 +695,9 @@ impl ClusterRpcNode {
                     client_nonce_echo: req.client_nonce,
                     server_boot_ms: BootTime::now().as_millis(),
                 };
-                let bytes = minicbor::to_vec(&resp)
-                    .map_err(|e| FabricError::InvalidState(format!("encode challenge resp: {e}")))?;
+                let bytes = minicbor::to_vec(&resp).map_err(|e| {
+                    FabricError::InvalidState(format!("encode challenge resp: {e}"))
+                })?;
                 Ok((ClusterRpcOp::HandshakeChallenge, bytes))
             }
             ClusterRpcOp::HandshakeAuth => {

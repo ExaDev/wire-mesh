@@ -11,8 +11,8 @@ use fabric_schema::identity::HostId;
 use fabric_traits::FabricError;
 use tokio::net::TcpStream;
 use wire_mesh_tokio::cluster_rpc::{
-    ClusterRpcEnvelope, ClusterRpcNode, ClusterRpcOp, WalSyncRequest, WalSyncResponse,
-    call_unix_socket, read_rpc_frame, sign_envelope, write_rpc_frame,
+    call_unix_socket, read_rpc_frame, sign_envelope, write_rpc_frame, ClusterRpcEnvelope,
+    ClusterRpcNode, ClusterRpcOp, WalSyncRequest, WalSyncResponse,
 };
 
 fn make_identity(seed: u8) -> (SigningKey, HostId) {
@@ -66,7 +66,13 @@ async fn m7_1_multi_daemon_cluster_rpc_handshakes_quorum_wal_and_unix_socket() {
 
     // 2. Forged signature / wrong key must fail closed.
     let rogue_sk = SigningKey::from_bytes(&[99u8; 32]);
-    let forged = sign_envelope(&rogue_sk, id1, 9001, ClusterRpcOp::PeerPing, b"forged".to_vec());
+    let forged = sign_envelope(
+        &rogue_sk,
+        id1,
+        9001,
+        ClusterRpcOp::PeerPing,
+        b"forged".to_vec(),
+    );
     let mut tcp = TcpStream::connect(n2.tcp_addr()).await.unwrap();
     write_rpc_frame(&mut tcp, &forged).await.unwrap();
     let forged_resp: ClusterRpcEnvelope = read_rpc_frame(&mut tcp).await.unwrap();
@@ -94,16 +100,10 @@ async fn m7_1_multi_daemon_cluster_rpc_handshakes_quorum_wal_and_unix_socket() {
     // 5. Restart n2 from the same persistent state_dir, verify entry 1 persisted on disk,
     //    then catch up missing entry 2 via QuorumWalSyncReq.
     let sock2_rebound = dir2.path().join("fabricd-rebound.sock");
-    let n2_restarted = ClusterRpcNode::bind(
-        dir2.path(),
-        sk2,
-        id2,
-        loopback,
-        Some(sock2_rebound),
-        None,
-    )
-    .await
-    .unwrap();
+    let n2_restarted =
+        ClusterRpcNode::bind(dir2.path(), sk2, id2, loopback, Some(sock2_rebound), None)
+            .await
+            .unwrap();
     n2_restarted
         .register_peer(id1, n1.verifying_key(), n1.tcp_addr())
         .await;
