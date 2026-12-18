@@ -9,6 +9,7 @@
 //! - Implementation of `fabric_traits::MeshTransport`
 
 pub mod cluster_rpc;
+pub mod psk_oob;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
@@ -152,6 +153,8 @@ impl PeerLanes {
     }
 }
 
+type OobPskQueue = Arc<StdMutex<VecDeque<(HostId, Vec<u8>)>>>;
+
 /// Async Tokio transport wrapper around `MeshKernel` and `DomainMux`.
 #[derive(Debug, Clone)]
 pub struct TokioMeshTransport {
@@ -162,6 +165,7 @@ pub struct TokioMeshTransport {
     peers: Arc<AsyncMutex<BTreeMap<HostId, PeerLanes>>>,
     streams: Arc<StdMutex<BTreeMap<[u8; 16], StreamMeta>>>,
     events: Arc<StdMutex<VecDeque<TransportEvent>>>,
+    inbound_psk_oob: OobPskQueue,
     next_stream_seq: Arc<StdMutex<u64>>,
     udp_socket: Arc<AsyncMutex<Option<Arc<UdpSocket>>>>,
     notify: Arc<Notify>,
@@ -184,6 +188,7 @@ impl TokioMeshTransport {
             peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
             streams: Arc::new(StdMutex::new(BTreeMap::new())),
             events: Arc::new(StdMutex::new(VecDeque::new())),
+            inbound_psk_oob: Arc::new(StdMutex::new(VecDeque::new())),
             next_stream_seq: Arc::new(StdMutex::new(1)),
             udp_socket: Arc::new(AsyncMutex::new(None)),
             notify: Arc::new(Notify::new()),
@@ -238,6 +243,16 @@ impl TokioMeshTransport {
                 peer_id = Some(HostId(*node_id));
             }
             let from_id = peer_id.unwrap_or(HostId([0u8; 32]));
+
+            if let FramePayload::Gossip(GossipSubFrame::Advert { signed_advert_cbor }) = &frame {
+                if let Some(body) = signed_advert_cbor.strip_prefix(psk_oob::PSK_OOB_WIRE_MAGIC) {
+                    if let Ok(mut q) = self.inbound_psk_oob.lock() {
+                        q.push_back((from_id, body.to_vec()));
+                    }
+                    self.notify.notify_waiters();
+                    continue;
+                }
+            }
 
             let open_trace = if let FramePayload::StreamOpen {
                 traceparent: Some(tp),
@@ -522,6 +537,14 @@ impl TokioMeshTransport {
         }
         self.send_control(peer, Opcode::Gossip as u8, psk_payload)
             .await
+    }
+
+    /// Drain inbound OOB `PSK_*` control payloads received on physical underlays.
+    pub fn drain_inbound_oob_psk(&self) -> Vec<(HostId, Vec<u8>)> {
+        self.inbound_psk_oob
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
     }
 
     /// Register a blind relay node inside `MeshKernel::relay_hub` enforcing `residency_allow`.
