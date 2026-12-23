@@ -276,6 +276,11 @@ async fn next_frame(stream: &mut Pin<Box<dyn Stream<Item = Frame> + Send>>) -> O
     poll_fn(|cx| stream.as_mut().poll_next(cx)).await
 }
 
+/// Sends `frame` on to `target`, dropping it when `target`'s connection has died. That death is not the sender's, whose connection must outlive it, and it is seen where `target`'s own frames are received, which is where its state is cleaned up.
+async fn forward(target: &HubConnection, frame: Frame) {
+    let _ = target.send(frame).await;
+}
+
 /// Transport-independent star relay hub and directory forwarder.
 pub struct RelayHub {
     options: RelayHubOptions,
@@ -388,7 +393,7 @@ impl RelayHub {
     ///
     /// # Errors
     ///
-    /// Propagates send errors on direct relay forwarding or mailbox storage failures.
+    /// Propagates mailbox storage failures. A frame that cannot be forwarded is dropped, since the connection that died is the receiver's and not `conn`.
     pub async fn on_frame(&self, conn: &HubConnection, frame: &Frame) -> Result<(), CoreError> {
         match frame {
             Frame::Gossip(gossip) => self.handle_gossip(conn, gossip).await,
@@ -553,7 +558,8 @@ impl RelayHub {
         };
         self.state_changed(conn);
         self.state_changed(&planned.0);
-        planned.0.send(planned.1).await
+        forward(&planned.0, planned.1).await;
+        Ok(())
     }
 
     async fn handle_uplink_inbound(
@@ -584,12 +590,15 @@ impl RelayHub {
         };
         self.state_changed(&planned);
         self.state_changed(conn);
-        planned
-            .send(Frame::RelayInbound(RelayInboundFrame {
+        forward(
+            &planned,
+            Frame::RelayInbound(RelayInboundFrame {
                 source_device: ri.source_device,
                 target_device: Some(target),
-            }))
-            .await
+            }),
+        )
+        .await;
+        Ok(())
     }
 
     async fn handle_relay_data(
@@ -632,7 +641,8 @@ impl RelayHub {
                 }),
             )
         };
-        delivery.0.send(delivery.1).await
+        forward(&delivery.0, delivery.1).await;
+        Ok(())
     }
 
     async fn handle_mailbox_frame(
@@ -887,6 +897,97 @@ mod tests {
 
         alice_conn.close().await.expect("close alice");
         bob_conn.close().await.expect("close bob");
+    }
+
+    /// A connection whose peer has gone once `gone` is set, though the hub has not noticed yet: every send then fails.
+    struct Leaving {
+        gone: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl Connection for Leaving {
+        async fn send(&self, _frame: Frame) -> Result<(), CoreError> {
+            if self.gone.load(Ordering::SeqCst) {
+                return Err(CoreError::Transport("the peer has gone".to_owned()));
+            }
+            Ok(())
+        }
+
+        fn receive(&mut self) -> Result<Pin<Box<dyn Stream<Item = Frame> + Send>>, CoreError> {
+            Err(CoreError::Transport("not received from here".to_owned()))
+        }
+
+        async fn close(&mut self) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+
+    /// A device that is still sending to one that has just left keeps its own connection, and with it its place in the directory and its other pairings.
+    #[tokio::test]
+    async fn a_sender_keeps_its_connection_when_the_device_it_reaches_has_gone() {
+        let hub = Arc::new(RelayHub::new(RelayHubOptions::new(Arc::new(
+            NodeIdentity::generate_ed25519(),
+        ))));
+        let leaving_id = NodeIdentity::generate_ed25519();
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let leaving = hub.register_connection(Arc::new(Leaving {
+            gone: Arc::clone(&gone),
+        }));
+        let gossip = |advert| {
+            Frame::Gossip(GossipFrame {
+                peers: vec![advert],
+            })
+        };
+        hub.on_frame(&leaving, &gossip(make_advert(&leaving_id, 10, None).await))
+            .await
+            .expect("register");
+
+        let tcp = TcpTransport::new();
+        let serving = Arc::clone(&hub);
+        let guard = tcp
+            .listen(
+                "127.0.0.1:0",
+                Arc::new(move |conn| {
+                    let hub = Arc::clone(&serving);
+                    tokio::spawn(async move {
+                        let _ = hub.handle_connection(conn).await;
+                    });
+                }),
+            )
+            .await
+            .expect("listen");
+        let sender_id = NodeIdentity::generate_ed25519();
+        let mut sender = tcp.connect(&guard.address()).await.expect("connect");
+        let mut received = sender.receive().expect("receive");
+        let connect = Frame::RelayConnect(RelayConnectFrame {
+            target_device: *leaving_id.device_id(),
+            source_device: None,
+        });
+        let data = Frame::RelayData(RelayDataFrame {
+            payload: vec![1],
+            to_device: Some(*leaving_id.device_id()),
+            from_device: None,
+        });
+        for frame in [
+            gossip(make_advert(&sender_id, 10, None).await),
+            connect.clone(),
+            Frame::Ping(PingFrame),
+        ] {
+            sender.send(frame).await.expect("send");
+        }
+        // The answer to the ping shows the pairing was made while the device was still there.
+        while next_frame(&mut received).await.expect("open") != Frame::Pong(PongFrame) {}
+
+        gone.store(true, Ordering::SeqCst);
+        for frame in [data, connect] {
+            sender.send(frame).await.expect("send");
+            sender.send(Frame::Ping(PingFrame)).await.expect("ping");
+            assert_eq!(
+                next_frame(&mut received).await,
+                Some(Frame::Pong(PongFrame)),
+                "the hub closed the sender's connection"
+            );
+        }
     }
 
     #[tokio::test]
