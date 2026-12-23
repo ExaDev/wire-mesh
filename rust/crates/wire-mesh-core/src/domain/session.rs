@@ -30,6 +30,7 @@ use futures_core::Stream;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Semaphore};
 use tokio::task::AbortHandle;
 use wire_mesh_wire::bulk::{BulkAckFrame, BulkDataFrame, BulkEndFrame};
+use wire_mesh_wire::data::DataResetFrame;
 use wire_mesh_wire::handshake::{DomainId, HandshakeFrame, ProtocolVersion};
 use wire_mesh_wire::introspection::TopologyGetOk;
 use wire_mesh_wire::management::{
@@ -1597,6 +1598,22 @@ impl Session {
             return Err(CoreError::Transport("session is closed".to_owned()));
         }
         send_frame(&self.connection, frame.into_frame()).await
+    }
+
+    /// Asks the hub this session is connected to to remove what it holds of the log of `device`, which the session must have proven it speaks for, so that the device can write it anew. The hub answers with a `data-have` that gives the log's head as 0 ([`SessionEvent::Data`]). One that does not know the request passes over it.
+    ///
+    /// # Errors
+    ///
+    /// A [`CoreError::Transport`] when the session has ended.
+    pub async fn reset_log(&self, device: DeviceId) -> Result<(), CoreError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(CoreError::Transport("session is closed".to_owned()));
+        }
+        send_frame(
+            &self.connection,
+            Frame::DataReset(DataResetFrame { peer: device }),
+        )
+        .await
     }
 
     /// Sends one `core/bulk` frame directly over this session's own connection.
