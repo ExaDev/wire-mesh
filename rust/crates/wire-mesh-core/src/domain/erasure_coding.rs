@@ -1,7 +1,7 @@
 //! K-of-N erasure coding over GF(2^8) for wire-mesh#36's mailbox-opacity
 //! case (the shard half of #34's encrypt-then-shard design) -- the Rust
 //! half of the byte-identical pair with
-//! `ts/packages/core/src/domain/erasure-coding.ts`. A systematic
+//! the TypeScript core's `domain/erasure-coding.ts`. A systematic
 //! construction: the first `data_shards` shards ARE the zero-padded input
 //! split into equal runs, and the remaining shards are Cauchy parity rows
 //! `c_i = 1/(x_j XOR y_i)` with `x_j = row`, `y_i = column`. Cauchy, not

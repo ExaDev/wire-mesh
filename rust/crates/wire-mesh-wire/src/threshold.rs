@@ -1,11 +1,11 @@
-//! `threshold.cddl` — the `$manage-command-params` members for
+//! `threshold.md` — the `$manage-command-params` members for
 //! `exadev.io/threshold` (wire-mesh#29/#171): the six manage-command verbs
 //! covering FROST(Ed25519) threshold signing's two-round commit/sign
 //! protocol, session abort, and the collapsed DKG/reshare
 //! keygen-round1/round2/confirm triplet. Pure codec mirroring `webrtc.rs`'s
 //! own pattern: nothing in this module performs any cryptography or
 //! session orchestration, it only gets a verb's params on and off the wire
-//! in the exact CDE byte layout `spec/threshold.cddl` and the generated TS
+//! in the exact CDE byte layout `conformance/spec/threshold.md` and the generated TS
 //! codec already agree on.
 
 use minicbor::{Decode, Decoder, Encode, Encoder};

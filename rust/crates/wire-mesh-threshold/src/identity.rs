@@ -61,7 +61,7 @@ pub trait ThresholdCoordinator: Send + Sync {
 
 /// A group's threshold-backed identity. `device_id`/`identity_key` are the
 /// group's own (`group-device-id = SHA-256(group public key)`, the ordinary
-/// `identity.cddl` rule applied to the DKG's output) -- indistinguishable
+/// `identity.md` rule applied to the DKG's output) -- indistinguishable
 /// on the wire from any ordinary single-device Ed25519 identity, per this
 /// domain's own defining property.
 pub struct ThresholdIdentity {
@@ -115,7 +115,7 @@ impl Identity for ThresholdIdentity {
     }
 
     /// Orchestrates the full two-round FROST signing protocol described in
-    /// `spec/threshold.cddl` (`threshold.commit` then `threshold.sign`) via
+    /// `conformance/spec/threshold.md` (`threshold.commit` then `threshold.sign`) via
     /// `self.coordinator`, then verifies and returns the aggregate
     /// signature -- an ordinary 64-byte Ed25519 signature over `message`,
     /// requiring zero change anywhere a `capability-token`/

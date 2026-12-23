@@ -1,4 +1,4 @@
-//! `management.cddl` — verb dispatch, manage request/response, and the
+//! `management.md` — verb dispatch, manage request/response, and the
 //! redesigned signed revocation entries.
 //!
 //! `$manage-command-params` is a socket, not a closed union: core/exec's
@@ -518,7 +518,7 @@ pub struct RevocationClaims {
     /// holds a currently-valid `manage:revoke` capability over a scope the
     /// target token's own scope narrows into (wire-mesh#84). Additive to
     /// the unconditional issuer-match rule above, never a replacement for
-    /// it — see management.cddl's own comment on the field for the full
+    /// it — see management.md's own comment on the field for the full
     /// verifier obligation this carries.
     pub authorization: Option<Vec<u8>>,
 }

@@ -1,8 +1,8 @@
-//! Resumable, flow-controlled bulk transfer (`core/bulk`, `spec/bulk.cddl`), mirrored from `ts/packages/core/src/domain/bulk.ts`.
+//! Resumable, flow-controlled bulk transfer (`core/bulk`, `conformance/spec/bulk.md`), mirrored from the TypeScript core's `domain/bulk.ts`.
 //!
 //! Control verbs (`bulk.open`, `bulk.resume`, `bulk.cancel`) ride `manage-request-frame` as `ManageParams::Json` maps, while bulk payload, acknowledgement and completion frames (`bulk-data`, `bulk-ack`, `bulk-end`) travel directly over the connection.
 //!
-//! All three verifier obligations from `spec/bulk.cddl` are enforced here:
+//! All three verifier obligations from `conformance/spec/bulk.md` are enforced here:
 //! 1. A receiver persists each contiguous chunk and its updated `ack-seq` before emitting a `bulk-ack` frame advertising that `ack-seq`.
 //! 2. A sender refuses any `bulk.resume` whose authenticated requesting device does not match the peer device the corresponding `bulk.open` was originally addressed to.
 //! 3. A receiver verifies `bulk-end-frame`'s SHA-256 digest against its durably persisted chunks before reporting the transfer complete.
@@ -627,7 +627,7 @@ pub async fn compute_source_digest(source: &dyn BulkSource) -> Result<[u8; 32], 
     Ok(hasher.finalize().into())
 }
 
-/// Verifies `expected_digest` against every durably persisted chunk (`0..ack-seq`) for `transfer_id` in `storage` (`spec/bulk.cddl` obligation 3).
+/// Verifies `expected_digest` against every durably persisted chunk (`0..ack-seq`) for `transfer_id` in `storage` (`conformance/spec/bulk.md` obligation 3).
 ///
 /// # Errors
 ///
@@ -804,7 +804,7 @@ pub struct BulkOpenOptions {
     pub transfer_id: Option<TransferId>,
     pub total_size: Option<u64>,
     pub content_type: Option<String>,
-    /// Peer device-id the transfer is opened toward (`spec/bulk.cddl` obligation 2).
+    /// Peer device-id the transfer is opened toward (`conformance/spec/bulk.md` obligation 2).
     pub target_device: Option<DeviceId>,
     pub token: Option<CoseSign1>,
     pub timeout: Option<Duration>,
@@ -1206,7 +1206,7 @@ impl BulkSender {
         self.resume_stream(connection, transfer_id).await
     }
 
-    /// Validates an incoming `bulk.resume` command against the active transfer and `spec/bulk.cddl` obligation 2 (`requester_device` must match `bulk.open`'s `target_device` when one was specified). On success, binds `connection` to the active transfer and returns the `TransferId` for the caller to stream with [`BulkSender::continue_from`].
+    /// Validates an incoming `bulk.resume` command against the active transfer and `conformance/spec/bulk.md` obligation 2 (`requester_device` must match `bulk.open`'s `target_device` when one was specified). On success, binds `connection` to the active transfer and returns the `TransferId` for the caller to stream with [`BulkSender::continue_from`].
     #[must_use]
     pub fn handle_resume(
         &self,
@@ -1375,7 +1375,7 @@ impl BulkReceiver {
         }
     }
 
-    /// Handles one incoming frame (`bulk-data` or `bulk-end`), persisting each contiguous chunk and `ack-seq` before sending `bulk-ack` (`spec/bulk.cddl` obligation 1), and verifying the SHA-256 digest on `bulk-end` (`spec/bulk.cddl` obligation 3).
+    /// Handles one incoming frame (`bulk-data` or `bulk-end`), persisting each contiguous chunk and `ack-seq` before sending `bulk-ack` (`conformance/spec/bulk.md` obligation 1), and verifying the SHA-256 digest on `bulk-end` (`conformance/spec/bulk.md` obligation 3).
     ///
     /// # Errors
     ///
@@ -2687,7 +2687,7 @@ mod tests {
         assert_eq!(first.acked_count, 1);
         cut_rx.await.expect("cut happened");
 
-        // Fresh connection 2: wrong peer device must be refused per spec/bulk.cddl obligation 2.
+        // Fresh connection 2: wrong peer device must be refused per conformance/spec/bulk.md obligation 2.
         let (s_raw2, r_raw2, _to_r2, _to_s2) = InMemConnection::pair(None, None);
         let s_conn2 = BulkConnection::new(s_raw2.clone());
         let r_conn2 = BulkConnection::new(r_raw2.clone());

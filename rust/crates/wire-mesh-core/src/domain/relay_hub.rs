@@ -1,5 +1,5 @@
-//! The hub's relay role (`spec/transport.cddl`), mirrored from
-//! `ts/packages/core/src/domain/relay-hub.ts`.
+//! The hub's relay role (`conformance/spec/transport.md`), mirrored from
+//! the TypeScript core's `domain/relay-hub.ts`.
 //!
 //! Expressed purely against core's [`Transport`]/[`Connection`] ports and wire
 //! frames, with no runtime-specific types so it compiles in `no_default_features`

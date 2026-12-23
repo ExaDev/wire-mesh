@@ -1,6 +1,6 @@
 {
   "protocol_version": 1,
-  "description": "core/bulk conformance vectors for protocol version 1 (spec/bulk.cddl): resumable, flow-controlled bulk transfer. The top-level vectors are bulk.open, bulk.resume and bulk.cancel manage-request frames plus bulk-data, bulk-ack and bulk-end frames, round-tripped like any other file. The `bulk` section pins command builders, the shared storage key layout (bulk/<transfer-id-hex>/...), chunked SHA-256 digests, receiver scenarios against a key-value store, and sender command obligations.",
+  "description": "core/bulk conformance vectors for protocol version 1 (conformance/spec/bulk.md): resumable, flow-controlled bulk transfer. The top-level vectors are bulk.open, bulk.resume and bulk.cancel manage-request frames plus bulk-data, bulk-ack and bulk-end frames, round-tripped like any other file. The `bulk` section pins command builders, the shared storage key layout (bulk/<transfer-id-hex>/...), chunked SHA-256 digests, receiver scenarios against a key-value store, and sender command obligations.",
   "vectors": [
     {
       "name": "manage_request_v1_bulk_open_minimal",

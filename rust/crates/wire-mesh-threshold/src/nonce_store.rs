@@ -3,7 +3,7 @@
 //! Nonce reuse across two released signature shares is catastrophic: it
 //! discloses the participant's long-term key share outright, and `T` such
 //! disclosures reconstruct the group secret (the FROST equivalent of the
-//! ECDSA nonce-reuse failure class). `spec/threshold.cddl`'s own verifier
+//! ECDSA nonce-reuse failure class). `conformance/spec/threshold.md`'s own verifier
 //! obligations require a participant to durably persist its round-1 nonce
 //! pair BEFORE the round-1 response leaves the device, and to mark it used
 //! atomically BEFORE the round-2 response leaves the device -- a crash
@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use frost_ed25519::round1::SigningNonces;
 
 /// A single signing session's own correlation id, matching
-/// `spec/threshold.cddl`'s `session-id: uint`.
+/// `conformance/spec/threshold.md`'s `session-id: uint`.
 pub type SessionId = u64;
 
 /// An error persisting or retrieving nonce state.

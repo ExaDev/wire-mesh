@@ -1,4 +1,4 @@
-//! The core/data sync primitive (`spec/data-domain.cddl`): the have, request and entries exchange over a single-writer, append-only log held in a [`KeyValueStorage`], ported from `data-sync.ts`.
+//! The core/data sync primitive (`conformance/spec/data-domain.md`): the have, request and entries exchange over a single-writer, append-only log held in a [`KeyValueStorage`], ported from `data-sync.ts`.
 //!
 //! It is deliberately that primitive alone. When to broadcast a `data-have`, which peers' logs to track and how to fan a catch-up out across candidate holders are application decisions this module has no opinion on. It guarantees that appending to one's own log is correct and monotonic, and that syncing another log never accepts a gap.
 //!
@@ -204,7 +204,7 @@ pub enum DataEntriesOutcome {
     Gap,
 }
 
-/// Handles an incoming `data-entries`. The caller must refuse a frame naming its own device and serialise applications per peer (see the module doc). [`DataEntriesOutcome::Rejected`] when the frame reaches above [`MAX_EXACT_INTEGER`], otherwise persists the entries starting right after `from-seq`, but only when `from-seq` equals this store's head for `frame.peer` (the gap-rejection obligation of `data-domain.cddl`).
+/// Handles an incoming `data-entries`. The caller must refuse a frame naming its own device and serialise applications per peer (see the module doc). [`DataEntriesOutcome::Rejected`] when the frame reaches above [`MAX_EXACT_INTEGER`], otherwise persists the entries starting right after `from-seq`, but only when `from-seq` equals this store's head for `frame.peer` (the gap-rejection obligation of `data-domain.md`).
 ///
 /// Entries are written in ascending order and the head last, so a failure part way leaves a contiguous prefix the head does not yet cover.
 ///

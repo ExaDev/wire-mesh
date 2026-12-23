@@ -1,6 +1,6 @@
 //! Validation of the extension bag a caller hands to a gossip update, the mirror of the TypeScript `validateGossipExtensions`: a pure function of the keys, with no dependency on session state.
 //!
-//! A key is refused when it would shadow one of a peer-advert's own mandatory fields, when it is one the session manages itself (`topology/peers`) or one this crate reserves for its own version, or when it is not domain-qualified as `<domain>/<field>` in lowercase kebab-case, which is what keeps two independent applications that share one gossip tail from silently overwriting each other's keys (`spec/CONVENTIONS.md`).
+//! A key is refused when it would shadow one of a peer-advert's own mandatory fields, when it is one the session manages itself (`topology/peers`) or one this crate reserves for its own version, or when it is not domain-qualified as `<domain>/<field>` in lowercase kebab-case, which is what keeps two independent applications that share one gossip tail from silently overwriting each other's keys (`conformance/spec/CONVENTIONS.md`).
 
 use crate::domain::topology::TOPOLOGY_PEERS_GOSSIP_KEY;
 

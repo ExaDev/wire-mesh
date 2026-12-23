@@ -1,4 +1,4 @@
-//! A relay peer for the interoperability test against the TypeScript hub (`ts/packages/core/test/relay-interop.integration.test.ts`): connects to a hub over TCP, announces itself, and either asks a target for something through a relay pairing or serves requests that arrive through one. It prints one line per event on standard output and ends when standard input closes.
+//! A relay peer to run against any relay hub, whichever implementation serves it: connects to a hub over TCP, announces itself, and either asks a target for something through a relay pairing or serves requests that arrive through one. It prints one line per event on standard output and ends when standard input closes.
 //!
 //! ```text
 //! relay_peer <hub host:port> request <target device hex> <repeat> <timeout ms>

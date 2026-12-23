@@ -1,6 +1,6 @@
 # bulk
 
-core/bulk — resumable, flow-controlled bulk transfer (wire-mesh#34/#123). A genuinely new domain, not a composition of streaming.cddl + data-domain.cddl: stream-ack-frame's credit accounting is keyed by stream-session, whose own doc-comment scopes it to one connection, and reusing it for durable flow control would silently violate that documented contract; data-entries-frame's sequence space is keyed only by peer with durability explicitly "opportunistic" per its own comment — bulk transfer needs the opposite: a receiver's ack-seq is a hard durability guarantee, a materially different obligation from either.
+core/bulk — resumable, flow-controlled bulk transfer (wire-mesh#34/#123). A genuinely new domain, not a composition of streaming.md + data-domain.md: stream-ack-frame's credit accounting is keyed by stream-session, whose own doc-comment scopes it to one connection, and reusing it for durable flow control would silently violate that documented contract; data-entries-frame's sequence space is keyed only by peer with durability explicitly "opportunistic" per its own comment — bulk transfer needs the opposite: a receiver's ack-seq is a hard durability guarantee, a materially different obligation from either.
 
 Two roles, two capabilities, matching the direction each manage-command actually flows: the sender opens a transfer (bulk.open, sender to receiver — "may I push this to you", gated by bulk:write) and the receiver drives resumption (bulk.resume, receiver to sender — "please continue sending from here", gated by bulk:read, since only the receiver's own durable state knows what is actually missing, the same reasoning data-request-frame's own receiver-driven design already follows). bulk.cancel may originate from either side, under whichever capability that side already holds for this transfer.
 
@@ -8,7 +8,7 @@ seq/ack-seq are durable per transfer-id, not per-connection — a chunk keeps it
 
 Resolved open questions (wire-mesh#34's own body left these open):
 
-- Chunk-size negotiation: deliberately NOT a wire field. Chunking granularity is the sender's own implementation detail, the same as stream-data-frame's own bytes field carries no size hint either — a receiver's own resource limits are a deployment/implementation policy question, not a protocol one, mirroring data-domain.cddl's own "retention is policy, not protocol" precedent for the identical class of question.
+- Chunk-size negotiation: deliberately NOT a wire field. Chunking granularity is the sender's own implementation detail, the same as stream-data-frame's own bytes field carries no size hint either — a receiver's own resource limits are a deployment/implementation policy question, not a protocol one, mirroring data-domain.md's own "retention is policy, not protocol" precedent for the identical class of question.
 - transfer-id/issuer pairing: transfer-id stays a bare, globally-unique 16-byte value, the same convention token-id/notice-id already use, not namespaced by issuer in the CDDL shape itself. The real protection is a verifier obligation instead (see below): a device-match check, not a wire-level pairing field.
 - Token/capability expiry mid-transfer: no special mechanism needed. bulk.open and bulk.resume are each independently, ordinarily token-checked as manage-commands, exactly like every other verb in this spec; bulk-data/bulk-ack/bulk-end frames are not manage-requests and carry no per-frame token check of their own, the same way stream-data-frame's own per-chunk frames carry none either — an already-open transfer is not retroactively invalidated by its opening token later expiring, only starting or resuming with an already-expired one is refused.
 
@@ -40,7 +40,7 @@ bulk-cancel = { verb: "bulk.cancel", "transfer-id": transfer-id, ? reason: tstr,
 $manage-command-params /= bulk-open / bulk-resume / bulk-cancel
 ```
 
-Chunk payload frames, riding the connection directly rather than manage-request-frame — the same "control travels as manage-command, bulk data travels as its own frame kind" split streaming.cddl already establishes for stream-data-frame vs. pty.spawn.
+Chunk payload frames, riding the connection directly rather than manage-request-frame — the same "control travels as manage-command, bulk data travels as its own frame kind" split streaming.md already establishes for stream-data-frame vs. pty.spawn.
 
 ```cddl
 bulk-data-frame = { type: "bulk-data", "transfer-id": transfer-id, seq: uint, bytes: bstr }

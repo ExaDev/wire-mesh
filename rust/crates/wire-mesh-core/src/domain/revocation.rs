@@ -12,7 +12,7 @@
 //! which already holds the `Identity`/`Clock` needed to verify a nested
 //! `authorization` token and the target token's own scope needed to check
 //! it narrows into -- none of which this store, built ahead of time, has
-//! access to. Two verifier obligations from `management.cddl`:
+//! access to. Two verifier obligations from `management.md`:
 //!
 //! - An entry counts against a token when EITHER its own
 //!   `revocation-claims.issuer` matches the *token's own* issuer, OR its

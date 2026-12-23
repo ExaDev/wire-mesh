@@ -1,4 +1,4 @@
-//! `core/secure-channel` frames (`spec/secure-channel.cddl`): the hello two
+//! `core/secure-channel` frames (`conformance/spec/secure-channel.md`): the hello two
 //! devices exchange to open an end-to-end channel inside a relay pairing, and
 //! the sealed data that then carries every manage-request and
 //! manage-response. Both travel as the payload of a `relay-data-frame`.

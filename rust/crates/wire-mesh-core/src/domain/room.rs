@@ -1,4 +1,4 @@
-//! Room-notice verification (`spec/room.cddl`'s own noticeboard extension
+//! Room-notice verification (`conformance/spec/room.md`'s own noticeboard extension
 //! of core/room). A room-notice is self-certifying the same way a
 //! capability-token or revocation-entry already is: a bare `cose-sign1`
 //! whose payload carries its own signer's key, so a reader verifies
@@ -19,7 +19,7 @@ use crate::ports::{Clock, Identity};
 
 /// Why a room-notice was rejected.
 /// The literal content-type suffix marking a room-notice's content as
-/// AES-256-GCM-encrypted under a room.rekey epoch's content key (room.cddl
+/// AES-256-GCM-encrypted under a room.rekey epoch's content key (room.md
 /// obligation 7) -- the same suffix convention MIME structured syntaxes like
 /// `application/jose+json` already use.
 pub const ENCRYPTED_CONTENT_TYPE_SUFFIX: &str = "+aes256gcm";
@@ -42,7 +42,7 @@ pub enum RoomNoticeRejection {
     /// injected clock, even though the embedded token is itself still
     /// valid.
     ContentExpired,
-    /// room.cddl obligation 7's pairing is violated: `content-type`
+    /// room.md obligation 7's pairing is violated: `content-type`
     /// carries the `+aes256gcm` suffix but no `key-epoch` is present
     /// (a reader could not know which epoch to decrypt under), or a
     /// `key-epoch` is present on a plaintext content-type (it names a
@@ -60,7 +60,7 @@ pub enum RoomNoticeVerdict {
     Invalid(RoomNoticeRejection),
 }
 
-/// Verifies one room-notice (`spec/room.cddl`) against every obligation
+/// Verifies one room-notice (`conformance/spec/room.md`) against every obligation
 /// its own "Six verifier obligations" comment documents, including
 /// `valid-until`: the envelope is a well-formed COSE_Sign1 whose
 /// signature verifies against its own embedded poster-key, and
@@ -130,7 +130,7 @@ pub async fn verify_room_notice(
         }
     }
 
-    // room.cddl obligation 7: key-epoch is present iff content-type names an
+    // room.md obligation 7: key-epoch is present iff content-type names an
     // encrypted content-type (the `+aes256gcm` suffix). Checked structurally,
     // before the recursive token verification, matching the TS verifier's own
     // ordering.
@@ -217,7 +217,7 @@ pub async fn create_room_notice(
 }
 
 /// Deterministic display ordering for room-notice entries from possibly
-/// several different posters (`spec/room.cddl` obligation 4): sorts by
+/// several different posters (`conformance/spec/room.md` obligation 4): sorts by
 /// `(posted-at, poster, notice-id)`, the same "lowest wins" idiom
 /// `coordinator-frame`'s own lowest-device-id rule already uses for
 /// equal-term claims elsewhere in this spec. Takes already-verified
@@ -329,7 +329,7 @@ mod tests {
         token: CoseSign1,
         posted_at: u64,
         valid_until: Option<u64>,
-        /// Overrides the default plaintext content-type -- tests exercising room.cddl
+        /// Overrides the default plaintext content-type -- tests exercising room.md
         /// obligation 7 pass a `+aes256gcm`-suffixed (or mismatched) value instead.
         content_type: Option<String>,
         /// Which room.rekey epoch content is encrypted under; paired with content_type

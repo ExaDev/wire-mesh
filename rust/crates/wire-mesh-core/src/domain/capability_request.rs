@@ -1,4 +1,4 @@
-//! The generic, capability-agnostic `capability.request` / `capability-grant-ok` primitive (`spec/management.cddl`), mirrored from `ts/packages/core/src/domain/capability-request.ts`.
+//! The generic, capability-agnostic `capability.request` / `capability-grant-ok` primitive (`conformance/spec/management.md`), mirrored from the TypeScript core's `domain/capability-request.ts`.
 //!
 //! Splits into two halves: [`request_capability`] on the asking side (sending an ungated or `manage:request`-gated ask via [`ManageRequestSender`] and parsing `capability-grant-ok`), and [`CapabilityRequestHandler`] on the receiving side (validating the incoming ask, checking an optional `manage:request` permission gate, refusing stale asks by `valid-until`, bounding unanswered requests with a receiver-side timeout, and minting the granted token on approval).
 
@@ -21,7 +21,7 @@ use crate::ports::{Clock, CoreError, Identity};
 
 const TOKEN_ID_BYTE_LENGTH: usize = 16;
 
-/// The capability verb of a request-permission (`spec/management.cddl`): the right to ask for a capability, grantable and delegable like any other.
+/// The capability verb of a request-permission (`conformance/spec/management.md`): the right to ask for a capability, grantable and delegable like any other.
 pub const MANAGE_REQUEST_CAPABILITY: &str = "manage:request";
 
 fn random_token_id() -> Vec<u8> {
@@ -30,7 +30,7 @@ fn random_token_id() -> Vec<u8> {
     bytes
 }
 
-/// Builds a `capability.request` manage command per `spec/management.cddl`. The outer `ManageCommand.verb` is the capability string itself (matching `params.capability`) so per-capability handlers can route requests by outer verb.
+/// Builds a `capability.request` manage command per `conformance/spec/management.md`. The outer `ManageCommand.verb` is the capability string itself (matching `params.capability`) so per-capability handlers can route requests by outer verb.
 #[must_use]
 pub fn build_capability_request_command(
     capability: &str,

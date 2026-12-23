@@ -1,4 +1,4 @@
-//! `streaming.cddl` — the generic credit-window streaming/backpressure
+//! `streaming.md` — the generic credit-window streaming/backpressure
 //! pattern, reusable by any capability domain that carries a live byte
 //! stream (core/exec's stdio today).
 //!

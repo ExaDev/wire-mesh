@@ -1,4 +1,4 @@
-//! `bulk.cddl` — resumable, flow-controlled bulk transfer (wire-mesh#34/
+//! `bulk.md` — resumable, flow-controlled bulk transfer (wire-mesh#34/
 //! #123). `bulk-open`/`bulk-resume`/`bulk-cancel` ride `manage-request-
 //! frame`'s own untyped params catch-all (`ManageParams::Json`, the same
 //! path `room-send`/`capability-request` already use) and need no typed

@@ -1,4 +1,4 @@
-//! core/room's six verifier obligations (spec/room.cddl), layered on top of
+//! core/room's six verifier obligations (conformance/spec/room.md), layered on top of
 //! [`verify_capability_token`] (obligations 2, 4, and 5 -- bearer match,
 //! ordinary token-claims checks, and delegations-remaining narrowing --
 //! already live there). This module adds the two obligations specific to
@@ -18,7 +18,7 @@ use crate::domain::tokens::{verify_capability_token, TokenRejection};
 use crate::ports::{Clock, Identity};
 
 /// The one capability every core/room verb (room.send/read/leave/members)
-/// is gated by, per spec/room.cddl -- room.join/room.invite are
+/// is gated by, per conformance/spec/room.md -- room.join/room.invite are
 /// deliberately ungated instead and need no token check at all.
 pub const ROOM_MEMBER_CAPABILITY: &str = "room:member";
 

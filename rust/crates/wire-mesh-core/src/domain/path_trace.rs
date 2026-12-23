@@ -13,7 +13,7 @@ use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 
 use crate::ports::{Clock, CoreError};
 
-/// `path:trace` names no real capability: see `spec/management.cddl`.
+/// `path:trace` names no real capability: see `conformance/spec/management.md`.
 pub const PATH_TRACE_VERB: &str = "path:trace";
 
 /// The scope a `path.trace` carries: no path, since only the node itself is involved. It is carried on the wire and never checked, since `path.trace` verifies no scope or token.

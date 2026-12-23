@@ -1,7 +1,7 @@
 // ! Capability-token verification: signature against the embedded issuer ! key, the self-certifying device-id check, expiry, not-before, and ! valid-until windows, revocation of every link in the chain, and ! delegation's narrowing-only rule.
 //!
 //! Every check here is a verifier obligation the CDDL deliberately cannot
-//! express (see `tokens.cddl`'s prose): a token is self-certifying — no
+//! express (see `tokens.md`'s prose): a token is self-certifying — no
 //! prior contact with the issuer is needed, only the token itself — and
 //! delegation can only narrow authority, never widen it.
 
@@ -15,7 +15,7 @@ use crate::ports::{Clock, CoreError, Identity};
 
 /// The capability a `revocation-claims.authorization` token must carry to
 /// delegate revoke authority outside a token's own issuing chain
-/// (wire-mesh#84, `spec/registry/core-capabilities.md`).
+/// (wire-mesh#84, `conformance/spec/registry/core-capabilities.md`).
 const REVOKE_CAPABILITY: &str = "manage:revoke";
 
 /// A hard bound on delegation-chain walking. Honest chains are short; the
@@ -26,7 +26,7 @@ pub const MAX_CHAIN_DEPTH: usize = 64;
 
 /// Why a token was rejected.
 /// The capability verb of a grant-capability (wire-mesh#323), kept in sync with
-/// `spec/registry/core-capabilities.md` and the TS core's own constant.
+/// `conformance/spec/registry/core-capabilities.md` and the TS core's own constant.
 pub const MANAGE_GRANT_CAPABILITY: &str = "manage:grant";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,7 +256,7 @@ impl TokenVerdict {
 }
 
 /// Does one recorded revocation-claims entry actually revoke `target`, per
-/// `management.cddl`'s own additive obligation (wire-mesh#84)? Valid when
+/// `management.md`'s own additive obligation (wire-mesh#84)? Valid when
 /// EITHER the entry's own issuer equals the target token's own issuer (the
 /// original, unconditional rule — only a token's own issuer may revoke it),
 /// OR the entry carries an `authorization` that independently verifies as
@@ -388,7 +388,7 @@ pub async fn verify_capability_token(
                 "token payload is nil".to_owned(),
             ));
         };
-        // identity.cddl names exactly these two algorithms; anything else is reported as unsupported rather than as a generic crypto failure.
+        // identity.md names exactly these two algorithms; anything else is reported as unsupported rather than as a generic crypto failure.
         if !matches!(
             claims.issuer_key.alg,
             wire_mesh_wire::identity::IdentityKey::ALG_ES256
@@ -412,7 +412,7 @@ pub async fn verify_capability_token(
             return TokenVerdict::Invalid(TokenRejection::IssuerMismatch);
         }
 
-        // management.cddl's obligation: every ancestor's own token-id is swept against the view, checking each recorded entry via revocation_entry_grants_revoke (issuer-match, or a verified delegated manage:revoke authorization -- wire-mesh#84).
+        // management.md's obligation: every ancestor's own token-id is swept against the view, checking each recorded entry via revocation_entry_grants_revoke (issuer-match, or a verified delegated manage:revoke authorization -- wire-mesh#84).
         let entries = match revocations.entries_for(&claims.token_id).await {
             Ok(entries) => entries,
             Err(unavailable) => {
@@ -1409,7 +1409,7 @@ mod tests {
 
     #[tokio::test]
     async fn revoking_the_ancestor_revokes_the_whole_chain() {
-        // management.cddl's obligation: every ancestor's token-id is swept,
+        // management.md's obligation: every ancestor's token-id is swept,
         // so revoking the root kills the delegated child even though the
         // child's own token-id was never revoked.
         let parent = NodeIdentity::generate_ed25519();

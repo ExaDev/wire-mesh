@@ -1,4 +1,4 @@
-//! `discovery.cddl` — DNS-anchored handle resolution. `handle-claims`
+//! `discovery.md` — DNS-anchored handle resolution. `handle-claims`
 //! carries the pluralised `mailboxes` (relay/hub devices holding core/data
 //! entries on the handle's behalf); `handle-record` reuses the same
 //! COSE_Sign1 envelope as `capability-token` so every implementation can

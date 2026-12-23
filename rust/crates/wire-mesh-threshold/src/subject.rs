@@ -13,7 +13,7 @@
 use wire_mesh_core::domain::cose::sig_structure;
 
 /// The `kind` discriminator on `threshold-subject` -- an open `tstr` per
-/// `spec/CONVENTIONS.md`'s own open-tstr-over-closed-enum convention, since
+/// `conformance/spec/CONVENTIONS.md`'s own open-tstr-over-closed-enum convention, since
 /// future content a group signs is not limited to what wire-mesh itself
 /// already defines self-certifying payloads for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +49,7 @@ pub enum SubjectDecision {
     Refuse { reason: String },
 }
 
-/// The verifier obligation `spec/threshold.cddl` states directly: an
+/// The verifier obligation `conformance/spec/threshold.md` states directly: an
 /// unrecognised `kind` MUST be refused, never signed blindly. This is the
 /// fail-closed default every content policy is checked against BEFORE any
 /// kind-specific review runs; a caller's own policy closure only ever gets

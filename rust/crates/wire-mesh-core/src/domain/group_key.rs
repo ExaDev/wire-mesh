@@ -1,5 +1,5 @@
 //! The symmetric half of room.rekey's ECIES key-wrapping construction
-//! (wire-mesh#141) -- the Rust port of `ts/packages/core/src/domain/group-key.ts`.
+//! (wire-mesh#141) -- the Rust port of the TypeScript core's `domain/group-key.ts`.
 //! HKDF-SHA256 turns a raw ECDH shared secret (Identity::derive_shared_secret's
 //! own output) into a per-(room, key-epoch) AES-256-GCM wrapping key, and
 //! AES-256-GCM itself wraps the room content-encryption key and encrypts
@@ -21,7 +21,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 
 /// The literal content-type suffix marking a room-notice's content as
-/// AES-256-GCM-encrypted under a room.rekey epoch's content key (room.cddl
+/// AES-256-GCM-encrypted under a room.rekey epoch's content key (room.md
 /// obligation 7) -- the same suffix convention MIME structured syntaxes like
 /// `application/jose+json` already use.
 pub const ENCRYPTED_CONTENT_TYPE_SUFFIX: &str = "+aes256gcm";
@@ -48,7 +48,7 @@ pub fn generate_content_key() -> Vec<u8> {
 }
 
 /// Whether a content-type names encrypted content (and therefore that the
-/// notice carrying it MUST also name its key-epoch -- room.cddl obligation 7).
+/// notice carrying it MUST also name its key-epoch -- room.md obligation 7).
 pub fn is_encrypted_content_type(content_type: &str) -> bool {
     content_type.ends_with(ENCRYPTED_CONTENT_TYPE_SUFFIX)
 }

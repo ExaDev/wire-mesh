@@ -1,6 +1,6 @@
 # Core capability registry
 
-Append-only. A bare `subsystem:action` capability verb is spec-owned and matched by `tokens.cddl`'s `core-capability` rule. An entry is never renumbered or reused; a capability no longer in active use is marked retired here, not removed.
+Append-only. A bare `subsystem:action` capability verb is spec-owned and matched by `tokens.md`'s `core-capability` rule. An entry is never renumbered or reused; a capability no longer in active use is marked retired here, not removed.
 
 | Capability | Scope kind | Domain | Status |
 |---|---|---|---|
@@ -23,4 +23,4 @@ Append-only. A bare `subsystem:action` capability verb is spec-owned and matched
 
 `manage:<authority>` is the convention for authority over tokens themselves (`manage:revoke`, `manage:grant`): the verb names the authority, and the token's `<authority>-capability` claim (`grants-capability`) names the verb that authority is over.
 
-Third parties do not add entries here — see `namespaced-capability` in `tokens.cddl` for the registrant-owned namespace anyone else uses instead. `path:trace` and `topology:get` are both deliberately ungated, the same as `room:join`/`room:invite` above — see `management.cddl`'s own `path-trace`/`topology-get` comments for why.
+Third parties do not add entries here — see `namespaced-capability` in `tokens.md` for the registrant-owned namespace anyone else uses instead. `path:trace` and `topology:get` are both deliberately ungated, the same as `room:join`/`room:invite` above — see `management.md`'s own `path-trace`/`topology-get` comments for why.

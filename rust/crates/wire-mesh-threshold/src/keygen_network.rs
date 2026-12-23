@@ -1,5 +1,5 @@
 //! Real, wire-driven DKG/reshare session orchestration (wire-mesh#177): the
-//! Rust equivalent of `ts/packages/core/src/adapters/threshold-dkg.ts`'s
+//! Rust equivalent of the TypeScript core's `adapters/threshold-dkg.ts`'s
 //! `runFreshThresholdDkg`/`computeReshareContribution`/
 //! `sendReshareContribution`/`joinThresholdReshare`, driving this crate's
 //! own [`crate::dkg`]/[`crate::reshare`] round functions over real

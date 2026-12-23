@@ -1,4 +1,4 @@
-//! Minting capability tokens and revocation entries, the Rust port of `mintCapabilityToken`, `mintRevocationEntry`, `canGrant` and `canGrantVia` in `ts/packages/core/src/domain/tokens.ts`.
+//! Minting capability tokens and revocation entries, the Rust port of `mintCapabilityToken`, `mintRevocationEntry`, `canGrant` and `canGrantVia` in the TypeScript core's `domain/tokens.ts`.
 //!
 //! A mint enforces, at issuance, every narrowing rule of a `parent` link and every obligation of an `authorised-by` link, and names the first rule a candidate breaks. The order of the checks is part of the contract, since a candidate that breaks two rules gets the earlier one's reason; the conformance vectors pin each neighbouring pair.
 //!
@@ -420,7 +420,7 @@ pub async fn mint_capability_token(
     Ok(sign_cose_sign1(options.identity, &claims.encode_to_vec()).await?)
 }
 
-/// Mints one revocation entry (`management.cddl`): a COSE_Sign1 over revocation-claims, signed the way [`mint_capability_token`] signs a token. Only a token's own issuer may revoke it, so `identity` must be the identity that minted the token named by `token_id`; that is checked where an entry is consulted, not here.
+/// Mints one revocation entry (`management.md`): a COSE_Sign1 over revocation-claims, signed the way [`mint_capability_token`] signs a token. Only a token's own issuer may revoke it, so `identity` must be the identity that minted the token named by `token_id`; that is checked where an entry is consulted, not here.
 ///
 /// # Errors
 ///

@@ -2,11 +2,10 @@
 //! wire-mesh protocol, the Rust analogue of the TypeScript core's
 //! generated layer plus its cbor2 encode/decode.
 //!
-//! One hand-written struct or enum per CDDL rule family (cddl.js emits
-//! only TypeScript/Zod, so there is no generator; the 26 frozen
-//! conformance vectors in `conformance/` are the cross-language pin, and
-//! per-family unit tests derived from `spec/*.cddl` are the drift
-//! mitigation). Every type implements `minicbor` `Encode`/`Decode` with:
+//! One hand-written struct or enum per CDDL rule family (there is no
+//! CDDL-to-Rust generator; the frozen vectors in `conformance/` are
+//! matched against both the grammar in `conformance/spec` and these types,
+//! so neither can drift from the other). Every type implements `minicbor` `Encode`/`Decode` with:
 //!
 //! - **CDE by construction** — map keys are written in RFC 8949 4.2.1
 //!   order (encoded length first, then bytewise), integer heads are

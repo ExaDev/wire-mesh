@@ -2,7 +2,7 @@
 //!
 //! This is not a port of trilean's general-purpose evaluator. It covers exactly the subset of
 //! trilean's `PredicateNode`/`ExpressionNode` grammar this codebase's own TS side ever
-//! constructs: `ts/packages/core/src/domain/token-predicates.ts`'s own comment on
+//! constructs: the TypeScript core's `domain/token-predicates.ts`'s own comment on
 //! `conditionsListSchema` states plainly that every predicate this spec mints is built
 //! entirely from `compare` + `delegate` + the literal expression kinds `compare` accepts,
 //! never `reference`/`lookup`/`fold`/`some`/`every`, and `conditions` itself is always

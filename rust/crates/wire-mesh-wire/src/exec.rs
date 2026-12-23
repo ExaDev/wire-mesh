@@ -1,4 +1,4 @@
-//! `exec.cddl` — the `$manage-command-params` members and session
+//! `exec.md` — the `$manage-command-params` members and session
 //! enumeration for core/exec: process and PTY control riding manage-request
 //! frames. Only stdio gets dedicated stream frames; control verbs never do.
 

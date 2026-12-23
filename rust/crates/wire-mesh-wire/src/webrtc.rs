@@ -1,4 +1,4 @@
-//! `webrtc.cddl` — the `$manage-command-params` members for core/webrtc:
+//! `webrtc.md` — the `$manage-command-params` members for core/webrtc:
 //! SDP offer/answer and ICE candidate exchange, riding manage-request
 //! frames the same way core/exec's pty.*/proc.* commands do. Pure codec
 //! mirroring: nothing in this crate performs any actual WebRTC signaling

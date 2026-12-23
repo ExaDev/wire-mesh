@@ -15,7 +15,7 @@
 //! contract a real binary's own TCP/relay-routed session implements,
 //! mirroring how `mesh-session.ts`'s `sendManageRequest`/
 //! `incomingManageRequests` play the identical role on the TypeScript side
-//! (`ts/packages/core/src/adapters/threshold-network-coordinator.ts` and
+//! (the TypeScript core's `adapters/threshold-network-coordinator.ts` and
 //! `threshold-participant.ts`). Unlike TypeScript, this codebase has no
 //! live Rust node/session runtime at all yet (no equivalent of
 //! `mesh-session.ts`'s own incoming-request dispatch loop) -- these handlers
@@ -47,19 +47,19 @@ use crate::signing::{combine_commitments, round1_commit, round2_respond, split_c
 use crate::subject::{refuse_unrecognised_kind, to_be_signed, SubjectDecision, ThresholdSubject};
 
 /// Gates `threshold.commit`/`.sign`/`.abort` -- matches
-/// `ts/packages/core/src/domain/threshold-network.ts`'s own
+/// the TypeScript core's `domain/threshold-network.ts`'s own
 /// `THRESHOLD_SIGN_VERB` exactly.
 pub const THRESHOLD_SIGN_VERB: &str = "exadev.io/threshold:sign";
 /// Gates `threshold.keygen-round1/round2/confirm` when `existing-group-key`
 /// is absent on round1 -- a fresh DKG among devices that already trust each
-/// other. Matches `ts/packages/core/src/domain/threshold-network.ts`'s own
+/// other. Matches the TypeScript core's `domain/threshold-network.ts`'s own
 /// `THRESHOLD_KEYGEN_VERB` exactly.
 pub const THRESHOLD_KEYGEN_VERB: &str = "exadev.io/threshold:keygen";
 /// Gates the same keygen-round1/round2/confirm triplet when
 /// `existing-group-key` is present -- resharing can redefine the participant
 /// set entirely and is strictly more dangerous than an initial keygen, so it
 /// is a separately grantable and separately revocable capability. Matches
-/// `ts/packages/core/src/domain/threshold-network.ts`'s own
+/// the TypeScript core's `domain/threshold-network.ts`'s own
 /// `THRESHOLD_RESHARE_VERB` exactly.
 pub const THRESHOLD_RESHARE_VERB: &str = "exadev.io/threshold:reshare";
 
@@ -342,7 +342,7 @@ impl core::fmt::Display for ParticipantError {
 impl std::error::Error for ParticipantError {}
 
 /// `threshold.commit`'s own manage-ok extension: `participant`/`hiding`/
-/// `binding`, matching `spec/threshold.cddl`'s own comment on that verb.
+/// `binding`, matching `conformance/spec/threshold.md`'s own comment on that verb.
 pub struct CommitResponse {
     pub participant: DeviceId,
     pub hiding: Vec<u8>,
@@ -351,7 +351,7 @@ pub struct CommitResponse {
 
 /// A signing session's own state a caller must persist between round 1 and
 /// round 2, keyed by session-id -- round 2 carries no subject of its own
-/// (`spec/threshold.cddl`'s own structural closure against a coordinator
+/// (`conformance/spec/threshold.md`'s own structural closure against a coordinator
 /// showing different participants different content across the two rounds),
 /// so the message this participant is actually signing must be recalled
 /// from its own round-1 state, never re-derived from round 2's own wire

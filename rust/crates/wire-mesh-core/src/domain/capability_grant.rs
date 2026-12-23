@@ -1,6 +1,6 @@
-//! The generic, capability-agnostic `capability.grant` primitive (`spec/management.cddl`), mirrored from `ts/packages/core/src/domain/capability-grant.ts`.
+//! The generic, capability-agnostic `capability.grant` primitive (`conformance/spec/management.md`), mirrored from the TypeScript core's `domain/capability-grant.ts`.
 //!
-//! Pushes an already-minted capability token unprompted to a peer (`send_capability_grant`) and validates incoming pushes against all four `spec/management.cddl` verifier obligations (`CapabilityGrantHandler`) before delivering [`CapabilityGrantEvent`] to domain code.
+//! Pushes an already-minted capability token unprompted to a peer (`send_capability_grant`) and validates incoming pushes against all four `conformance/spec/management.md` verifier obligations (`CapabilityGrantHandler`) before delivering [`CapabilityGrantEvent`] to domain code.
 
 use core::time::Duration;
 use std::sync::Arc;
@@ -17,10 +17,10 @@ use crate::domain::revocation::RevocationCheck;
 use crate::domain::tokens::{verify_capability_token, TokenVerdict};
 use crate::ports::{Clock, CoreError, Identity};
 
-/// Inner command verb for an unsolicited `capability.grant` push (`spec/management.cddl`).
+/// Inner command verb for an unsolicited `capability.grant` push (`conformance/spec/management.md`).
 pub const CAPABILITY_GRANT_VERB: &str = "capability.grant";
 
-/// Builds a `capability.grant` manage command per `spec/management.cddl`. The outer `ManageCommand.verb` is the granted capability string itself so per-capability handlers can route pushes alongside `capability.request`.
+/// Builds a `capability.grant` manage command per `conformance/spec/management.md`. The outer `ManageCommand.verb` is the granted capability string itself so per-capability handlers can route pushes alongside `capability.request`.
 #[must_use]
 pub fn build_capability_grant_command(
     capability: &str,
@@ -106,7 +106,7 @@ pub async fn send_capability_grant_via(
         .await
 }
 
-/// One incoming, fully-verified `capability.grant` surfaced to domain code after all four `spec/management.cddl` verifier obligations have passed.
+/// One incoming, fully-verified `capability.grant` surfaced to domain code after all four `conformance/spec/management.md` verifier obligations have passed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityGrantEvent {
     pub capability: String,
@@ -168,7 +168,7 @@ impl CapabilityGrantHandler {
         &self.granter_device
     }
 
-    /// Validates an incoming `capability.grant` command against all four `spec/management.cddl` verifier obligations and delivers [`CapabilityGrantEvent`] on success.
+    /// Validates an incoming `capability.grant` command against all four `conformance/spec/management.md` verifier obligations and delivers [`CapabilityGrantEvent`] on success.
     pub async fn handle_grant(
         &self,
         command: &ManageCommand,
