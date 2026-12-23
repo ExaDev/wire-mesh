@@ -44,6 +44,7 @@ use wire_mesh_wire::{Extra, Frame};
 
 use wire_mesh_wire::identity::DeviceId;
 
+use crate::domain::direct_paths::{DirectInput, DirectOptions, DirectPaths, INPUT_QUEUE};
 use crate::domain::gossip_directory::{AdvertOutcome, GossipDirectory};
 use crate::domain::handshake::{negotiate, SUPPORTED_PROTOCOL_VERSION};
 use crate::domain::mint::MAX_EXACT_INTEGER;
@@ -255,6 +256,10 @@ pub enum SessionEvent {
     CoordinatorClaimed { frame: CoordinatorFrame },
     /// A gossiped advert entered the peer directory (as a new device, or in place of an older advert).
     DirectoryChanged { device: DeviceId },
+    /// What this session exchanges with `peer`, until now through the relay, goes over a direct path from here on.
+    DirectPathOpened { peer: DeviceId },
+    /// The direct path with `peer` ended and the relay carries its traffic again. What was on its way over the path may be lost, so every request to the peer still waiting for its answer has failed and every stream with it was cut off. A bulk transfer with the peer stands still until its ack timeout, unless the caller tells its sender with [`BulkSender::on_connection_end`](crate::domain::bulk::BulkSender::on_connection_end), and can then be resumed.
+    DirectPathClosed { peer: DeviceId },
     /// Adverts of one gossip frame were refused: one did not verify, its time or size is out of range, or the directory is full. One refused advert says nothing about the others of its frame, which are applied. A frame produces one event whatever its number of refusals (a hub can put thousands of forged adverts in a frame at no cost to itself, and an event per advert would grow this session's unbounded queue with them): `first` and `reason` are those of the first refusal and `count` is how many the frame had.
     AdvertsRefused {
         first: DeviceId,
@@ -294,6 +299,7 @@ pub struct SessionOptions {
     gossip: Option<GossipConfig>,
     max_concurrent_requests: usize,
     hub_address: Option<String>,
+    direct: Option<DirectOptions>,
 }
 
 impl Default for SessionOptions {
@@ -303,6 +309,7 @@ impl Default for SessionOptions {
             gossip: None,
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
             hub_address: None,
+            direct: None,
         }
     }
 }
@@ -346,6 +353,13 @@ impl SessionOptions {
         self.hub_address = Some(address.into());
         self
     }
+
+    /// Tries for a direct path with each peer this session sends to through its relay, and answers a peer that does, where `direct` allows the peer. Traffic moves to the path once it is open, sealed as before, and back to the relay if it ends. The session must be [`SessionOptions::relayed`].
+    #[must_use]
+    pub fn direct_paths(mut self, direct: DirectOptions) -> Self {
+        self.direct = Some(direct);
+        self
+    }
 }
 
 /// The gossip state of a session: its configuration, the directory it builds, and the first peer an advert named.
@@ -370,6 +384,7 @@ impl GossipState {
             first_advertised_peer: first,
             accepted: self.config.accepted,
             relayed: relay.map(|relay| relay.paired()).unwrap_or_default(),
+            punched: relay.map(|relay| relay.direct()).unwrap_or_default(),
         })
     }
 
@@ -406,6 +421,14 @@ fn reject_all_pending(pending: &PendingMap, reason: &str) {
         map.drain().map(|(_, entry)| entry).collect()
     };
     for entry in entries.drain(..) {
+        let _ = entry.reply.send(Err(reason.to_owned()));
+    }
+}
+
+/// Fails every request to `peer` still waiting for its answer.
+fn reject_pending_to(pending: &PendingMap, peer: DeviceId, reason: &str) {
+    let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, entry) in map.extract_if(|_, entry| entry.via == Some(peer)) {
         let _ = entry.reply.send(Err(reason.to_owned()));
     }
 }
@@ -513,6 +536,7 @@ async fn answer(
     token: Option<CoseSign1>,
     from_device: Option<DeviceId>,
     to_device: Option<DeviceId>,
+    relayed: bool,
     hub_address: Option<&str>,
     authenticated_peer: Option<DeviceId>,
     relay: Option<&Arc<RelayClient>>,
@@ -534,7 +558,7 @@ async fn answer(
         }
     }
     if built_in && is_path_trace(&command.params) {
-        return build_path_trace_response(from_device.is_some(), hub_address);
+        return build_path_trace_response(relayed, hub_address);
     }
     let verb = command.verb.0.clone();
     match registry.get(&verb) {
@@ -559,6 +583,7 @@ async fn answer(
                     first_advertised_peer: None,
                     accepted: false,
                     relayed: relay.map(|r| r.paired()).unwrap_or_default(),
+                    punched: relay.map(|r| r.direct()).unwrap_or_default(),
                 }),
             };
             ManageOutcome::Ok(
@@ -573,6 +598,137 @@ async fn answer(
             code: "unknown-verb".to_owned(),
             message: Some(verb),
         }),
+    }
+}
+
+/// What acting on a frame that opened under a peer's secure channel needs, whichever way the frame came.
+struct Relayed {
+    relay: Arc<RelayClient>,
+    direct_paths: Option<Arc<DirectPaths>>,
+    pending: PendingMap,
+    registry: Arc<HandlerRegistry>,
+    events_tx: mpsc::UnboundedSender<SessionEvent>,
+    gossip: Option<Arc<GossipState>>,
+    request_semaphore: Arc<Semaphore>,
+    refusals: Arc<Semaphore>,
+    hub_address: Option<String>,
+    authenticated_peer: Option<DeviceId>,
+    streams: Arc<StreamTable>,
+}
+
+impl Relayed {
+    /// Acts on `frame`, which the channel with `from` authenticated. `relayed` says whether it came through the hub and not over a direct path. It never waits, since the dispatch loop calls it.
+    fn act(&self, from: DeviceId, to_device: Option<DeviceId>, relayed: bool, frame: Frame) {
+        match frame {
+            Frame::ManageResponse(ManageResponseFrame {
+                request_id,
+                outcome,
+            }) => resolve_pending(&self.pending, request_id, Some(from), outcome),
+            Frame::ManageRequest(request) => {
+                let ManageRequestFrame {
+                    request_id,
+                    command,
+                    scope,
+                    token,
+                } = *request;
+                let Ok(permit) = Arc::clone(&self.request_semaphore).try_acquire_owned() else {
+                    let relay = Arc::clone(&self.relay);
+                    refuse_overload(&self.refusals, request_id, |refusal| async move {
+                        let _ = relay.send_to(from, &refusal, SealPurpose::Reply).await;
+                    });
+                    return;
+                };
+                let registry = Arc::clone(&self.registry);
+                let relay_for_task = Arc::clone(&self.relay);
+                let hub_address = self.hub_address.clone();
+                let gossip = self.gossip.clone();
+                let authenticated_peer = self.authenticated_peer;
+                let route = Arc::new(RelayedRoute {
+                    relay: Arc::clone(&self.relay),
+                    peer: from,
+                    purpose: SealPurpose::Reply,
+                });
+                let host = StreamHost::new(Arc::clone(&self.streams), Some(from), route);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let outcome = answer(
+                        &registry,
+                        request_id,
+                        command,
+                        scope,
+                        token,
+                        Some(from),
+                        to_device,
+                        relayed,
+                        hub_address.as_deref(),
+                        authenticated_peer,
+                        Some(&relay_for_task),
+                        gossip.as_ref(),
+                        host,
+                    )
+                    .await;
+                    let response = Frame::ManageResponse(ManageResponseFrame {
+                        request_id,
+                        outcome,
+                    });
+                    // A reply answers a frame the peer sent, so it never makes the peer chosen.
+                    let _ = relay_for_task
+                        .send_to(from, &response, SealPurpose::Reply)
+                        .await;
+                });
+            }
+            Frame::DataHave(f) => {
+                let _ = self.events_tx.send(SessionEvent::RelayedData {
+                    from,
+                    to_device,
+                    frame: DataFrame::Have(f),
+                });
+            }
+            Frame::DataRequest(f) => {
+                let _ = self.events_tx.send(SessionEvent::RelayedData {
+                    from,
+                    to_device,
+                    frame: DataFrame::Request(f),
+                });
+            }
+            Frame::DataEntries(f) => {
+                let _ = self.events_tx.send(SessionEvent::RelayedData {
+                    from,
+                    to_device,
+                    frame: DataFrame::Entries(f),
+                });
+            }
+            Frame::BulkData(f) => {
+                let _ = self.events_tx.send(SessionEvent::Bulk {
+                    from: Some(from),
+                    to_device,
+                    frame: BulkFrame::Data(f),
+                });
+            }
+            Frame::BulkAck(f) => {
+                let _ = self.events_tx.send(SessionEvent::Bulk {
+                    from: Some(from),
+                    to_device,
+                    frame: BulkFrame::Ack(f),
+                });
+            }
+            Frame::BulkEnd(f) => {
+                let _ = self.events_tx.send(SessionEvent::Bulk {
+                    from: Some(from),
+                    to_device,
+                    frame: BulkFrame::End(f),
+                });
+            }
+            Frame::StreamData(_) | Frame::StreamAck(_) | Frame::StreamEnd(_) => {
+                self.streams.on_frame(Some(from), frame);
+            }
+            Frame::Candidates(_) | Frame::SyncPunch(_) => {
+                if let Some(paths) = &self.direct_paths {
+                    paths.on_signal(from, frame);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -598,11 +754,47 @@ async fn run_dispatch_loop(
     hub_address: Option<String>,
     authenticated_peer: Option<DeviceId>,
     streams: Arc<StreamTable>,
+    direct_paths: Option<Arc<DirectPaths>>,
+    mut direct_input: mpsc::Receiver<DirectInput>,
 ) {
     let direct: Arc<dyn StreamRoute> = Arc::new(ConnectionLink(Arc::clone(&connection)));
     let refusals = Arc::new(Semaphore::new(MAX_PENDING_REFUSALS));
+    let relayed = relay.as_ref().map(|relay| Relayed {
+        relay: Arc::clone(relay),
+        direct_paths: direct_paths.clone(),
+        pending: Arc::clone(&pending),
+        registry: Arc::clone(&registry),
+        events_tx: events_tx.clone(),
+        gossip: gossip.clone(),
+        request_semaphore: Arc::clone(&request_semaphore),
+        refusals: Arc::clone(&refusals),
+        hub_address: hub_address.clone(),
+        authenticated_peer,
+        streams: Arc::clone(&streams),
+    });
     let mut handshake_settled = false;
-    while let Some(frame) = next_frame(&mut inbound).await {
+    loop {
+        let frame = tokio::select! {
+            frame = next_frame(&mut inbound) => match frame {
+                Some(frame) => frame,
+                None => break,
+            },
+            Some(input) = direct_input.recv() => {
+                match (input, &relayed, &direct_paths) {
+                    (DirectInput::Data(peer, data), Some(relayed), _) => {
+                        if let Some((from, frame)) = relayed.relay.open_direct(peer, &data) {
+                            if let Some(paths) = &direct_paths {
+                                paths.on_delivered(from);
+                            }
+                            relayed.act(from, None, false, frame);
+                        }
+                    }
+                    (DirectInput::Ended(peer, path), _, Some(paths)) => paths.on_ended(peer, path),
+                    _ => {}
+                }
+                continue;
+            }
+        };
         match frame {
             Frame::Handshake(remote) => {
                 if handshake_settled {
@@ -658,6 +850,7 @@ async fn run_dispatch_loop(
                         token,
                         None,
                         None,
+                        false,
                         hub_address.as_deref(),
                         authenticated_peer,
                         relay.as_ref(),
@@ -764,122 +957,31 @@ async fn run_dispatch_loop(
                 }
             }
             Frame::RelayInbound(_) | Frame::RelayData(_) => {
-                let Some(relay) = relay.as_ref() else {
+                let Some(relayed) = relayed.as_ref() else {
                     continue;
                 };
                 for RelayEvent::Frame {
                     from,
                     to_device,
                     frame,
-                } in relay.on_frame(&frame).await
+                } in relayed.relay.on_frame(&frame).await
                 {
-                    match frame {
-                        Frame::ManageResponse(ManageResponseFrame {
-                            request_id,
-                            outcome,
-                        }) => resolve_pending(&pending, request_id, Some(from), outcome),
-                        Frame::ManageRequest(request) => {
-                            let ManageRequestFrame {
-                                request_id,
-                                command,
-                                scope,
-                                token,
-                            } = *request;
-                            let Ok(permit) = Arc::clone(&request_semaphore).try_acquire_owned()
-                            else {
-                                let relay = Arc::clone(relay);
-                                refuse_overload(&refusals, request_id, |refusal| async move {
-                                    let _ = relay.send_to(from, &refusal, SealPurpose::Reply).await;
-                                });
-                                continue;
-                            };
-                            let registry = Arc::clone(&registry);
-                            let relay_for_task = Arc::clone(relay);
-                            let hub_address = hub_address.clone();
-                            let gossip = gossip.clone();
-                            let route = Arc::new(RelayedRoute {
-                                relay: Arc::clone(relay),
-                                peer: from,
-                                purpose: SealPurpose::Reply,
-                            });
-                            let host = StreamHost::new(Arc::clone(&streams), Some(from), route);
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                let outcome = answer(
-                                    &registry,
-                                    request_id,
-                                    command,
-                                    scope,
-                                    token,
-                                    Some(from),
-                                    to_device,
-                                    hub_address.as_deref(),
-                                    authenticated_peer,
-                                    Some(&relay_for_task),
-                                    gossip.as_ref(),
-                                    host,
-                                )
-                                .await;
-                                let response = Frame::ManageResponse(ManageResponseFrame {
-                                    request_id,
-                                    outcome,
-                                });
-                                // A reply answers a frame the peer sent, so it never makes the peer chosen.
-                                let _ = relay_for_task
-                                    .send_to(from, &response, SealPurpose::Reply)
-                                    .await;
-                            });
+                    // Losing a path fails the requests that wait for the peer, so an answer is taken before it, and a request after it, whose own answer then goes through the relay.
+                    let is_answer = matches!(frame, Frame::ManageResponse(_));
+                    if is_answer {
+                        relayed.act(from, to_device, true, frame);
+                        if let Some(paths) = &direct_paths {
+                            paths.on_relayed(from);
                         }
-                        Frame::DataHave(f) => {
-                            let _ = events_tx.send(SessionEvent::RelayedData {
-                                from,
-                                to_device,
-                                frame: DataFrame::Have(f),
-                            });
+                    } else {
+                        if let Some(paths) = &direct_paths {
+                            paths.on_relayed(from);
                         }
-                        Frame::DataRequest(f) => {
-                            let _ = events_tx.send(SessionEvent::RelayedData {
-                                from,
-                                to_device,
-                                frame: DataFrame::Request(f),
-                            });
-                        }
-                        Frame::DataEntries(f) => {
-                            let _ = events_tx.send(SessionEvent::RelayedData {
-                                from,
-                                to_device,
-                                frame: DataFrame::Entries(f),
-                            });
-                        }
-                        Frame::BulkData(f) => {
-                            let _ = events_tx.send(SessionEvent::Bulk {
-                                from: Some(from),
-                                to_device,
-                                frame: BulkFrame::Data(f),
-                            });
-                        }
-                        Frame::BulkAck(f) => {
-                            let _ = events_tx.send(SessionEvent::Bulk {
-                                from: Some(from),
-                                to_device,
-                                frame: BulkFrame::Ack(f),
-                            });
-                        }
-                        Frame::BulkEnd(f) => {
-                            let _ = events_tx.send(SessionEvent::Bulk {
-                                from: Some(from),
-                                to_device,
-                                frame: BulkFrame::End(f),
-                            });
-                        }
-                        Frame::StreamData(_) | Frame::StreamAck(_) | Frame::StreamEnd(_) => {
-                            streams.on_frame(Some(from), frame);
-                        }
-                        _ => {}
+                        relayed.act(from, to_device, true, frame);
                     }
                 }
             }
-            // Out of scope for this runtime (ping/pong, close, candidates)
+            // Out of scope for this runtime (ping/pong, close, unsealed candidates)
             // -- observed so the stream keeps advancing, never acted on.
             _ => {}
         }
@@ -887,6 +989,9 @@ async fn run_dispatch_loop(
     closed.store(true, Ordering::SeqCst);
     reject_all_pending(&pending, "connection closed before a response arrived");
     streams.disconnect("the connection ended");
+    if let Some(paths) = &direct_paths {
+        paths.shut_down();
+    }
     if let Some(relay) = &relay {
         relay.reset("the connection ended");
     }
@@ -912,6 +1017,7 @@ pub struct Session {
     gossip: Option<Arc<GossipState>>,
     authenticated_peer: Option<DeviceId>,
     streams: Arc<StreamTable>,
+    direct_paths: Option<Arc<DirectPaths>>,
 }
 
 /// Why [`Session::open_stream`] opened nothing.
@@ -982,7 +1088,7 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// As [`Session::accept`], and a [`CoreError::Crypto`] when the first advert could not be built or signed.
+    /// As [`Session::accept`], a [`CoreError::Crypto`] when the first advert could not be built or signed, and a [`CoreError::Transport`] when direct paths were asked for without a relay to arrange them through.
     pub async fn accept_with(
         connection: Box<dyn Connection>,
         local_domains: impl IntoIterator<Item = String>,
@@ -994,7 +1100,13 @@ impl Session {
             gossip,
             max_concurrent_requests,
             hub_address,
+            direct,
         } = options;
+        if direct.is_some() && relay.is_none() {
+            return Err(CoreError::Transport(
+                "direct paths are arranged through a relay, and this session has none".to_owned(),
+            ));
+        }
         let mut connection = connection;
         let authenticated_peer = connection.peer_device_id();
         let inbound = connection.receive()?;
@@ -1036,6 +1148,28 @@ impl Session {
         let handshake_settled = Arc::new(AtomicBool::new(false));
         let request_semaphore = Arc::new(Semaphore::new(max_concurrent_requests));
         let streams = Arc::new(StreamTable::default());
+        let (input_tx, direct_input) = mpsc::channel(INPUT_QUEUE);
+        let direct_paths = direct.zip(relay.as_ref()).map(|(options, relay)| {
+            let events = events_tx.clone();
+            let pending = Arc::clone(&pending);
+            let streams = Arc::clone(&streams);
+            DirectPaths::new(
+                options,
+                Arc::clone(relay),
+                input_tx,
+                Box::new(move |peer, open| {
+                    let event = if open {
+                        SessionEvent::DirectPathOpened { peer }
+                    } else {
+                        const LOST: &str = "the direct path to the peer ended";
+                        reject_pending_to(&pending, peer, LOST);
+                        streams.cut_off(peer, LOST);
+                        SessionEvent::DirectPathClosed { peer }
+                    };
+                    let _ = events.send(event);
+                }),
+            )
+        });
 
         if let Some(gossip) = &gossip {
             // A relay-only hub never sends a handshake: that is a state to report, not an error.
@@ -1066,6 +1200,8 @@ impl Session {
             hub_address,
             authenticated_peer,
             Arc::clone(&streams),
+            direct_paths.clone(),
+            direct_input,
         ));
 
         Ok((
@@ -1080,6 +1216,7 @@ impl Session {
                 gossip,
                 authenticated_peer,
                 streams,
+                direct_paths,
             },
             events_rx,
         ))
@@ -1090,6 +1227,21 @@ impl Session {
     #[must_use]
     pub fn peer_device_id(&self) -> Option<DeviceId> {
         self.authenticated_peer
+    }
+
+    /// Whether what this session sends `peer` through its relay pairing goes over a direct path instead, which the relay sees nothing of.
+    #[must_use]
+    pub fn is_direct(&self, peer: &DeviceId) -> bool {
+        self.relay
+            .as_ref()
+            .is_some_and(|relay| relay.is_direct(peer))
+    }
+
+    /// Tries for a direct path with `peer` if there is reason to, now that it was sent to.
+    fn consider_direct(&self, peer: DeviceId) {
+        if let Some(paths) = &self.direct_paths {
+            paths.consider(peer);
+        }
     }
 
     /// The peer directory built from the gossip received so far: the latest verified advert per device, in the order devices were first heard. Empty for a session that does not gossip.
@@ -1312,6 +1464,9 @@ impl Session {
                     map.remove(&request_id);
                     drop(map);
                     if let (Some(target), Some(relay)) = (target, relay) {
+                        if let Some(paths) = &self.direct_paths {
+                            paths.forget(target);
+                        }
                         relay.forget(&target);
                         self.streams
                             .cut_off(target, "a request to the peer timed out");
@@ -1333,7 +1488,12 @@ impl Session {
         };
 
         match outcome {
-            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Ok(outcome)) => {
+                if let Some(target) = target {
+                    self.consider_direct(target);
+                }
+                Ok(outcome)
+            }
             Ok(Err(reason)) => Err(CoreError::Transport(reason)),
             // The sender was dropped without sending -- this runtime
             // always sends a reply on disconnect (see
@@ -1386,7 +1546,9 @@ impl Session {
         relay
             .send_to(target, &frame.into_frame(), SealPurpose::Request)
             .await
-            .map_err(|error| CoreError::Transport(error.to_string()))
+            .map_err(|error| CoreError::Transport(error.to_string()))?;
+        self.consider_direct(target);
+        Ok(())
     }
 
     /// Sends one `core/data` frame directly over this session's own
@@ -1423,7 +1585,9 @@ impl Session {
         relay
             .send_to(target, &frame.into_frame(), SealPurpose::Request)
             .await
-            .map_err(|error| CoreError::Transport(error.to_string()))
+            .map_err(|error| CoreError::Transport(error.to_string()))?;
+        self.consider_direct(target);
+        Ok(())
     }
 
     /// Announces signed revocation entries over this session's connection.
@@ -1460,6 +1624,9 @@ impl Session {
         self.dispatch_abort.abort();
         reject_all_pending(&self.pending, "connection closed before a response arrived");
         self.streams.disconnect("the session was closed");
+        if let Some(paths) = &self.direct_paths {
+            paths.shut_down();
+        }
         if let Some(relay) = &self.relay {
             relay.reset("the session closed before the channel was ready");
         }
@@ -2081,6 +2248,9 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[path = "session_direct_tests.rs"]
+mod direct_tests;
 #[cfg(test)]
 #[path = "session_relay_tests.rs"]
 mod relay_tests;

@@ -32,9 +32,11 @@ pub struct TopologyInputs {
     pub accepted: bool,
     /// Every device this connection holds a relay pairing with.
     pub relayed: Vec<DeviceId>,
+    /// The devices among `relayed` whose traffic goes over a direct path instead.
+    pub punched: Vec<DeviceId>,
 }
 
-/// This node's current topology: the direct peer, when it can be honestly known, and every relay pairing, each named with the hub it is reached through when that is known.
+/// This node's current topology: the direct peer, when it can be honestly known, every peer with a direct path, and every other relay pairing, each named with the hub it is reached through when that is known.
 #[must_use]
 pub fn compute_topology_peers(inputs: &TopologyInputs) -> TopologyPeers {
     let direct = inputs.authenticated_peer.or(if inputs.accepted {
@@ -43,10 +45,14 @@ pub fn compute_topology_peers(inputs: &TopologyInputs) -> TopologyPeers {
         None
     });
     TopologyPeers {
-        direct: direct.into_iter().collect(),
+        direct: direct
+            .into_iter()
+            .chain(inputs.punched.iter().copied())
+            .collect(),
         relayed: inputs
             .relayed
             .iter()
+            .filter(|device| !inputs.punched.contains(device))
             .map(|device| RelayedPeer {
                 device: *device,
                 via: direct,
@@ -171,6 +177,7 @@ mod tests {
             first_advertised_peer: Some(device(2)),
             accepted: false,
             relayed: vec![device(3)],
+            punched: Vec::new(),
         };
         let topology = compute_topology_peers(&inputs);
         assert_eq!(topology.direct, vec![device(1)]);
@@ -199,6 +206,24 @@ mod tests {
             ..inputs
         });
         assert_eq!(accepted.direct, vec![device(2)]);
+    }
+
+    #[test]
+    fn a_paired_device_with_a_direct_path_is_named_as_direct_and_not_as_relayed() {
+        let topology = compute_topology_peers(&TopologyInputs {
+            authenticated_peer: Some(device(1)),
+            relayed: vec![device(3), device(4)],
+            punched: vec![device(4)],
+            ..TopologyInputs::default()
+        });
+        assert_eq!(topology.direct, vec![device(1), device(4)]);
+        assert_eq!(
+            topology.relayed,
+            vec![RelayedPeer {
+                device: device(3),
+                via: Some(device(1))
+            }]
+        );
     }
 
     #[tokio::test]

@@ -7,8 +7,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_wire::secure_channel::SecureDataFrame;
 use wire_mesh_wire::transport::{RelayConnectFrame, RelayDataFrame};
 use wire_mesh_wire::{decode_frame, encode_frame, Frame};
 
@@ -28,7 +29,7 @@ pub trait HubLink: Send + Sync {
 pub enum RelaySendError {
     /// The secure channel could not seal the frame.
     Channel(RelayError),
-    /// The hub connection refused a frame.
+    /// The hub connection, or the direct path, refused a frame.
     Link(CoreError),
 }
 
@@ -36,7 +37,7 @@ impl std::fmt::Display for RelaySendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RelaySendError::Channel(error) => write!(f, "{error}"),
-            RelaySendError::Link(error) => write!(f, "the hub connection failed: {error}"),
+            RelaySendError::Link(error) => write!(f, "the connection failed: {error}"),
         }
     }
 }
@@ -154,6 +155,10 @@ pub struct RelayClient {
     pairings: Mutex<Pairings>,
     /// Held for a peer from sealing a frame until the hub connection has it, so the frames reach that peer in the order of their counters: it refuses one that arrives after a later one. Holds an entry only for a peer being sent to.
     sending: Mutex<HashMap<DeviceId, Arc<AsyncMutex<()>>>>,
+    /// The direct path to each peer that has one, which carries its sealed frames in place of the hub.
+    paths: Mutex<HashMap<DeviceId, Arc<dyn HubLink>>>,
+    /// Told whenever a frame the hub delivered has opened.
+    opened: Notify,
 }
 
 impl RelayClient {
@@ -165,6 +170,8 @@ impl RelayClient {
             channels,
             pairings: Mutex::new(Pairings::default()),
             sending: Mutex::default(),
+            paths: Mutex::default(),
+            opened: Notify::new(),
         }
     }
 
@@ -180,6 +187,69 @@ impl RelayClient {
             Ok(guard) => guard,
             // A panic elsewhere left the set as the last complete change made it.
             Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn paths(&self) -> MutexGuard<'_, HashMap<DeviceId, Arc<dyn HubLink>>> {
+        // The map is complete at every point, so a panic elsewhere has not torn it.
+        self.paths.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Sends what is sealed for `peer` from now on through `path`, as `secure-data` frames with no `relay-data` around them, in place of the hub. A frame being sealed or sent meanwhile goes one way or the other, and no later one overtakes it on the same way. Hellos always go through the hub.
+    pub(crate) fn set_path(&self, peer: DeviceId, path: Arc<dyn HubLink>) {
+        self.paths().insert(peer, path);
+    }
+
+    /// Sends what is sealed for `peer` through the hub again.
+    pub(crate) fn clear_path(&self, peer: &DeviceId) {
+        self.paths().remove(peer);
+    }
+
+    /// The device the channels speak for.
+    #[cfg(feature = "net")]
+    pub(crate) fn local_device(&self) -> DeviceId {
+        self.channels.local_device()
+    }
+
+    /// Every device whose sealed frames go over a direct path.
+    #[must_use]
+    pub fn direct(&self) -> Vec<DeviceId> {
+        self.paths().keys().copied().collect()
+    }
+
+    /// Whether what is sealed for `device` goes over a direct path and not through the hub.
+    #[must_use]
+    pub fn is_direct(&self, device: &DeviceId) -> bool {
+        self.paths().contains_key(device)
+    }
+
+    /// Opens sealed data that arrived over the direct path with `peer`. Like the hub, the path only says which channel to try: the frame is acted on as coming from the device the channel authenticated, and only if it is one a channel may carry.
+    pub(crate) fn open_direct(
+        &self,
+        peer: DeviceId,
+        data: &SecureDataFrame,
+    ) -> Option<(DeviceId, Frame)> {
+        self.channels
+            .open(data, Some(peer))
+            .filter(|opened| is_sealable(&opened.frame))
+            .map(|opened| (opened.from, opened.frame))
+    }
+
+    /// Returns once every frame `peer` sealed before the one with `counter` has arrived through the hub. It never returns if one of them was lost, so the caller bounds the wait.
+    #[cfg(feature = "net")]
+    pub(crate) async fn caught_up(&self, peer: DeviceId, counter: u64) {
+        loop {
+            // Registered before the check, so a frame that opens between the two is not missed.
+            let mut opened = std::pin::pin!(self.opened.notified());
+            opened.as_mut().enable();
+            if self
+                .channels
+                .next_expected(&peer)
+                .is_some_and(|next| next >= counter)
+            {
+                return;
+            }
+            opened.await;
         }
     }
 
@@ -219,13 +289,13 @@ impl RelayClient {
         Ok(())
     }
 
-    /// Seals `frame` for `target` on its secure channel and sends every sealed copy to the hub as `relay-data` addressed to `target`. A request pairs first when there is no pairing and marks the target chosen; a reply answers a frame the target sent, so it pairs nothing (a device that sent a frame through the hub is paired already, and one that is not has no pairing for the hub to deliver on).
+    /// Seals `frame` for `target` on its secure channel and sends every sealed copy to the hub as `relay-data` addressed to `target`, or over the direct path with `target` when there is one. A request pairs first when there is no pairing and marks the target chosen; a reply answers a frame the target sent, so it pairs nothing (a device that sent a frame through the hub is paired already, and one that is not has no pairing for the hub to deliver on).
     ///
     /// Frames for one target are sent one at a time, so a call waits while an earlier one waits for that target's channel. Whatever feeds [`RelayClient::on_frame`] completes that channel, so it must not wait for a call to this.
     ///
     /// # Errors
     ///
-    /// [`RelaySendError`] when the pairing could not be made, the channel refuses the frame, or the hub connection refuses a copy.
+    /// [`RelaySendError`] when the pairing could not be made, the channel refuses the frame, or the hub connection or the direct path refuses a copy.
     pub async fn send_to(
         &self,
         target: DeviceId,
@@ -244,15 +314,22 @@ impl RelayClient {
             .seal(target, frame, purpose)
             .await
             .map_err(RelaySendError::Channel)?;
+        let path = self.paths().get(&target).map(Arc::clone);
         for copy in sealed {
-            self.link
-                .send(Frame::RelayData(RelayDataFrame {
-                    payload: encode_frame(&Frame::SecureData(copy)),
-                    to_device: Some(target),
-                    from_device: None,
-                }))
-                .await
-                .map_err(RelaySendError::Link)?;
+            let copy = Frame::SecureData(copy);
+            let sent = match &path {
+                Some(path) => path.send(copy).await,
+                None => {
+                    self.link
+                        .send(Frame::RelayData(RelayDataFrame {
+                            payload: encode_frame(&copy),
+                            to_device: Some(target),
+                            from_device: None,
+                        }))
+                        .await
+                }
+            };
+            sent.map_err(RelaySendError::Link)?;
         }
         Ok(())
     }
@@ -289,27 +366,33 @@ impl RelayClient {
                 self.channels.apply_hello(&hello, data.from_device).await;
                 Vec::new()
             }
-            Frame::SecureData(sealed) => match self.channels.open(&sealed, data.from_device) {
-                Some(opened) if is_sealable(&opened.frame) => vec![RelayEvent::Frame {
-                    from: opened.from,
-                    to_device: data.to_device,
-                    frame: opened.frame,
-                }],
-                _ => Vec::new(),
-            },
+            Frame::SecureData(sealed) => {
+                let opened = self.channels.open(&sealed, data.from_device);
+                self.opened.notify_waiters();
+                match opened {
+                    Some(opened) if is_sealable(&opened.frame) => vec![RelayEvent::Frame {
+                        from: opened.from,
+                        to_device: data.to_device,
+                        frame: opened.frame,
+                    }],
+                    _ => Vec::new(),
+                }
+            }
             _ => Vec::new(),
         }
     }
 
-    /// Forgets the pairing with `target` and its secure channel, so the next request to it establishes a fresh pairing. The hub gives no notice when a pairing is lost (the target reconnected, or the hub restarted), so a request that timed out is the only sign this side has.
+    /// Forgets the pairing with `target`, its secure channel and any direct path, so the next request to it establishes a fresh pairing. The hub gives no notice when a pairing is lost (the target reconnected, or the hub restarted), so a request that timed out is the only sign this side has.
     pub fn forget(&self, target: &DeviceId) {
         self.pairings().remove(target);
+        self.clear_path(target);
         self.channels.forget(target);
     }
 
     /// Forgets every pairing and abandons every secure channel: a pairing is state the hub holds for one connection, so a session that gets a new connection starts with none.
     pub fn reset(&self, reason: &str) {
         self.pairings().clear();
+        self.paths().clear();
         self.channels.reset(reason);
     }
 
@@ -361,7 +444,9 @@ mod tests {
         StreamAckFrame, StreamDataFrame, StreamEndFrame, StreamSession,
     };
     use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
-    use wire_mesh_wire::transport::{PingFrame, RelayInboundFrame};
+    use wire_mesh_wire::transport::{
+        CandidatesFrame, PingFrame, RelayInboundFrame, SyncPunchFrame,
+    };
 
     struct ManualClock(AtomicU64);
 
@@ -485,6 +570,13 @@ mod tests {
                 session,
                 exit_code: Some(0),
                 exit_signal: None,
+            }),
+            Frame::Candidates(CandidatesFrame {
+                candidates: Vec::new(),
+            }),
+            Frame::SyncPunch(SyncPunchFrame {
+                nonce: 1,
+                deadline_unix_ms: 1,
             }),
         ]
     }

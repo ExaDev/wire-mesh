@@ -7,6 +7,8 @@ pub mod capability_request;
 pub mod coordinator_election;
 pub mod cose;
 pub mod data_sync;
+#[cfg(feature = "net")]
+pub mod direct_paths;
 pub mod erasure_coding;
 pub mod fault_report;
 pub mod fs_layout;
@@ -73,6 +75,8 @@ pub use capability_request::{
 pub use coordinator_election::{
     is_supersedable_term, ClaimRefusal, CoordinatorClaim, CoordinatorElection, EvaluationOutcome,
 };
+#[cfg(feature = "net")]
+pub use direct_paths::{DirectOptions, PeerPolicy, MAX_CANDIDATES};
 pub use handshake::{negotiate, NegotiationResult, SUPPORTED_PROTOCOL_VERSION};
 pub use hub_mailbox::{is_data_frame, HubMailbox, MailboxLimits, MailboxRefusalReason};
 pub use peer_advert::{

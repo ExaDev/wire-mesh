@@ -23,24 +23,27 @@ use crate::domain::stream::{StreamEvent, StreamExit};
 use crate::ports::{Clock, Identity};
 
 /// What the hub does with the frames its nodes send.
-struct Hub {
+pub(super) struct Hub {
     /// Every frame any node sent to the hub, with the sender.
-    seen: Mutex<Vec<(DeviceId, Frame)>>,
+    pub(super) seen: Mutex<Vec<(DeviceId, Frame)>>,
     /// The channel into each node.
     nodes: Mutex<HashMap<DeviceId, mpsc::UnboundedSender<Frame>>>,
     /// Pairings, symmetric.
     pairs: Mutex<HashMap<DeviceId, Vec<DeviceId>>>,
     /// When set, every forwarded `relay-data` is stamped with this device instead of its sender.
     stamp_as: Mutex<Option<DeviceId>>,
+    /// While set, what would be delivered is kept here instead.
+    held: Mutex<Option<Vec<(DeviceId, Frame)>>>,
 }
 
 impl Hub {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Hub {
             seen: Mutex::new(Vec::new()),
             nodes: Mutex::new(HashMap::new()),
             pairs: Mutex::new(HashMap::new()),
             stamp_as: Mutex::new(None),
+            held: Mutex::new(None),
         })
     }
 
@@ -89,7 +92,24 @@ impl Hub {
         }
     }
 
+    /// Keeps back everything from here on, as a slow hub would.
+    pub(super) fn hold(&self) {
+        *self.held.lock().expect("lock") = Some(Vec::new());
+    }
+
+    /// Delivers what was kept back, in order, and holds nothing more.
+    pub(super) fn release(&self) {
+        let held = self.held.lock().expect("lock").take();
+        for (to, frame) in held.into_iter().flatten() {
+            self.deliver(to, frame);
+        }
+    }
+
     fn deliver(&self, to: DeviceId, frame: Frame) {
+        if let Some(held) = self.held.lock().expect("lock").as_mut() {
+            held.push((to, frame));
+            return;
+        }
         if let Some(node) = self.nodes.lock().expect("lock").get(&to) {
             let _ = node.send(frame);
         }
@@ -133,7 +153,7 @@ impl Connection for HubConnection {
     }
 }
 
-struct Zero;
+pub(super) struct Zero;
 
 impl Clock for Zero {
     fn now_unix_ms(&self) -> u64 {
@@ -141,10 +161,10 @@ impl Clock for Zero {
     }
 }
 
-struct Node {
-    id: DeviceId,
-    session: Session,
-    events: mpsc::UnboundedReceiver<SessionEvent>,
+pub(super) struct Node {
+    pub(super) id: DeviceId,
+    pub(super) session: Session,
+    pub(super) events: mpsc::UnboundedReceiver<SessionEvent>,
 }
 
 /// Answers `relay:echo` and counts how many requests reached it.
@@ -171,6 +191,14 @@ impl ManageRequestHandler for Hanging {
 }
 
 async fn node(hub: &Arc<Hub>, answered: &Arc<Mutex<usize>>) -> Node {
+    node_with(hub, answered, |options| options).await
+}
+
+pub(super) async fn node_with(
+    hub: &Arc<Hub>,
+    answered: &Arc<Mutex<usize>>,
+    adjust: impl FnOnce(SessionOptions) -> SessionOptions,
+) -> Node {
     let identity = Arc::new(NodeIdentity::generate_ed25519());
     let id = *identity.device_id();
     let (to_node, inbound) = mpsc::unbounded_channel();
@@ -182,21 +210,26 @@ async fn node(hub: &Arc<Hub>, answered: &Arc<Mutex<usize>>) -> Node {
     });
     let registry = HandlerRegistry::new()
         .register("relay:echo", Arc::new(Counting(Arc::clone(answered))))
+        .register(
+            crate::domain::BULK_WRITE_CAPABILITY,
+            Arc::new(Counting(Arc::default())),
+        )
         .register("relay:stream", Arc::new(EchoStream))
         .register("relay:hang", Arc::new(Hanging));
-    let (session, events) = Session::accept_relayed(
+    let options = SessionOptions::new().relayed(move |link: Arc<dyn HubLink>| {
+        let channels = Arc::new(RelayChannels::new(
+            identity,
+            RelayClient::hello_sender(Arc::clone(&link)),
+            Arc::new(Zero),
+            RelayOptions::default(),
+        ));
+        Arc::new(RelayClient::new(link, channels))
+    });
+    let (session, events) = Session::accept_with(
         connection,
         ["core/management".to_owned()],
         registry,
-        move |link: Arc<dyn HubLink>| {
-            let channels = Arc::new(RelayChannels::new(
-                identity,
-                RelayClient::hello_sender(Arc::clone(&link)),
-                Arc::new(Zero),
-                RelayOptions::default(),
-            ));
-            Arc::new(RelayClient::new(link, channels))
-        },
+        adjust(options),
     )
     .await
     .expect("accept");
@@ -207,7 +240,7 @@ async fn node(hub: &Arc<Hub>, answered: &Arc<Mutex<usize>>) -> Node {
     }
 }
 
-fn echo() -> ManageCommand {
+pub(super) fn echo() -> ManageCommand {
     let mut params = CanonicalMap::new();
     params
         .insert(
@@ -221,7 +254,7 @@ fn echo() -> ManageCommand {
     }
 }
 
-fn scope() -> CapabilityScope {
+pub(super) fn scope() -> CapabilityScope {
     CapabilityScope {
         kind: "folder".to_owned(),
         path: None,
@@ -229,7 +262,7 @@ fn scope() -> CapabilityScope {
 }
 
 /// Runs `future` for at most a few seconds, so a rule that stops holding fails a test by name instead of hanging it.
-async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
+pub(super) async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(10), future)
         .await
         .expect("the call did not finish in time")
@@ -681,7 +714,7 @@ impl ManageRequestHandler for EchoStream {
     }
 }
 
-async fn open_echo(from: &Node, to: DeviceId) -> ByteStream {
+pub(super) async fn open_echo(from: &Node, to: DeviceId) -> ByteStream {
     let mut command = echo();
     command.verb = CapabilityVerb("relay:stream".to_owned());
     let wait = Some(Duration::from_secs(5));

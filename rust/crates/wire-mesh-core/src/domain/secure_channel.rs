@@ -90,7 +90,7 @@ pub fn data_associated_data(sender: &DeviceId, recipient: &DeviceId, counter: u6
     aad
 }
 
-/// Whether obligation 5 of the spec lets a frame travel inside a `secure-data-frame`: only a manage-request, a manage-response, and the frames of core/data, core/bulk and a stream may. A receiver drops every other frame it opens: [`SecureChannel::open`] still returns it, and the caller applies this check to what comes out. The spec states no rule for a sender, so [`SecureChannel::seal`] does not apply it.
+/// Whether obligation 5 of the spec lets a frame travel inside a `secure-data-frame`: only a manage-request, a manage-response, the frames of core/data, core/bulk and a stream, and the two that arrange a direct path may. A receiver drops every other frame it opens: [`SecureChannel::open`] still returns it, and the caller applies this check to what comes out. The spec states no rule for a sender, so [`SecureChannel::seal`] does not apply it.
 pub fn is_sealable(frame: &Frame) -> bool {
     matches!(
         frame,
@@ -105,6 +105,8 @@ pub fn is_sealable(frame: &Frame) -> bool {
             | Frame::StreamData(_)
             | Frame::StreamAck(_)
             | Frame::StreamEnd(_)
+            | Frame::Candidates(_)
+            | Frame::SyncPunch(_)
     )
 }
 
@@ -678,6 +680,13 @@ impl SecureChannel {
             counter,
             ciphertext,
         })
+    }
+
+    /// The counter of the frame that follows the last one accepted from the peer.
+    #[cfg(feature = "net")]
+    pub(crate) fn next_expected(&self) -> u64 {
+        self.highest_received
+            .map_or(0, |highest| highest.saturating_add(1))
     }
 
     /// Opens a frame from the peer. The checks run in this order: the counter must be above every counter already accepted, the ciphertext must authenticate under the receive key with the frame's own counter as IV and associated data, and the plaintext must be exactly one valid frame. A frame that authenticates counts as received whether or not its plaintext decodes. The caller still applies obligation 5 to what comes out, with [`is_sealable`].

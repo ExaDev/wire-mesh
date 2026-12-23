@@ -1006,6 +1006,20 @@ impl RelayChannels {
         None
     }
 
+    /// The device these channels speak for.
+    #[cfg(feature = "net")]
+    pub(crate) fn local_device(&self) -> DeviceId {
+        *self.identity.device_id()
+    }
+
+    /// The counter `peer`'s next frame carries if none before it is missing, or `None` when there is no channel with it.
+    #[cfg(feature = "net")]
+    pub(crate) fn next_expected(&self, peer: &DeviceId) -> Option<u64> {
+        let inner = self.lock();
+        let current = inner.peers.get(peer)?.current.as_ref()?;
+        Some(current.channel.next_expected())
+    }
+
     /// Forgets every peer, abandoning handshakes still waiting: channels are tied to the connection they were set up on.
     pub fn reset(&self, reason: &str) {
         let mut inner = self.lock();
