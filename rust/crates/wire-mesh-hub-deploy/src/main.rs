@@ -58,6 +58,9 @@ enum Task {
         /// Also store a log and read it back. The log is never removed, so only for a hub whose storage is thrown away.
         #[arg(long)]
         store: bool,
+        /// The hub takes a log only from a connection that has proven its device.
+        #[arg(long, requires = "store")]
+        proof_required: bool,
     },
 }
 
@@ -184,9 +187,14 @@ fn check_hub(url: &str, idle: Duration, mailbox: Mailbox) -> Result<(), String> 
 
 fn main() -> ExitCode {
     let done = match Cli::parse().command {
-        Task::Check { url, idle, store } => {
+        Task::Check {
+            url,
+            idle,
+            store,
+            proof_required,
+        } => {
             let mailbox = if store {
-                Mailbox::Store
+                Mailbox::Store { proof_required }
             } else {
                 Mailbox::ReadOnly
             };

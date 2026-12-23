@@ -7,12 +7,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_core::Stream;
 use wire_mesh_core::adapters::{NodeIdentity, WsTransport};
-use wire_mesh_core::domain::sign_peer_advert;
+use wire_mesh_core::domain::{prove_device, sign_peer_advert};
 use wire_mesh_core::ports::{Connection, Identity, Transport};
 use wire_mesh_wire::data::{DataEntriesFrame, DataHaveFrame, DataRequestFrame};
 use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::transport::{
-    GossipFrame, PeerAdvert, PingFrame, RelayConnectFrame, RelayDataFrame, RelayInboundFrame,
+    DeviceChallengeFrame, GossipFrame, PeerAdvert, PingFrame, RelayConnectFrame, RelayDataFrame,
+    RelayInboundFrame,
 };
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
 use wire_mesh_wire::Frame;
@@ -29,14 +30,18 @@ const REFUSED: &str = "hub-check/refused";
 pub enum Mailbox {
     /// Reads storage and writes nothing. A hub never evicts a log and holds a bounded number of them, so a check that stored one each time would in the end fill it.
     ReadOnly,
-    /// Also stores a log and reads it back, and announces a gateway's many devices, for a hub of its own whose storage is thrown away.
-    Store,
+    /// Also stores a log and reads it back, announces a gateway's many devices and has devices prove themselves, which a hub never forgets, for a hub of its own whose storage is thrown away.
+    Store {
+        /// Whether the hub takes a log only from a connection that has proven its device.
+        proof_required: bool,
+    },
 }
 
 struct Client {
     name: &'static str,
     identity: NodeIdentity,
     connection: Box<dyn Connection>,
+    challenge: DeviceChallengeFrame,
     inbound: Pin<Box<dyn Stream<Item = Frame> + Send>>,
     /// Frames received and not yet asked for.
     waiting: VecDeque<Frame>,
@@ -52,14 +57,51 @@ impl Client {
             .connect(url)
             .await
             .map_err(|e| format!("{name} cannot connect: {e}"))?;
-        let inbound = connection.receive().map_err(|e| e.to_string())?;
+        let mut inbound = connection.receive().map_err(|e| e.to_string())?;
+        // Before anything else, and whether or not it is answered.
+        let first =
+            tokio::time::timeout(ANSWER_TIMEOUT, poll_fn(|cx| inbound.as_mut().poll_next(cx)))
+                .await;
+        let Ok(Some(Frame::DeviceChallenge(challenge))) = first else {
+            return Err(format!("{name} was not challenged but told {first:?}"));
+        };
         Ok(Self {
             name,
             identity,
             connection,
+            challenge,
             inbound,
             waiting: VecDeque::new(),
         })
+    }
+
+    /// Answers the hub's challenge for its own device.
+    async fn prove(&self) -> Result<(), String> {
+        let address = self
+            .connection
+            .dialled_address()
+            .ok_or("the connection does not say what it dialled")?;
+        let proof = prove_device(&self.identity, &self.challenge, address)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.send(Frame::DeviceProof(proof)).await
+    }
+
+    async fn offer(&self, device: DeviceId, entries: usize) -> Result<(), String> {
+        self.send(Frame::DataHave(DataHaveFrame {
+            peer: device,
+            head_seq: entries as u64,
+        }))
+        .await
+    }
+
+    async fn append(&self, device: DeviceId, from_seq: usize, entry: &[u8]) -> Result<(), String> {
+        self.send(Frame::DataEntries(DataEntriesFrame {
+            peer: device,
+            from_seq: from_seq as u64,
+            entries: vec![entry.to_vec()],
+        }))
+        .await
     }
 
     fn device(&self) -> DeviceId {
@@ -199,6 +241,88 @@ impl Gateway {
     }
 }
 
+/// A device that has proven itself and left, and a connection that only repeats what the device said in public.
+struct Proven {
+    device: DeviceId,
+    advert: PeerAdvert,
+    other: Client,
+}
+
+impl Proven {
+    async fn leave_behind(url: &str, now: i64) -> Result<Self, String> {
+        let identity = NodeIdentity::generate_ed25519();
+        let secret = identity.export_secret();
+        let mut owner = Client::connect("proven device", identity, url).await?;
+        let device = owner.device();
+        let advert = advert_of(&owner.identity, CARRIED, now).await?;
+        owner
+            .send(Frame::Gossip(GossipFrame {
+                peers: vec![advert.clone()],
+            }))
+            .await?;
+        owner.prove().await?;
+        owner.append(device, 0, LOG[0]).await?;
+        owner.settle().await?;
+        owner.connection.close().await.map_err(|e| e.to_string())?;
+
+        let identity = NodeIdentity::from_ed25519_secret(secret.as_slice());
+        let mut back =
+            Client::connect("returned device", identity.map_err(|e| e.to_string())?, url).await?;
+        // All of it before the answer to the challenge, as a client that does not wait for one sends it.
+        back.gossip(CARRIED, now + 1).await?;
+        back.offer(device, LOG.len()).await?;
+        back.settle().await?;
+        if back
+            .waiting
+            .iter()
+            .any(|frame| matches!(frame, Frame::DataRequest(_)))
+        {
+            return Err("a proven device's log was asked of an unproven connection".to_owned());
+        }
+        back.prove().await?;
+        back.expect(
+            "a request for the rest of the log",
+            |frame| matches!(frame, Frame::DataRequest(r) if r.peer == device && r.from_seq == 1),
+        )
+        .await?;
+        back.append(device, 1, LOG[1]).await?;
+        back.settle().await?;
+        back.connection.close().await.map_err(|e| e.to_string())?;
+
+        let other = Client::connect("another", NodeIdentity::generate_es256(), url).await?;
+        Ok(Self {
+            device,
+            advert,
+            other,
+        })
+    }
+
+    /// Fails unless the hub leaves the device alone, whatever the other connection says of it.
+    async fn is_left_alone(&mut self, reader: &mut Client) -> Result<(), String> {
+        let gossip = Frame::Gossip(GossipFrame {
+            peers: vec![self.advert.clone()],
+        });
+        // What the device itself had announced is of no interest.
+        let advert = &self.advert;
+        reader.settle().await?;
+        reader
+            .waiting
+            .retain(|frame| !names(frame, |told| told == advert));
+        self.other.send(gossip).await?;
+        self.other.append(self.device, LOG.len(), b"added").await?;
+        self.other.settle().await?;
+        reader.settle().await?;
+        if reader
+            .waiting
+            .iter()
+            .any(|frame| names(frame, |told| told == advert))
+        {
+            return Err("a proven device was announced from an unproven connection".to_owned());
+        }
+        read_log(self.device, reader).await
+    }
+}
+
 fn names(frame: &Frame, wanted: impl Fn(&PeerAdvert) -> bool) -> bool {
     matches!(frame, Frame::Gossip(gossip) if gossip.peers.iter().any(wanted))
 }
@@ -248,7 +372,22 @@ pub async fn run(url: &str, idle: Duration, mailbox: Mailbox) -> Result<(), Stri
     // One is told as the advert arrives, the other catches up on what came before it.
     a.expect_advert(b.device()).await?;
     b.expect_advert(a.device()).await?;
-    println!("ok: two devices found each other");
+    println!("ok: two devices were challenged and found each other");
+    if let Mailbox::Store {
+        proof_required: true,
+    } = mailbox
+    {
+        a.offer(a.device(), LOG.len()).await?;
+        a.settle().await?;
+        if a.waiting
+            .iter()
+            .any(|frame| matches!(frame, Frame::DataRequest(_)))
+        {
+            return Err("the hub asked for a log without a proof".to_owned());
+        }
+        a.prove().await?;
+        println!("ok: a log needs a proof");
+    }
 
     a.gossip(REFUSED, now + 1).await?;
     a.settle().await?;
@@ -282,10 +421,19 @@ pub async fn run(url: &str, idle: Duration, mailbox: Mailbox) -> Result<(), Stri
     // Only where nobody else is told of its many devices.
     let mut gateway = match mailbox {
         Mailbox::ReadOnly => None,
-        Mailbox::Store => {
+        Mailbox::Store { .. } => {
             let gateway = Gateway::pair_with(&a, url, now).await?;
             println!("ok: a device behind a gateway was paired with");
             Some(gateway)
+        }
+    };
+    let mut proven = match mailbox {
+        Mailbox::ReadOnly => None,
+        Mailbox::Store { .. } => {
+            let mut proven = Proven::leave_behind(url, now).await?;
+            proven.is_left_alone(&mut b).await?;
+            println!("ok: a proven device is taken from no unproven connection");
+            Some(proven)
         }
     };
 
@@ -301,13 +449,18 @@ pub async fn run(url: &str, idle: Duration, mailbox: Mailbox) -> Result<(), Stri
             gateway.relay_with(&a, b"late, to a fronted device").await?;
             println!("ok: so does the pairing with a device behind the gateway");
         }
+        if let Some(proven) = &mut proven {
+            proven.is_left_alone(&mut b).await?;
+            println!("ok: the proven device is remembered");
+        }
     }
-    if mailbox == Mailbox::Store {
-        read_log(&a, &mut b).await?;
+    if mailbox != Mailbox::ReadOnly {
+        read_log(a.device(), &mut b).await?;
         println!("ok: the log is still served");
     }
     let gateway = gateway.as_mut().map(|gateway| &mut gateway.client);
-    for client in [&mut a, &mut b].into_iter().chain(gateway) {
+    let other = proven.as_mut().map(|proven| &mut proven.other);
+    for client in [&mut a, &mut b].into_iter().chain(gateway).chain(other) {
         client.connection.close().await.map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -342,9 +495,11 @@ async fn check_mailbox(a: &mut Client, b: &mut Client, mailbox: Mailbox) -> Resu
         (false, Mailbox::ReadOnly) => {
             println!("note: the mailbox did not ask for a new log, as when it is full");
         }
-        (false, Mailbox::Store) => return Err("the mailbox did not ask for a log".to_owned()),
+        (false, Mailbox::Store { .. }) => {
+            return Err("the mailbox did not ask for a log".to_owned())
+        }
     }
-    if mailbox == Mailbox::Store {
+    if mailbox != Mailbox::ReadOnly {
         a.send(Frame::DataEntries(DataEntriesFrame {
             peer: device,
             from_seq: 0,
@@ -352,21 +507,21 @@ async fn check_mailbox(a: &mut Client, b: &mut Client, mailbox: Mailbox) -> Resu
         }))
         .await?;
         a.settle().await?;
-        read_log(a, b).await?;
+        read_log(device, b).await?;
         println!("ok: another device read the log");
     }
     Ok(())
 }
 
-async fn read_log(owner: &Client, reader: &mut Client) -> Result<(), String> {
+async fn read_log(owner: DeviceId, reader: &mut Client) -> Result<(), String> {
     reader
         .send(Frame::DataRequest(DataRequestFrame {
-            peer: owner.device(),
+            peer: owner,
             from_seq: 0,
         }))
         .await?;
     let expected = Frame::DataEntries(DataEntriesFrame {
-        peer: owner.device(),
+        peer: owner,
         from_seq: 0,
         entries: LOG.iter().map(|entry| entry.to_vec()).collect(),
     });
