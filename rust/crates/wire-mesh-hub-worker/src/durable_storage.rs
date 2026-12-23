@@ -8,6 +8,9 @@ use worker::js_sys::Uint8Array;
 use worker::send::{IntoSendFuture, SendWrapper};
 use worker::{ListOptions, Storage};
 
+/// The most keys the runtime deletes in one call (<https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/>).
+const KEYS_AT_ONCE: usize = 128;
+
 /// The storage of the object the hub runs in.
 pub struct DurableStorage(SendWrapper<Storage>);
 
@@ -52,6 +55,17 @@ impl KeyValueStorage for DurableStorage {
             .await
             .map(|_| ())
             .map_err(|e| failed("delete", key, &e))
+    }
+
+    async fn delete_all(&self, keys: &[String]) -> Result<(), CoreError> {
+        for some in keys.chunks(KEYS_AT_ONCE) {
+            self.0
+                .delete_multiple(some.iter().map(String::as_str).collect())
+                .into_send()
+                .await
+                .map_err(|e| failed("delete", &some[0], &e))?;
+        }
+        Ok(())
     }
 
     async fn keys(&self, prefix: &str) -> Result<Vec<String>, CoreError> {

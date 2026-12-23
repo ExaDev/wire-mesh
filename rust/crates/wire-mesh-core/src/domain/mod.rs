@@ -81,11 +81,13 @@ pub use device_proof::{hub_name, prove_device, verify_device_proof, DeviceProofR
 #[cfg(feature = "net")]
 pub use direct_paths::{DirectOptions, PeerPolicy, MAX_CANDIDATES};
 pub use handshake::{negotiate, NegotiationResult, SUPPORTED_PROTOCOL_VERSION};
-pub use hub_mailbox::{is_data_frame, HubMailbox, MailboxLimits, MailboxRefusalReason};
+pub use hub_mailbox::{
+    is_data_frame, HubMailbox, MailboxLimits, MailboxRefusalReason, MailboxSender,
+};
 pub use peer_advert::{
     sign_peer_advert, verify_peer_advert, PeerAdvertRejection, PeerAdvertVerdict,
 };
-pub use proven_devices::ProvenDevices;
+pub use proven_devices::{ProvenBy, ProvenDevices, ProvenLimits, Unrecorded};
 pub use relay_hub::{
     AdvertLimits, AdvertRefusal, AdvertRefusalReason, DeviceProofOptions, HubConnection,
     MailboxRefusal, ProofRefusalReason, RelayConnectionRestore, RelayConnectionState, RelayHub,

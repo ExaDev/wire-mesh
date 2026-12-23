@@ -17,7 +17,7 @@ use wire_mesh_wire::transport::{
     DeviceChallengeFrame, DeviceProofFrame, GossipFrame, PeerAdvert, PongFrame, RelayConnectFrame,
     RelayDataFrame, RelayInboundFrame, DEVICE_CHALLENGE_BYTES,
 };
-use wire_mesh_wire::{encode_frame, Frame, ANY_ITEMS_MESSAGE_BYTES};
+use wire_mesh_wire::{decode_frame, encode_frame, Frame, ANY_ITEMS_MESSAGE_BYTES};
 
 use crate::domain::advert_extension_policy::{
     check_advert_extensions, AdvertExtensionPolicy, AdvertExtensionVerdict,
@@ -26,11 +26,11 @@ use crate::domain::device_proof::{prove_device, verify_device_proof, DeviceProof
 use crate::domain::gossip_directory::{
     encoded_length, is_admissible_length, MAX_DIRECTORY_DEVICES,
 };
-use crate::domain::hub_mailbox::{is_data_frame, HubMailbox, MailboxRefusalReason};
+use crate::domain::hub_mailbox::{is_data_frame, HubMailbox, MailboxRefusalReason, MailboxSender};
 use crate::domain::peer_advert::{verify_peer_advert, PeerAdvertVerdict};
-use crate::domain::proven_devices::ProvenDevices;
+use crate::domain::proven_devices::{ProvenBy, ProvenDevices, Unrecorded};
 use crate::domain::room_path::{device_id_from_hex, device_id_to_hex};
-use crate::ports::{Clock, Connection, CoreError, Identity};
+use crate::ports::{Clock, Connection, CoreError, Identity, SourceTag};
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -184,8 +184,8 @@ pub enum ProofRefusalReason {
     OverLimit,
     /// The proof does not hold.
     Rejected(DeviceProofRejection),
-    /// It holds, and protects the device while this connection lasts, but the hub's record of devices is full.
-    NotRemembered,
+    /// It holds, and protects the device while this connection lasts, but the hub's record does not take the device.
+    NotRemembered(Unrecorded),
 }
 
 /// How a hub has each connection prove which devices it speaks for (`conformance/spec/transport.md`). A device that has done so is from then on taken, as the subject of an advert or the writer of a log, only from a connection that has too. The hub's own uplink is the exception: it may announce such a device while no connection here proves it.
@@ -205,6 +205,9 @@ pub struct DeviceProofOptions {
 const HELD_BYTES: usize = 256 * 1024;
 const HELD_FRAME_FLOOR: usize = 1024;
 
+/// How much is held for all the connections together. When it is reached, whoever holds the most makes room.
+const HELD_BYTES_IN_ALL: usize = 64 * HELD_BYTES;
+
 pub type ProofRefusedHook = Arc<dyn Fn(ProofRefusalReason) + Send + Sync>;
 pub type AdvertRefusedHook = Arc<dyn Fn(AdvertRefusal) + Send + Sync>;
 pub type MailboxRefusedHook = Arc<dyn Fn(MailboxRefusal) + Send + Sync>;
@@ -214,7 +217,7 @@ pub type ConnectionStateHook = Arc<dyn Fn(&HubConnection) + Send + Sync>;
 #[derive(Clone)]
 pub struct RelayHubOptions {
     pub identity: Arc<dyn Identity>,
-    /// What the adverts of a connection are timed by. Only differences are read, so any clock that moves with real time will do.
+    /// What the adverts of a connection and the use of a log are timed by. Only differences are read, so any clock that moves with real time will do, except with a mailbox or a record of proven devices whose storage outlives the clock: they need the time of day.
     pub clock: Arc<dyn Clock>,
     /// What each connection but the uplink may gossip. An uplink announces a whole hub's devices: it may have as many as a session's directory holds, at any rate.
     pub advert_limits: AdvertLimits,
@@ -260,27 +263,92 @@ struct Allowance {
     at_ms: u64,
 }
 
+/// What a held frame says of its device. A later one that says the same takes its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldKind {
+    /// An advert, in a frame of its own.
+    Advert,
+    /// The length of a log.
+    LogLength,
+    /// Anything else, which nothing replaces.
+    Other,
+}
+
+/// A frame that waits for a proof. It is kept encoded, so what it takes is what it is counted as.
+struct HeldFrame {
+    kind: HeldKind,
+    /// The device it is sent for, when it names one.
+    speaker: Option<DeviceId>,
+    bytes: Vec<u8>,
+}
+
+impl HeldFrame {
+    fn of(frame: &Frame) -> Self {
+        Self {
+            kind: match frame {
+                Frame::Gossip(_) => HeldKind::Advert,
+                Frame::DataHave(_) => HeldKind::LogLength,
+                _ => HeldKind::Other,
+            },
+            speaker: match frame {
+                Frame::Gossip(gossip) => gossip.peers.first().map(|advert| advert.device),
+                Frame::RelayConnect(rc) => rc.source_device,
+                Frame::RelayData(rd) => rd.from_device,
+                Frame::DataHave(have) => Some(have.peer),
+                Frame::DataEntries(entries) => Some(entries.peer),
+                Frame::DataReset(reset) => Some(reset.peer),
+                _ => None,
+            },
+            bytes: encode_frame(frame),
+        }
+    }
+
+    fn size(&self) -> usize {
+        self.bytes.len().max(HELD_FRAME_FLOOR)
+    }
+
+    fn is_advert_of(&self, device: &DeviceId) -> bool {
+        self.kind == HeldKind::Advert && self.speaker == Some(*device)
+    }
+
+    fn restates(&self, earlier: &Self) -> bool {
+        self.kind != HeldKind::Other && self.kind == earlier.kind && self.speaker == earlier.speaker
+    }
+}
+
 /// What a connection has been asked to prove, what it has proven, and what it sent before it did.
 #[derive(Default)]
 struct ConnectionProofs {
     /// `None` for a connection its transport authenticates.
     challenge: Option<[u8; DEVICE_CHALLENGE_BYTES]>,
     devices: Vec<DeviceId>,
+    source: Option<SourceTag>,
     /// Frames that wait for a proof, in the order they came. A client sends its first frames before it has seen the challenge.
-    held: Vec<Frame>,
+    held: Vec<HeldFrame>,
+    /// The size of them all.
+    held_bytes: usize,
 }
 
 impl ConnectionProofs {
     fn holds_advert_of(&self, device: &DeviceId) -> bool {
-        self.held
-            .iter()
-            .any(|frame| matches!(frame, Frame::Gossip(g) if g.peers.iter().any(|a| a.device == *device)))
+        self.held.iter().any(|held| held.is_advert_of(device))
     }
 
     fn holds_advert(&self) -> bool {
-        self.held
-            .iter()
-            .any(|frame| matches!(frame, Frame::Gossip(_)))
+        self.held.iter().any(|held| held.kind == HeldKind::Advert)
+    }
+}
+
+/// Whose held frames are counted together: those of one source, or of one connection whose source is not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Holder {
+    Source(SourceTag),
+    Connection(u64),
+}
+
+impl Holder {
+    fn of(conn_id: u64, source: Option<SourceTag>) -> Self {
+        source.map_or(Self::Connection(conn_id), Self::Source)
     }
 }
 
@@ -293,23 +361,6 @@ enum Held {
     Again,
     /// It is dropped: no proof can come, or too much waits already.
     Dropped,
-}
-
-/// Whether `later` replaces what `earlier` says: a device's advert its earlier one, and the length of a log an earlier length. Held adverts have a frame each.
-fn restates(earlier: &Frame, later: &Frame) -> bool {
-    match (earlier, later) {
-        (Frame::Gossip(a), Frame::Gossip(b)) => a
-            .peers
-            .iter()
-            .map(|advert| advert.device)
-            .eq(b.peers.iter().map(|advert| advert.device)),
-        (Frame::DataHave(a), Frame::DataHave(b)) => a.peer == b.peer,
-        _ => false,
-    }
-}
-
-fn held_size(frame: &Frame) -> usize {
-    encode_frame(frame).len().max(HELD_FRAME_FLOOR)
 }
 
 #[derive(Default)]
@@ -326,6 +377,10 @@ struct HubState {
     most_recent_pairing: HashMap<u64, HubConnection>,
     allowances: HashMap<u64, Allowance>,
     proofs: HashMap<u64, ConnectionProofs>,
+    /// The size of every frame that waits for a proof.
+    held_bytes: usize,
+    /// Whether connections were restored whose devices have yet to be looked up in the record of proven ones.
+    restored_unchecked: bool,
 }
 
 impl HubState {
@@ -395,25 +450,28 @@ impl HubState {
     }
 
     /// Holds `frame` until `conn_id` proves the device it is about.
-    fn hold(&mut self, conn_id: u64, frame: Frame) -> Held {
+    fn hold(&mut self, conn_id: u64, frame: &Frame) -> Held {
         let Some(proofs) = self
             .proofs
-            .get_mut(&conn_id)
+            .get(&conn_id)
             .filter(|proofs| proofs.challenge.is_some())
         else {
             return Held::Dropped;
         };
-        let earlier = proofs.held.iter().position(|held| restates(held, &frame));
-        let others = proofs
-            .held
-            .iter()
-            .enumerate()
-            .filter(|(at, _)| Some(*at) != earlier)
-            .map(|(_, held)| held_size(held))
-            .sum::<usize>();
-        if others + held_size(&frame) > HELD_BYTES {
+        let frame = HeldFrame::of(frame);
+        let earlier = proofs.held.iter().position(|held| frame.restates(held));
+        let replaced = earlier.map_or(0, |at| proofs.held[at].size());
+        let size = frame.size();
+        if proofs.held_bytes - replaced + size > HELD_BYTES
+            || !self.make_room(conn_id, proofs.source, size.saturating_sub(replaced))
+        {
             return Held::Dropped;
         }
+        let Some(proofs) = self.proofs.get_mut(&conn_id) else {
+            return Held::Dropped;
+        };
+        self.held_bytes = self.held_bytes - replaced + size;
+        proofs.held_bytes = proofs.held_bytes - replaced + size;
         match earlier {
             Some(at) => {
                 proofs.held[at] = frame;
@@ -426,6 +484,63 @@ impl HubState {
         }
     }
 
+    /// Whether `more` can be held for `conn_id`, once whoever holds more than it then would has lost what one of its connections holds, as often as it takes.
+    fn make_room(&mut self, conn_id: u64, source: Option<SourceTag>, more: usize) -> bool {
+        let own = Holder::of(conn_id, source);
+        while self.held_bytes + more > HELD_BYTES_IN_ALL {
+            let mut by_holder: HashMap<Holder, usize> = HashMap::new();
+            for (id, proofs) in self.proofs.iter().filter(|(_, p)| p.held_bytes > 0) {
+                *by_holder.entry(Holder::of(*id, proofs.source)).or_default() += proofs.held_bytes;
+            }
+            let own_bytes = by_holder.get(&own).map_or(0, |bytes| *bytes) + more;
+            let Some(most) = by_holder
+                .into_iter()
+                .filter(|(holder, bytes)| *holder != own && *bytes > own_bytes)
+                .max_by_key(|(_, bytes)| *bytes)
+                .map(|(holder, _)| holder)
+            else {
+                return false;
+            };
+            let largest = self
+                .proofs
+                .iter()
+                .filter(|(id, proofs)| Holder::of(**id, proofs.source) == most)
+                .max_by_key(|(_, proofs)| proofs.held_bytes)
+                .map(|(id, _)| *id);
+            let Some(largest) = largest else {
+                return false;
+            };
+            self.drop_held(largest, |_| true);
+        }
+        true
+    }
+
+    /// Drops the frames held for `conn_id` that `dropped` says to.
+    fn drop_held(&mut self, conn_id: u64, dropped: impl Fn(&HeldFrame) -> bool) {
+        let Some(proofs) = self.proofs.get_mut(&conn_id) else {
+            return;
+        };
+        proofs.held.retain(|held| !dropped(held));
+        let left = proofs.held.iter().map(HeldFrame::size).sum();
+        self.held_bytes -= proofs.held_bytes - left;
+        proofs.held_bytes = left;
+    }
+
+    /// Takes the first frame held for `conn_id` that has nothing left to wait for now that `device` is proven: one sent for the device, or one that names none once the connection goes by a device.
+    fn take_ready(&mut self, conn_id: u64, device: &DeviceId) -> Option<HeldFrame> {
+        let speaks = self.connection_device.contains_key(&conn_id);
+        let proofs = self.proofs.get_mut(&conn_id)?;
+        let unnamed_is_ready = speaks || !proofs.holds_advert();
+        let at = proofs.held.iter().position(|held| {
+            held.speaker
+                .map_or(unnamed_is_ready, |speaker| speaker == *device)
+        })?;
+        let ready = proofs.held.remove(at);
+        proofs.held_bytes -= ready.size();
+        self.held_bytes -= ready.size();
+        Some(ready)
+    }
+
     /// Whether `frame` is sent for a device whose advert `conn_id` has waiting, so that it would be lost if it did not wait too.
     fn follows_held_advert(&self, conn_id: u64, frame: &Frame) -> bool {
         let Some(proofs) = self.proofs.get(&conn_id) else {
@@ -436,6 +551,7 @@ impl HubState {
             Frame::RelayData(rd) => rd.from_device,
             Frame::DataHave(have) => Some(have.peer),
             Frame::DataEntries(entries) => Some(entries.peer),
+            Frame::DataReset(reset) => Some(reset.peer),
             Frame::DataRequest(_) => None,
             _ => return false,
         };
@@ -445,15 +561,32 @@ impl HubState {
         }
     }
 
-    /// Takes `device`, which `prover` has proven it speaks for, from every connection that has not. Returns the connections whose state that changed.
-    fn take_from_unproven(&mut self, device: &DeviceId, prover: u64) -> Vec<HubConnection> {
+    /// The devices that connections here are taken to speak for without having proven it, the uplink's aside.
+    fn unproven_devices(&self) -> HashSet<DeviceId> {
+        let registered = self
+            .devices
+            .values()
+            .map(|reg| (reg.connection.id, reg.advert.device));
+        let gone_by = self
+            .connection_device
+            .iter()
+            .map(|(id, device)| (*id, *device));
+        registered
+            .chain(gone_by)
+            .filter(|(id, device)| !self.is_uplink(*id) && !self.has_proven(*id, device))
+            .map(|(_, device)| device)
+            .collect()
+    }
+
+    /// Takes `device`, which has proven itself, from every connection that has not proven it speaks for it. Returns the connections whose state that changed.
+    fn take_from_unproven(&mut self, device: &DeviceId) -> Vec<HubConnection> {
         let key = device_id_to_hex(device);
         let registered = self.devices.get(&key).map(|reg| reg.connection.id);
         // One that has lost the device to a later advert can still have pairings with it.
         let unproven: Vec<HubConnection> = self
             .connections
             .iter()
-            .filter(|connection| connection.id != prover && !self.has_proven(connection.id, device))
+            .filter(|connection| !self.has_proven(connection.id, device))
             .cloned()
             .collect();
         let mut changed = Vec::new();
@@ -570,6 +703,7 @@ impl HubState {
         self.connection_device.remove(&conn_id);
         self.most_recent_pairing.remove(&conn_id);
         self.allowances.remove(&conn_id);
+        self.drop_held(conn_id, |_| true);
         self.proofs.remove(&conn_id);
         if self.uplink.as_ref().is_some_and(|u| u.id == conn_id) {
             self.uplink = None;
@@ -697,6 +831,7 @@ impl RelayHub {
         if self.options.device_proof.is_none() {
             return Ok(());
         }
+        self.check_restored().await?;
         let authenticated = conn.conn.peer_device_id();
         let nonce: [u8; DEVICE_CHALLENGE_BYTES] = rand::random();
         {
@@ -711,6 +846,7 @@ impl RelayHub {
                 conn.id,
                 ConnectionProofs {
                     challenge: authenticated.is_none().then_some(nonce),
+                    source: conn.conn.source(),
                     ..ConnectionProofs::default()
                 },
             );
@@ -720,6 +856,39 @@ impl RelayHub {
         }
         self.state_changed(conn);
         forward(conn, Frame::DeviceChallenge(DeviceChallengeFrame { nonce })).await;
+        Ok(())
+    }
+
+    /// Takes the devices that have proven themselves from the restored connections that have not proven they speak for them, before any frame is handled: the hub that kept the state may not have known.
+    async fn check_restored(&self) -> Result<(), CoreError> {
+        let Some(options) = &self.options.device_proof else {
+            return Ok(());
+        };
+        if !self.lock_state().restored_unchecked {
+            return Ok(());
+        }
+        let changed = {
+            let _proving = self.proving.write().await;
+            let unproven = {
+                let st = self.lock_state();
+                if !st.restored_unchecked {
+                    return Ok(());
+                }
+                st.unproven_devices()
+            };
+            let mut changed = HashSet::new();
+            for device in unproven {
+                let proven_here = self.lock_state().is_proven(&device);
+                if proven_here || options.proven.contains(&device).await? {
+                    changed.extend(self.lock_state().take_from_unproven(&device));
+                }
+            }
+            self.lock_state().restored_unchecked = false;
+            changed
+        };
+        for connection in changed {
+            self.state_changed(&connection);
+        }
         Ok(())
     }
 
@@ -815,7 +984,7 @@ impl RelayHub {
         let held = {
             let mut st = self.lock_state();
             st.follows_held_advert(conn.id, frame)
-                .then(|| st.hold(conn.id, frame.clone()))
+                .then(|| st.hold(conn.id, frame))
         };
         if let Some(held) = held {
             if held != Held::Waits && is_data_frame(frame) {
@@ -912,15 +1081,16 @@ impl RelayHub {
                 }
             };
         self.record_proof(conn, device).await?;
-        let held = self
-            .lock_state()
-            .proofs
-            .get_mut(&conn.id)
-            .map(|proofs| std::mem::take(&mut proofs.held));
-        for frame in held.into_iter().flatten() {
-            self.dispatch(conn, &frame).await?;
+        loop {
+            let Some(held) = self.lock_state().take_ready(conn.id, &device) else {
+                return Ok(());
+            };
+            match decode_frame(&held.bytes)? {
+                // It was verified, and counted against what the connection may gossip, before it was held.
+                Frame::Gossip(gossip) => self.register_adverts(conn, gossip.peers).await?,
+                frame => self.dispatch(conn, &frame).await?,
+            }
         }
-        Ok(())
     }
 
     /// Takes it that `conn` speaks for `device`, and that nothing unproven does from now on.
@@ -930,8 +1100,27 @@ impl RelayHub {
         };
         let changed = {
             let _proving = self.proving.write().await;
-            if !options.proven.remember(&device).await? {
-                self.report_proof(ProofRefusalReason::NotRemembered);
+            let by = {
+                let st = self.lock_state();
+                let Some(proofs) = st.proofs.get(&conn.id) else {
+                    return Ok(());
+                };
+                ProvenBy {
+                    others: proofs.devices.len(),
+                    source: proofs.source,
+                    now_ms: self.options.clock.now_unix_ms(),
+                }
+            };
+            if let Some(reason) = options.proven.remember(&device, &by).await? {
+                let owns_log = match &self.options.mailbox {
+                    Some(mailbox) => mailbox.holds_log_of(&device).await?,
+                    None => false,
+                };
+                if owns_log {
+                    options.proven.remember_owner(&device).await?;
+                } else {
+                    self.report_proof(ProofRefusalReason::NotRemembered(reason));
+                }
             }
             let mut st = self.lock_state();
             let Some(proofs) = st.proofs.get_mut(&conn.id) else {
@@ -941,7 +1130,7 @@ impl RelayHub {
                 return Ok(());
             }
             proofs.devices.push(device);
-            st.take_from_unproven(&device, conn.id)
+            st.take_from_unproven(&device)
         };
         self.state_changed(conn);
         for other in changed {
@@ -1005,10 +1194,20 @@ impl RelayHub {
             verified.push(advert.clone());
         }
         self.report_refused(refused);
+        self.register_adverts(conn, verified).await
+    }
+
+    /// Registers `verified`, adverts whose signatures hold and which the policy allows, to `conn` and sends them on, holding or refusing those of devices it has to prove first.
+    async fn register_adverts(
+        &self,
+        conn: &HubConnection,
+        verified: Vec<PeerAdvert>,
+    ) -> Result<(), CoreError> {
         if verified.is_empty() {
             return Ok(());
         }
-
+        let now_ms = self.options.clock.now_unix_ms();
+        let limits = self.options.advert_limits;
         let proving = self.proving.read().await;
         let is_uplink = self.lock_state().is_uplink(conn.id);
         let mut protected = HashSet::new();
@@ -1043,7 +1242,7 @@ impl RelayHub {
                     })
                 };
                 if !proven && (protected.contains(&device) || st.is_proven(&device)) {
-                    if st.hold(conn.id, alone(advert)) != Held::Waits {
+                    if st.hold(conn.id, &alone(advert)) != Held::Waits {
                         unproven.push(device);
                     }
                     continue;
@@ -1052,7 +1251,7 @@ impl RelayHub {
                 if let Some(prev) = previous.filter(|prev| !supersedes(prev, &advert, conn.id)) {
                     // Another connection announced the device first. If this one proves it, its advert counts after all.
                     if !proven && prev.connection.id != conn.id {
-                        st.hold(conn.id, alone(advert));
+                        st.hold(conn.id, &alone(advert));
                     }
                     continue;
                 }
@@ -1071,10 +1270,7 @@ impl RelayHub {
                 }
                 changed.extend(supplanted);
                 // One that waited while another connection had the device has nothing left to wait for.
-                if let Some(proofs) = st.proofs.get_mut(&conn.id) {
-                    let registered = alone(advert.clone());
-                    proofs.held.retain(|held| !restates(held, &registered));
-                }
+                st.drop_held(conn.id, |held| held.is_advert_of(&device));
                 st.set_device_registration(
                     key,
                     Registration {
@@ -1290,8 +1486,11 @@ impl RelayHub {
         let written = match frame {
             Frame::DataHave(have) => Some(have.peer),
             Frame::DataEntries(entries) => Some(entries.peer),
+            Frame::DataReset(reset) => Some(reset.peer),
             _ => None,
         };
+        // Whatever the settings, only its owner empties a log.
+        let resets = matches!(frame, Frame::DataReset(_));
         let (own, proven) = {
             let st = self.lock_state();
             let proven: Vec<DeviceId> = st
@@ -1306,23 +1505,33 @@ impl RelayHub {
             .filter(|device| proven.contains(device))
             .or(own)
             .or(proven.first().copied());
-        if let (Some(options), Some(written)) = (&self.options.device_proof, written) {
-            if !proven.contains(&written) && sender == Some(written) {
-                let refused = options.required_for_writes
-                    || self.lock_state().is_proven(&written)
-                    || options.proven.contains(&written).await?;
-                if refused {
-                    let held = self.lock_state().hold(conn.id, frame.clone());
-                    if held != Held::Waits {
-                        self.report_unproven_write(conn);
-                    }
-                    return Ok(());
+        if let Some(written) = written.filter(|device| !proven.contains(device)) {
+            let refused = match &self.options.device_proof {
+                _ if resets => true,
+                Some(options) if sender == Some(written) => {
+                    options.required_for_writes
+                        || self.lock_state().is_proven(&written)
+                        || options.proven.contains(&written).await?
                 }
+                _ => false,
+            };
+            if refused {
+                let held = self.lock_state().hold(conn.id, frame);
+                if held != Held::Waits {
+                    self.report_unproven_write(conn);
+                }
+                return Ok(());
             }
         }
         let mut added = matches!(frame, Frame::DataEntries(entries) if !entries.entries.is_empty());
+        let from = sender.map(|device| MailboxSender {
+            device,
+            source: conn.conn.source(),
+            now_ms: self.options.clock.now_unix_ms(),
+            proven: self.options.device_proof.as_ref().map(|o| &o.proven),
+        });
         let reply = mailbox
-            .handle(sender.as_ref(), frame, |reason| {
+            .handle(from.as_ref(), frame, |reason| {
                 added = false;
                 if let Some(cb) = &self.options.on_mailbox_refused {
                     cb(MailboxRefusal {
@@ -1391,10 +1600,11 @@ impl RelayHub {
         })
     }
 
-    /// Restores connections and pairings persisted from an earlier hub instance.
+    /// Restores connections and pairings persisted from an earlier hub instance. Before the hub handles its next frame, a device that has proven itself is taken from every connection whose state does not say that it has proven the device.
     pub fn restore_connections(&self, entries: &[RelayConnectionRestore]) {
         let now_ms = self.options.clock.now_unix_ms();
         let mut st = self.lock_state();
+        st.restored_unchecked = true;
         let mut by_device: HashMap<String, HubConnection> = HashMap::new();
         for entry in entries {
             st.ensure_connection(&entry.connection);
@@ -1405,7 +1615,8 @@ impl RelayHub {
                     ConnectionProofs {
                         challenge: entry.state.challenge,
                         devices: entry.state.proven_devices.clone(),
-                        held: Vec::new(),
+                        source: entry.connection.conn.source(),
+                        ..ConnectionProofs::default()
                     },
                 );
             }
@@ -1470,6 +1681,7 @@ mod tests {
     use crate::domain::advert_extension_policy::AdvertExtensionPolicy;
     use crate::domain::hub_mailbox::{HubMailbox, MailboxLimits};
     use crate::domain::peer_advert::sign_peer_advert;
+    use crate::domain::proven_devices::ProvenLimits;
     use crate::domain::self_advert::{build_self_advert, EARLIEST_PLAUSIBLE_SECONDS};
     use crate::domain::session::{HandlerRegistry, Session, SessionEvent};
     use crate::ports::{ListenGuard, Transport};
@@ -1478,7 +1690,6 @@ mod tests {
     use wire_mesh_wire::introspection::TopologyPeers;
     use wire_mesh_wire::transport::PingFrame;
     use wire_mesh_wire::value::{CanonicalMap, CborValue};
-    use wire_mesh_wire::{decode_frame, encode_frame};
 
     async fn make_advert(
         id: &NodeIdentity,
@@ -2290,56 +2501,337 @@ mod tests {
         assert_eq!(held(&hub, &uplink), peers);
     }
 
-    #[tokio::test]
-    async fn a_full_record_admits_only_the_devices_whose_logs_are_held() {
-        const HUB: &str = "hub.example.com";
+    const HUB: &str = "hub.example.com";
+
+    /// A hub that has its clients prove their devices, and its record of those that have.
+    fn proving_hub(limits: ProvenLimits, mailbox: MailboxLimits) -> (RelayHub, ProvenDevices) {
         let storage = Arc::new(MemoryStorage::new());
-        let proven = ProvenDevices::new(storage.clone(), 0);
+        let proven = ProvenDevices::new(storage.clone(), limits);
         let mut options = RelayHubOptions::new(
             Arc::new(NodeIdentity::generate_ed25519()),
-            Arc::new(SystemClock),
+            // It stands still, so a connection has its burst of adverts and no more.
+            Arc::new(Stopped::default()),
         );
-        options.mailbox = Some(HubMailbox::new(
-            storage,
-            MailboxLimits {
-                max_logs: 1,
-                ..MailboxLimits::default()
-            },
-        ));
+        options.mailbox = Some(HubMailbox::new(storage, mailbox));
         options.device_proof = Some(DeviceProofOptions {
             hub_names: vec![HUB.to_owned()],
             proven: proven.clone(),
             required_for_writes: false,
         });
+        (RelayHub::new(options), proven)
+    }
+
+    const NOTHING_NEW: fn() -> ProvenLimits = || ProvenLimits {
+        devices: 0,
+        ..ProvenLimits::default()
+    };
+
+    /// A recorded connection that comes from somewhere.
+    #[derive(Clone)]
+    struct Placed(Recorded, Option<SourceTag>);
+
+    #[async_trait::async_trait]
+    impl Connection for Placed {
+        async fn send(&self, frame: Frame) -> Result<(), CoreError> {
+            self.0.send(frame).await
+        }
+
+        fn receive(&mut self) -> Result<Pin<Box<dyn Stream<Item = Frame> + Send>>, CoreError> {
+            self.0.receive()
+        }
+
+        async fn close(&mut self) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        fn source(&self) -> Option<SourceTag> {
+            self.1
+        }
+    }
+
+    /// A connection the hub has challenged.
+    struct Challenged {
+        connection: HubConnection,
+        sent: Recorded,
+        challenge: DeviceChallengeFrame,
+    }
+
+    impl Challenged {
+        async fn by(hub: &RelayHub, source: Option<SourceTag>) -> Self {
+            let sent = Recorded::default();
+            let connection = hub.register_connection(Arc::new(Placed(sent.clone(), source)));
+            hub.challenge(&connection).await.expect("challenge");
+            let first = sent.0.lock().expect("frames").pop();
+            let Some(Frame::DeviceChallenge(challenge)) = first else {
+                panic!("no challenge but {first:?}");
+            };
+            Self {
+                connection,
+                sent,
+                challenge,
+            }
+        }
+
+        async fn send(&self, hub: &RelayHub, frame: Frame) {
+            hub.on_frame(&self.connection, &frame).await.expect("frame");
+        }
+
+        async fn prove(&self, hub: &RelayHub, identity: &NodeIdentity) {
+            let proof = prove_device(identity, &self.challenge, HUB).await;
+            self.send(hub, Frame::DeviceProof(proof.expect("prove")))
+                .await;
+        }
+
+        /// Everything but gossip sent here since this was last asked.
+        fn answers(&self) -> Vec<Frame> {
+            std::mem::take(&mut *self.sent.0.lock().expect("frames"))
+                .into_iter()
+                .filter(|frame| !matches!(frame, Frame::Gossip(_)))
+                .collect()
+        }
+    }
+
+    fn entries(of: &NodeIdentity, from_seq: u64, entry: &[u8]) -> Frame {
+        Frame::DataEntries(wire_mesh_wire::data::DataEntriesFrame {
+            peer: *of.device_id(),
+            from_seq,
+            entries: vec![entry.to_vec()],
+        })
+    }
+
+    fn reset(of: &NodeIdentity) -> Frame {
+        Frame::DataReset(wire_mesh_wire::data::DataResetFrame {
+            peer: *of.device_id(),
+        })
+    }
+
+    fn have(of: &NodeIdentity, head_seq: u64) -> Frame {
+        Frame::DataHave(DataHaveFrame {
+            peer: *of.device_id(),
+            head_seq,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_connection_registers_every_device_it_announced_and_proves() {
+        let (hub, proven) = proving_hub(ProvenLimits::default(), MailboxLimits::default());
+        // As many as it can both announce and prove at once.
+        let identities: Vec<_> = (0..LIMITS().max_devices)
+            .map(|_| NodeIdentity::generate_ed25519())
+            .collect();
+        let mut adverts = Vec::new();
+        for identity in &identities {
+            let device = identity.device_id();
+            proven.remember_owner(device).await.expect("remember");
+            adverts.push(make_advert(identity, 10, None).await);
+        }
+        let client = Challenged::by(&hub, None).await;
+        gossip(&hub, &client.connection, adverts.clone()).await;
+        assert!(held(&hub, &client.connection).is_empty());
+        for (at, identity) in identities.iter().enumerate() {
+            client.prove(&hub, identity).await;
+            assert_eq!(held(&hub, &client.connection), adverts[..=at]);
+        }
+        assert_eq!(hub.lock_state().held_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn a_device_whose_log_is_held_is_recorded_as_soon_as_it_proves_itself() {
+        let (hub, proven) = proving_hub(NOTHING_NEW(), MailboxLimits::default());
+        let device = NodeIdentity::generate_ed25519();
+        let client = Challenged::by(&hub, None).await;
+        gossip(
+            &hub,
+            &client.connection,
+            vec![make_advert(&device, 10, None).await],
+        )
+        .await;
+        client.send(&hub, entries(&device, 0, b"entry")).await;
+        assert_eq!(proven.contains(device.device_id()).await, Ok(false));
+        client.prove(&hub, &device).await;
+        assert_eq!(proven.contains(device.device_id()).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn a_restored_connection_keeps_only_what_it_may() {
+        let (hub, proven) = proving_hub(ProvenLimits::default(), MailboxLimits::default());
+        let [protected, never_proven, here] = [(); 3].map(|()| NodeIdentity::generate_ed25519());
+        proven
+            .remember_owner(protected.device_id())
+            .await
+            .expect("remember");
+        let other = Challenged::by(&hub, None).await;
+        gossip(
+            &hub,
+            &other.connection,
+            vec![make_advert(&here, 10, None).await],
+        )
+        .await;
+        let first = make_advert(&protected, 10, None).await;
+        let second = make_advert(&never_proven, 10, None).await;
+        for (proven_devices, kept) in [
+            (Vec::new(), vec![second.clone()]),
+            (
+                vec![*protected.device_id()],
+                vec![first.clone(), second.clone()],
+            ),
+        ] {
+            let connection = hub.register_connection(Arc::new(Recorded::default()));
+            hub.restore_connections(&[RelayConnectionRestore {
+                connection: connection.clone(),
+                state: RelayConnectionState {
+                    device: Some(first.device),
+                    adverts: vec![first.clone(), second.clone()],
+                    paired_devices: Vec::new(),
+                    most_recent_device: None,
+                    challenge: Some([7; DEVICE_CHALLENGE_BYTES]),
+                    proven_devices,
+                },
+            }]);
+            // Whoever is heard from first.
+            other.send(&hub, Frame::Ping(PingFrame)).await;
+            let state = hub.export_connection(&connection).expect("state");
+            assert_eq!(state.device, kept.first().map(|advert| advert.device));
+            assert_eq!(state.adverts, kept);
+            assert_eq!(held(&hub, &other.connection).len(), 1);
+            hub.on_disconnect(&connection);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_waits_for_proofs_is_bounded_and_whoever_holds_most_makes_room() {
+        let (hub, proven) = proving_hub(ProvenLimits::default(), MailboxLimits::default());
+        let source = |address: &str| Some(SourceTag::of(address.parse().expect("an address")));
+        let [large, small] = [(); 2].map(|()| NodeIdentity::generate_ed25519());
+        for identity in [&large, &small] {
+            let device = identity.device_id();
+            proven.remember_owner(device).await.expect("remember");
+        }
+        let advert = make_advert(&large, 10, None).await;
+        let client = Challenged::by(&hub, source("192.0.2.1")).await;
+        gossip(
+            &hub,
+            &client.connection,
+            vec![make_advert(&small, 10, None).await],
+        )
+        .await;
+        client.send(&hub, have(&small, 1)).await;
+        let waiting = hub.lock_state().held_bytes;
+
+        let entry = vec![0; HELD_BYTES / 2];
+        let mut most = 0;
+        for at in 0..HELD_BYTES_IN_ALL / HELD_BYTES * 3 {
+            // One source with ever more connections, and some that do not say where they come from.
+            let from = source("192.0.2.2").filter(|_| at % 4 != 0);
+            let many = Challenged::by(&hub, from).await;
+            gossip(&hub, &many.connection, vec![advert.clone()]).await;
+            for from_seq in 0..3 {
+                many.send(&hub, entries(&large, from_seq, &entry)).await;
+            }
+            let state = hub.lock_state();
+            let counted: usize = state.proofs.values().map(|proofs| proofs.held_bytes).sum();
+            assert_eq!(state.held_bytes, counted);
+            assert!(state.held_bytes <= HELD_BYTES_IN_ALL);
+            most = most.max(state.held_bytes);
+        }
+        assert!(most > HELD_BYTES_IN_ALL / 2, "{most}");
+        assert_eq!(
+            hub.lock_state().proofs[&client.connection.id].held_bytes,
+            waiting
+        );
+        client.prove(&hub, &small).await;
+        assert_eq!(held(&hub, &client.connection).len(), 1);
+        assert!(matches!(client.answers()[..], [Frame::DataRequest(_)]));
+
+        let everyone: Vec<_> = hub.lock_state().connections.clone();
+        for connection in everyone {
+            hub.on_disconnect(&connection);
+        }
+        assert_eq!(hub.lock_state().held_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn only_its_proven_owner_empties_a_log() {
+        let (hub, _) = proving_hub(ProvenLimits::default(), MailboxLimits::default());
+        let device = NodeIdentity::generate_ed25519();
+        let read = Frame::DataRequest(DataRequestFrame {
+            peer: *device.device_id(),
+            from_seq: 0,
+        });
+        let advert = make_advert(&device, 10, None).await;
+        let other = Challenged::by(&hub, None).await;
+        gossip(&hub, &other.connection, vec![advert.clone()]).await;
+        other
+            .send(&hub, entries(&device, 0, b"before the proof"))
+            .await;
+        other.send(&hub, reset(&device)).await;
+        other.send(&hub, read.clone()).await;
+        assert_eq!(other.answers(), [entries(&device, 0, b"before the proof")]);
+
+        // Proving the device leaves the log as it is, and a reset sent before the proof waits for it.
+        let owner = Challenged::by(&hub, None).await;
+        owner.send(&hub, reset(&device)).await;
+        assert!(owner.answers().is_empty());
+        owner.prove(&hub, &device).await;
+        assert_eq!(owner.answers(), [have(&device, 0)]);
+        owner.send(&hub, entries(&device, 0, b"its own")).await;
+        owner.send(&hub, read.clone()).await;
+        assert_eq!(owner.answers(), [entries(&device, 0, b"its own")]);
+        other.send(&hub, reset(&device)).await;
+        owner.send(&hub, read.clone()).await;
+        assert_eq!(owner.answers(), [entries(&device, 0, b"its own")]);
+
+        // A hub that has nobody prove anything empties no log.
+        let mut options = RelayHubOptions::new(
+            Arc::new(NodeIdentity::generate_ed25519()),
+            Arc::new(SystemClock),
+        );
+        options.mailbox = Some(HubMailbox::new(
+            Arc::new(MemoryStorage::new()),
+            MailboxLimits::default(),
+        ));
         let hub = RelayHub::new(options);
-        for (entries, recorded) in [
+        let sent = Recorded::default();
+        let connection = hub.register_connection(Arc::new(sent.clone()));
+        gossip(&hub, &connection, vec![advert]).await;
+        for frame in [entries(&device, 0, b"kept"), reset(&device), read] {
+            hub.on_frame(&connection, &frame).await.expect("frame");
+        }
+        assert_eq!(
+            *sent.0.lock().expect("frames"),
+            [entries(&device, 0, b"kept")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_record_admits_only_the_devices_whose_logs_are_held() {
+        let (hub, proven) = proving_hub(
+            NOTHING_NEW(),
+            MailboxLimits {
+                max_logs: 1,
+                ..MailboxLimits::default()
+            },
+        );
+        for (added, recorded) in [
             (Vec::new(), false),
             (vec![b"held".to_vec()], true),
             (vec![b"one log too many".to_vec()], false),
         ] {
             let identity = NodeIdentity::generate_ed25519();
             let device = *identity.device_id();
-            let sent = Recorded::default();
-            let conn = hub.register_connection(Arc::new(sent.clone()));
-            hub.challenge(&conn).await.expect("challenge");
-            let Some(Frame::DeviceChallenge(challenge)) = sent.0.lock().expect("frames").pop()
-            else {
-                panic!("no challenge");
-            };
-            let proof = prove_device(&identity, &challenge, HUB)
-                .await
-                .expect("prove");
-            for frame in [
-                Frame::DeviceProof(proof),
-                Frame::DataEntries(wire_mesh_wire::data::DataEntriesFrame {
-                    peer: device,
-                    from_seq: 0,
-                    entries,
-                }),
-            ] {
-                hub.on_frame(&conn, &frame).await.expect("frame");
-            }
-            assert_eq!(proven.contains(&device).await.expect("contains"), recorded);
+            let client = Challenged::by(&hub, None).await;
+            client.prove(&hub, &identity).await;
+            client
+                .send(
+                    &hub,
+                    Frame::DataEntries(wire_mesh_wire::data::DataEntriesFrame {
+                        peer: device,
+                        from_seq: 0,
+                        entries: added,
+                    }),
+                )
+                .await;
+            assert_eq!(proven.contains(&device).await, Ok(recorded));
         }
     }
 }

@@ -3,11 +3,12 @@
 //! The hub is one named object because a plain Worker's request ends when its response is sent, while an object lives as long as the sockets it accepted. The sockets are accepted for hibernation, so the runtime delivers each message as a call, and may discard the object between calls while the sockets stay open.
 
 use std::cell::Cell;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use serde::Serialize;
 use wire_mesh_core::domain::{DeviceProofOptions, HubMailbox, ProvenDevices};
-use wire_mesh_core::ports::{Clock, CoreError, KeyValueStorage};
+use wire_mesh_core::ports::{Clock, CoreError, KeyValueStorage, SourceTag};
 use wire_mesh_wire::value::CborValue;
 use worker::js_sys::Map;
 use worker::wasm_bindgen::JsValue;
@@ -21,7 +22,7 @@ use worker::{
 use crate::durable_storage::DurableStorage;
 use crate::hibernating_hub::{HibernatingHub, HubSocket, Kept, Message, SocketId, Surroundings};
 use crate::js_value::{from_js, to_js};
-use crate::mailbox_limits::{MAILBOX_LIMITS, MAX_PROVEN_DEVICES};
+use crate::mailbox_limits::{MAILBOX_LIMITS, PROVEN_LIMITS};
 use crate::state_store::SqlStateStore;
 
 /// The binding of the hub's Durable Object, and the name of the one object behind it. Its stored logs are found by this name.
@@ -36,6 +37,9 @@ const REQUIRE_PROOF_VARIABLE: &str = "REQUIRE_PROOF_FOR_WRITES";
 const HEALTH_PATH: &str = "/health";
 const HUB_HEALTH_PATH: &str = "/health/hub";
 
+/// The header in which Cloudflare gives a client's address, in place of any the client sent (<https://developers.cloudflare.com/fundamentals/reference/http-headers/>).
+const CLIENT_ADDRESS_HEADER: &str = "CF-Connecting-IP";
+
 #[derive(Serialize)]
 struct Health {
     ok: bool,
@@ -43,9 +47,19 @@ struct Health {
     roles: [&'static str; 2],
     /// The id of the Worker version that answered.
     version: String,
+    /// Whether the hub's object can tell where a client connects from, as its limits for each source need. Only the object says.
+    #[serde(rename = "seesSource", skip_serializing_if = "Option::is_none")]
+    sees_source: Option<bool>,
 }
 
-fn health(env: &Env) -> Result<Response> {
+fn source_of(request: &Request) -> Result<Option<SourceTag>> {
+    let address = request.headers().get(CLIENT_ADDRESS_HEADER)?;
+    Ok(address
+        .and_then(|address| address.parse::<IpAddr>().ok())
+        .map(SourceTag::of))
+}
+
+fn health(env: &Env, sees_source: Option<bool>) -> Result<Response> {
     Response::from_json(&Health {
         ok: true,
         node: "wire-mesh-cloudflare-hub",
@@ -53,6 +67,7 @@ fn health(env: &Env) -> Result<Response> {
         version: env
             .get_binding::<WorkerVersionMetadata>("CF_VERSION_METADATA")?
             .id(),
+        sees_source,
     })
 }
 
@@ -70,7 +85,7 @@ async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response
             .await;
     }
     if request.path() == HEALTH_PATH {
-        return health(&env);
+        return health(&env, None);
     }
     env.assets("ASSETS")?.fetch_request(request).await
 }
@@ -80,7 +95,7 @@ fn device_proof(env: &Env, storage: Arc<dyn KeyValueStorage>) -> Result<DevicePr
     let required = env.var(REQUIRE_PROOF_VARIABLE)?.to_string();
     Ok(DeviceProofOptions {
         hub_names: vec![env.var(HUB_NAME_VARIABLE)?.to_string()],
-        proven: ProvenDevices::new(storage, MAX_PROVEN_DEVICES),
+        proven: ProvenDevices::new(storage, PROVEN_LIMITS),
         required_for_writes: match required.as_str() {
             "yes" => true,
             "no" => false,
@@ -93,7 +108,10 @@ fn device_proof(env: &Env, storage: Arc<dyn KeyValueStorage>) -> Result<DevicePr
     })
 }
 
-struct ServerSocket(WebSocket);
+struct ServerSocket {
+    socket: WebSocket,
+    source: Option<SourceTag>,
+}
 
 /// The runtime's clock, which stands still while a message is handled and moves between messages.
 struct RuntimeClock;
@@ -110,13 +128,13 @@ fn failed(operation: &str, error: &Error) -> CoreError {
 
 impl HubSocket for ServerSocket {
     fn send(&self, message: &[u8]) -> std::result::Result<(), CoreError> {
-        self.0
+        self.socket
             .send_with_bytes(message)
             .map_err(|e| failed("send", &e))
     }
 
     fn close(&self, code: u16, reason: &str) -> std::result::Result<(), CoreError> {
-        self.0
+        self.socket
             .close(Some(code), Some(reason))
             .map_err(|e| failed("close", &e))
     }
@@ -135,11 +153,15 @@ impl HubSocket for ServerSocket {
             Err(_) => Kept::Unreadable,
         }
     }
+
+    fn source(&self) -> Option<SourceTag> {
+        self.source
+    }
 }
 
 impl ServerSocket {
     fn runtime_socket(&self) -> &worker::web_sys::WebSocket {
-        self.0.as_ref()
+        self.socket.as_ref()
     }
 }
 
@@ -196,7 +218,14 @@ impl DurableObject for RelayHubDurableObject {
         let survivors = state
             .get_websockets()
             .into_iter()
-            .map(|socket| (ids.assign(&socket), ServerSocket(socket)))
+            .map(|socket| {
+                // The runtime keeps a socket's tags as long as the socket.
+                let source = state
+                    .get_tags(&socket)
+                    .iter()
+                    .find_map(|tag| tag.parse().ok());
+                (ids.assign(&socket), ServerSocket { socket, source })
+            })
             .collect();
         let storage: Arc<dyn KeyValueStorage> = Arc::new(DurableStorage::new(state.storage()));
         // The runtime reports the panic, and the rollout sees the hub's health fail and puts the previous version back.
@@ -222,12 +251,24 @@ impl DurableObject for RelayHubDurableObject {
 
     async fn fetch(&self, request: Request) -> Result<Response> {
         if !is_upgrade(&request)? {
-            return health(&self.env);
+            return health(&self.env, Some(source_of(&request)?.is_some()));
         }
         let WebSocketPair { client, server } = WebSocketPair::new()?;
-        self.state.accept_web_socket(&server);
+        let source = source_of(&request)?;
+        match source {
+            Some(source) => self
+                .state
+                .accept_websocket_with_tags(&server, &[&source.to_string()]),
+            None => self.state.accept_web_socket(&server),
+        }
         self.hub
-            .open(self.ids.assign(&server), ServerSocket(server))
+            .open(
+                self.ids.assign(&server),
+                ServerSocket {
+                    socket: server,
+                    source,
+                },
+            )
             .await
             .map_err(|error| Error::from(error.to_string()))?;
         Response::from_websocket(client)

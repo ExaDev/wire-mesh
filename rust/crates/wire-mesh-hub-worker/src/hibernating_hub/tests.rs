@@ -15,7 +15,7 @@ use wire_mesh_wire::transport::{
 };
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
 
-use crate::mailbox_limits::{MAILBOX_LIMITS, MAX_PROVEN_DEVICES};
+use crate::mailbox_limits::{MAILBOX_LIMITS, PROVEN_LIMITS};
 
 const HUB: &str = "hub.example.com";
 const HUB_ADDRESS: &str = "wss://hub.example.com/";
@@ -30,6 +30,7 @@ struct Wire {
     closed: Option<u16>,
     kept: Option<Kept>,
     refuses_state: bool,
+    source: Option<SourceTag>,
 }
 
 #[derive(Clone, Default)]
@@ -83,6 +84,10 @@ impl HubSocket for FakeSocket {
 
     fn kept(&self) -> Kept {
         self.wire().kept.clone().unwrap_or(Kept::Nothing)
+    }
+
+    fn source(&self) -> Option<SourceTag> {
+        self.wire().source
     }
 }
 
@@ -194,7 +199,7 @@ impl Host {
                 mailbox: HubMailbox::new(Arc::clone(&self.storage), MAILBOX_LIMITS),
                 device_proof: DeviceProofOptions {
                     hub_names: vec![HUB.to_owned()],
-                    proven: ProvenDevices::new(Arc::clone(&self.storage), MAX_PROVEN_DEVICES),
+                    proven: ProvenDevices::new(Arc::clone(&self.storage), PROVEN_LIMITS),
                     required_for_writes: self.required_for_writes,
                 },
                 states: self.states.clone(),
@@ -935,4 +940,38 @@ async fn a_connection_is_challenged_once_whichever_version_accepted_it() {
         prove(&hub, peer).await;
     }
     assert!(host.lines().is_empty());
+}
+
+#[tokio::test]
+async fn the_logs_of_one_source_are_counted_across_the_objects_that_serve_it() {
+    let host = Host::new();
+    let most = MAILBOX_LIMITS.max_logs_per_source;
+    let here = Some(SourceTag::of("192.0.2.1".parse().expect("an address")));
+    let peers: Vec<Peer> = (0..=most + 1)
+        .map(|at| Peer::new(SocketId::try_from(at).expect("few")))
+        .collect();
+    let (elsewhere, from_here) = peers.split_last().expect("peers");
+    for peer in from_here {
+        peer.socket.wire().source = here;
+    }
+    let all: Vec<&Peer> = peers.iter().collect();
+    for (at, peer) in peers.iter().enumerate() {
+        // The sockets outlive each object, and with them where they come from.
+        let hub = host.wake(&all);
+        gossip(&hub, &[peer]).await;
+        quiet(&[peer]);
+        deliver(&hub, peer, &have(peer)).await;
+        deliver(&hub, peer, &entry(peer, b"entry")).await;
+        deliver(&hub, peer, &request(peer)).await;
+        let taken = [request(peer), entry(peer, b"entry")];
+        let (answers, lines) = (peer.socket.frames(), host.lines());
+        if at == most {
+            assert!(answers.is_empty());
+            assert_eq!(lines, ["refused a data frame: source-limit"; 2]);
+        } else {
+            assert_eq!(answers, taken, "{at}");
+            assert!(lines.is_empty());
+        }
+    }
+    assert!(elsewhere.socket.source().is_none());
 }
