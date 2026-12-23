@@ -13,6 +13,7 @@ members = [
     "crates/wire-mesh-tokio",
     "crates/wire-mesh-crosshost",
     "crates/wire-mesh-relay",
+    "crates/wire-mesh-invite",
     "crates/wire-mesh-hub-worker",
     "crates/wire-mesh-hub-deploy",
     "crates/xtask",
@@ -60,6 +61,7 @@ serde_json = { version = "1", default-features = false, features = ["std", "floa
 blake3 = { version = "1.5", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 thiserror = { version = "2", default-features = false }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 clap = { version = "4", features = ["derive"] }
 cbindgen = "0.28"
 

@@ -1,0 +1,25 @@
+[package]
+name = "wire-mesh-invite"
+description = "Private invitations that make a device a peer: a secret redeemed once, peer grants, and device certificates that are short-lived, renewed and revocable"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+
+[dependencies]
+wire-mesh-wire = { path = "../wire-mesh-wire" }
+wire-mesh-core = { path = "../wire-mesh-core" }
+wire-mesh-relay = { path = "../wire-mesh-relay" }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+zeroize = { workspace = true }
+
+[lints]
+workspace = true

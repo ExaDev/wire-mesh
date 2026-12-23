@@ -2763,6 +2763,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "wire-mesh-invite"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "wire-mesh-core",
+ "wire-mesh-relay",
+ "wire-mesh-wire",
+ "zeroize",
+]
+
+[[package]]
 name = "wire-mesh-kernel"
 version = "0.1.0"
 dependencies = [
