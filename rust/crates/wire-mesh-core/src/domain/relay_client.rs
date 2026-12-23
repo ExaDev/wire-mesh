@@ -348,7 +348,7 @@ mod tests {
     use crate::adapters::NodeIdentity;
     use crate::domain::relay_channels::RelayOptions;
     use crate::ports::{Clock, Identity};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use wire_mesh_wire::data::DataHaveFrame;
     use wire_mesh_wire::transport::{PingFrame, RelayInboundFrame};
 
@@ -362,11 +362,15 @@ mod tests {
 
     /// A hub link that keeps what it was sent, so a test plays the hub.
     #[derive(Default)]
-    struct Wire(Mutex<Vec<Frame>>);
+    struct Wire(Mutex<Vec<Frame>>, AtomicBool);
 
     #[async_trait::async_trait]
     impl HubLink for Wire {
         async fn send(&self, frame: Frame) -> Result<(), CoreError> {
+            if self.1.swap(false, Ordering::SeqCst) {
+                // Held up as a connection whose queue is full holds up a sender, while others get their turn.
+                settle().await;
+            }
             self.0.lock().expect("lock").push(frame);
             Ok(())
         }
@@ -525,6 +529,47 @@ mod tests {
                 frame: have(1),
             }]
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn frames_sent_at_once_to_one_peer_all_open_there() {
+        let clock = Arc::new(ManualClock(AtomicU64::new(0)));
+        let (a, b) = (node(&clock), node(&clock));
+        let send = |n| {
+            let client = a.client.clone();
+            let to = b.id;
+            tokio::spawn(async move { client.send_to(to, &have(n), SealPurpose::Request).await })
+        };
+        // Carries everything each side has sent to the other, and returns what b may act on.
+        let exchange = || async {
+            let mut opened = Vec::new();
+            for _ in 0..4 {
+                settle().await;
+                for (from, to) in [(&a, &b), (&b, &a)] {
+                    for frame in from.wire.take() {
+                        if let Some((_, frame)) = forwarded(&from.id, frame) {
+                            opened.extend(to.client.on_frame(&frame).await);
+                        }
+                    }
+                }
+            }
+            opened
+        };
+        let first = send(0);
+        assert_eq!(exchange().await.len(), 1);
+        first.await.expect("task").expect("sent");
+
+        a.wire.1.store(true, Ordering::SeqCst);
+        let sends: Vec<_> = (1..=5).map(send).collect();
+        let opened: Vec<Frame> = exchange()
+            .await
+            .into_iter()
+            .map(|RelayEvent::Frame { frame, .. }| frame)
+            .collect();
+        for sent in sends {
+            sent.await.expect("task").expect("sent");
+        }
+        assert_eq!(opened, (1..=5).map(have).collect::<Vec<_>>());
     }
 
     #[tokio::test(flavor = "current_thread")]
