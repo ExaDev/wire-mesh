@@ -19,7 +19,7 @@ crates/
                                rooms/paths/rekeying, erasure coding and shard manifests, Session runtime
                                with reconnect), and adapters (MemoryStorage, atomic durable FsStorage,
                                Tokio TCP, mutual-TLS TlsTransport, WebSocket WsTransport, UDP multicast
-                               LanDiscovery, clocks, Ed25519/ES256 NodeIdentity).
+                               LanDiscovery, UDP hole punching with a STUN responder, clocks, Ed25519/ES256 NodeIdentity).
   wire-mesh-threshold/         FROST(Ed25519, SHA-512) threshold signing (RFC 9591) among a
                                person's own devices, wrapping the audited frost-ed25519 and
                                frost-core crates: distributed key generation, proactive resharing,
@@ -79,6 +79,21 @@ cross-host check 192.0.2.1:7000 192.0.2.2:7000 192.0.2.3:7000
 
 A hub also listens on the next port and a node on the next two. They answer anyone who connects, so run them on a network you trust and stop them afterwards. A module known not to work is printed as `KNOWN` with the issue tracking it. The run fails when one starts to work. On macOS, keep the shell that started a hub or a node open: a process left behind by a closed `ssh` session can lose its connections.
 
+## Direct paths
+
+A session over a relay hub can move what it exchanges with a peer onto a direct path, so the relay carries only what arranges it. Build `wire-mesh-core` with `hole-punching` and give the session `SessionOptions::direct_paths`: a `HolePuncher`, a policy that names the peers that may know this node's addresses, and a clock. An attempt starts when the session sends to such a peer, `SessionEvent::DirectPathOpened` says that it succeeded, and nothing about sending changes. Between routers that give every destination another port, or where UDP is blocked, no path opens and the relay carries on. If a path ends, waiting requests and streams with the peer fail as they do when a connection ends, and new ones go through the relay. A bulk transfer waits for its ack timeout unless the application tells its sender the connection ended, and can then be resumed.
+
+A node behind a NAT learns its outside address from a STUN server, and none is asked unless it is configured. A relay of your own answers STUN on the UDP port of its own number, as `cross-host hub` does, so a member outside the relay's own network can name the relay itself. To a member on the same network as the relay it shows only the address it has there, so such a member needs a STUN server beyond its router to meet anyone elsewhere. `StunResponder` is the part that answers.
+
+`just -f rust/crates/wire-mesh-crosshost/justfile nat` opens paths between simulated NATs, on Linux as a user who can `sudo`. To try two real networks, run the first command in one and the second in the other, with the device-id the first prints:
+
+```
+cross-host meet <hub> <stun host:port>
+cross-host meet <hub> <stun host:port> <device>
+```
+
+The hub is `host:port` or a `ws://` or `wss://` URL. The STUN server must be outside both networks. While the first command runs, anyone on the hub can learn that machine's addresses by asking to meet it, so stop it afterwards. The second prints `EXCHANGED path=direct bytes=... relayed=0` and exits 0 only when a path opened and the hub carried none of the exchange.
+
 ## The kernel transport
 
 `TokioMeshTransport` runs the kernel's frames over TLS 1.3 with a certificate at both ends. A host's id is the device-id of its certificate's key, and every frame is attributed to the host the handshake authenticated: one that names another sender, or another host's stream, ends the connection.
@@ -110,7 +125,7 @@ wire-mesh-relay --home me ticket <device-id> --grant grant --for 12h > ticket
 wire-mesh-relay --home guest reach <device-id> 192.0.2.1:7443 --token ticket
 ```
 
-The relay's address must be reachable from every member's network, so a relay behind a router needs its port forwarded. A running relay notices a revocation within seconds. Only a grant can be revoked, by the relay's owner: a ticket ends with its grant or when it expires, so give it a short life. A peer that embeds the relay calls `Relay::start` with its own `RelaySettings`, and joins one with `join_relay`.
+The relay's address must be reachable from every member's network, so a relay behind a router needs its port forwarded. It answers STUN on the UDP port of the same number, to anyone and only with the asker's own address, so that members can find [direct paths](#direct-paths) to each other; forward that too for them to work. A running relay notices a revocation within seconds. Only a grant can be revoked, by the relay's owner: a ticket ends with its grant or when it expires, so give it a short life. A peer that embeds the relay calls `Relay::start` with its own `RelaySettings`, and joins one with `join_relay`, whose `direct` field asks for direct paths.
 
 `just -f rust/crates/wire-mesh-relay/justfile networks` checks this between separate networks: it puts a relay and two peers in network namespaces where the peers can reach the relay and not each other. It needs Linux and root.
 
@@ -149,5 +164,6 @@ The frozen `tokens.v1.json` protected headers encode the RFC 9052 `alg`/`kid` la
 `wire-mesh-core` now has full protocol and adapter parity with the TypeScript core across transport adapters (Tokio `TcpTransport`, mutual-TLS `TlsTransport` with pure-Rust P-256 X.509/PKCS#8 identities and `DeviceId` pinning, `WsTransport` for RFC 6455 `ws://` and `wss://`, and feature-gated UDP IPv4 multicast `LanDiscovery`), storage (in-memory `MemoryStorage` and atomic durable `FsStorage` with temp-file staging, `sync_all`, rename and parent directory sync), handshake negotiation (version min plus order-independent domain intersection, retired `core/federation` rejected distinctly), capability tokens (COSE_Sign1 per RFC 9052 `Sig_structure`, self-certifying `sha256(device-id)` check, minting with narrowing/expiry-clamping, `predicates` evaluation, `RevocationView` and `KeyValueStorage`-backed `RevocationStore` persistence, plus `capability.request` and `capability.grant` primitives), gossiped peer-advert verification and `GossipDirectory`, `RelayHub` (with `AdvertExtensionPolicy` filtering, `HubMailbox` store-and-forward, uplink chaining and connection state export/restore), `RelayClient` and end-to-end `secure_channel`, `core/bulk` resumable SHA-256-verified transfers (`BulkSender`/`BulkReceiver`/`SliceBulkSource`/`FileBulkSource`/`StoredTransferSource`/`SessionBulkLink`), `core/data` sync, `CoordinatorElection` (term and lowest-device-id tiebreak), rooms (`room_path`, `room_token_verification`, `room` notices, `group_key` rekeying), erasure coding and shard manifests byte-identical with TypeScript, threshold signing (`wire-mesh-threshold` and `wire-mesh-threshold-wasm`), and the `Session` runtime (`HandlerRegistry`, semaphore-bounded manage dispatch, `path.trace`, `topology.get`, `version.get`, `ReconnectPolicy` and `dial_with_reconnect`). What remains schema-only or deferred:
 
 - **Exec engine**: `core/exec` (process spawning and PTY handling) decodes, encodes and validates in `wire-mesh-wire`, with no runtime engine. The streams its stdio would travel on have one: `Session::open_stream` asks for a stream and `IncomingManageRequest::streams` serves one.
-- **DNS handle fetching and NAT hole-punching**: `handle-record` verification and wire shapes exist (`HandleClaims`, `HandleRecord`), while live HTTPS fetching of `/.well-known/wire-mesh/<local-part>` and direct-path UDP/ICE hole-punching remain unimplemented (connections traverse `RelayHub` when not direct or discovered locally via `LanDiscovery`).
+- **DNS handle fetching**: `handle-record` verification and wire shapes exist (`HandleClaims`, `HandleRecord`), while live HTTPS fetching of `/.well-known/wire-mesh/<local-part>` remains unimplemented.
+- **NAT traversal of the kernel transport**: `TokioMeshTransport` can exchange UDP candidate probes and nothing uses what they find. Its lanes are TCP and its relay offers carry no traffic, so only sessions have direct paths.
 - **CDDL-to-Rust drift mitigation**: there is no CDDL-to-Rust generator (`cddl.js` emits TypeScript/Zod only), so beyond the frozen vectors, drift is caught by the per-family unit tests derived from the CDDL text (key order, regex tiers over the registry's examples, arity, and unknown-key rejection). `conformance-check` matches the same vectors against the grammar in `conformance/spec`, so a rule changed on one side only fails it.

@@ -171,19 +171,31 @@ pub async fn join_hub(
     registry: HandlerRegistry,
 ) -> Outcome<HubSession> {
     let connection = TcpTransport::new().connect(hub).await?;
+    join_over(connection, relayed(identity, hub), registry).await
+}
+
+/// The options of a session with the relay hub at `hub`.
+pub fn relayed(identity: &Arc<NodeIdentity>, hub: &str) -> SessionOptions {
     let signer = Arc::clone(identity) as Arc<dyn Identity>;
-    let options =
-        gossiping(identity, false)
-            .hub_address(hub)
-            .relayed(move |link: Arc<dyn HubLink>| {
-                let channels = Arc::new(RelayChannels::new(
-                    signer,
-                    RelayClient::hello_sender(Arc::clone(&link)),
-                    Arc::new(MonotonicClock::new()),
-                    RelayOptions::default(),
-                ));
-                Arc::new(RelayClient::new(link, channels))
-            });
+    gossiping(identity, false)
+        .hub_address(hub)
+        .relayed(move |link: Arc<dyn HubLink>| {
+            let channels = Arc::new(RelayChannels::new(
+                signer,
+                RelayClient::hello_sender(Arc::clone(&link)),
+                Arc::new(MonotonicClock::new()),
+                RelayOptions::default(),
+            ));
+            Arc::new(RelayClient::new(link, channels))
+        })
+}
+
+/// [`join_hub`] over an open connection, with the options from [`relayed`].
+pub async fn join_over(
+    connection: Box<dyn Connection>,
+    options: SessionOptions,
+    registry: HandlerRegistry,
+) -> Outcome<HubSession> {
     let (session, events) = Session::accept_with(
         connection,
         ["core/management".to_owned()],

@@ -3,13 +3,13 @@
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity, TcpTransport};
+use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity, StunResponder, TcpTransport};
 use wire_mesh_core::domain::hub_mailbox::{HubMailbox, MailboxLimits};
 use wire_mesh_core::domain::relay_hub::{MailboxRefusal, RelayHub, RelayHubOptions};
 use wire_mesh_core::domain::session::{
     HandlerRegistry, IncomingManageRequest, ManageRequestHandler,
 };
-use wire_mesh_core::ports::{Connection, CoreError, Identity, Transport};
+use wire_mesh_core::ports::{Connection, CoreError, Identity, ListenGuard, Transport};
 use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::management::{ManageOutcome, ManageParams};
 use wire_mesh_wire::value::CborValue;
@@ -21,7 +21,7 @@ use crate::support::{direct_session, ok, refused, shifted, Fields, Outcome, DRIV
 pub const AUDIT_OFFSET: u16 = 1;
 
 /// Every frame the hub received or sent, encoded. The encoding is canonical, so these are the bytes that were on the wire.
-type Seen = Arc<Mutex<Vec<Vec<u8>>>>;
+pub type Seen = Arc<Mutex<Vec<Vec<u8>>>>;
 
 fn record(seen: &Seen, frame: &Frame) {
     seen.lock()
@@ -31,9 +31,10 @@ fn record(seen: &Seen, frame: &Frame) {
 
 type FrameStream = Pin<Box<dyn futures_core::Stream<Item = Frame> + Send>>;
 
-struct Tapped {
-    inner: Box<dyn Connection>,
-    seen: Seen,
+/// A connection that keeps a copy of every frame that crosses it.
+pub struct Tapped {
+    pub inner: Box<dyn Connection>,
+    pub seen: Seen,
 }
 
 struct TappedStream {
@@ -127,8 +128,13 @@ impl ManageRequestHandler for Audit {
     }
 }
 
-/// Serves a hub on `listen` until the process is stopped.
+/// Serves a hub on `listen` until the process is stopped, and answers STUN on the UDP port of the same number.
 pub async fn run(listen: &str) -> Outcome<()> {
+    let address = tokio::net::lookup_host(listen)
+        .await?
+        .next()
+        .ok_or("the address to listen on names no host")?;
+    let reflecting = StunResponder::bind(address).await?;
     let seen = Seen::default();
     let refusals = Arc::new(Mutex::new(Vec::new()));
     let mut options =
@@ -186,6 +192,7 @@ pub async fn run(listen: &str) -> Outcome<()> {
     let reason = tokio::select! {
         reason = relaying.stopped() => reason,
         reason = auditing.stopped() => reason,
+        reason = reflecting.stopped() => reason,
     };
     Err(reason.into())
 }
