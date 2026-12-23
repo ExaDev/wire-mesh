@@ -22,6 +22,7 @@ use wire_mesh_kernel::frame::{
 use wire_mesh_kernel::state::{MAX_STREAMS_FROM_PEER, MAX_STREAMS_PER_PEER, STREAM_BUFFER_BYTES};
 use wire_mesh_wire::identity::DeviceId;
 
+use crate::cluster_rpc::{read_rpc_frame, ClusterRpcNode, ClusterRpcOp, MAX_RPC_FRAME_LEN};
 use crate::patience::Limits;
 use crate::psk_oob::PSK_OOB_WIRE_MAGIC;
 use crate::stream_token::sign_stream_token;
@@ -39,6 +40,7 @@ const SHORT: Limits = Limits {
     dial: Duration::from_secs(3),
     probation: Duration::from_secs(2),
     silence: Duration::from_secs(1),
+    call: Duration::from_secs(3),
 };
 
 fn issuer_key() -> SigningKey {
@@ -133,10 +135,14 @@ async fn stalled<T>(
 
 #[tokio::test(start_paused = true)]
 async fn a_reader_makes_room_for_a_body_as_it_arrives_and_gives_up_when_it_stops() {
-    let header = BinaryFrameHeader::new(Opcode::Gossip, MAX_FRAME_BODY_LEN as u32).to_bytes();
-    let (room, ended) = stalled(header.to_vec(), async |s| read_kernel_frame(s).await).await;
-    assert!(room <= 64 * 1024, "{room} bytes for none received");
-    assert!(ended, "still waiting");
+    let kernel = BinaryFrameHeader::new(Opcode::Gossip, MAX_FRAME_BODY_LEN as u32).to_bytes();
+    let rpc = (MAX_RPC_FRAME_LEN as u32).to_be_bytes();
+    let kernel = stalled(kernel.to_vec(), async |s| read_kernel_frame(s).await).await;
+    let rpc = stalled(rpc.to_vec(), async |s| read_rpc_frame(s).await).await;
+    for (what, (room, ended)) in [("kernel", kernel), ("rpc", rpc)] {
+        assert!(room <= 64 * 1024, "{what}: {room} bytes for none received");
+        assert!(ended, "{what}: still waiting");
+    }
 }
 
 /// Accepts connections and never sends a byte.
@@ -584,4 +590,58 @@ async fn unread_stream_data_is_bounded_and_none_is_lost() {
     sending.await.unwrap();
     assert!(seen.iter().copied().eq(1..=FRAMES), "{seen:?}");
     assert!(most <= STREAM_BUFFER_BYTES, "{most} bytes held");
+}
+
+fn key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+#[tokio::test]
+async fn a_call_to_a_peer_that_does_not_answer_ends_and_delays_no_quorum() {
+    let states: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut nodes = Vec::new();
+    for (seed, state) in (1u8..).zip(&states) {
+        let bind = "127.0.0.1:0".parse().unwrap();
+        nodes.push(
+            ClusterRpcNode::bind_with(
+                state.path(),
+                key(seed),
+                HostId([seed; 32]),
+                (bind, None),
+                None,
+                SHORT,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let [writer, follower] = &nodes[..] else {
+        panic!("two nodes")
+    };
+    let (address, _held) = mute().await;
+    // The silent peer comes first in the order peers are kept.
+    let silent = HostId([0; 32]);
+    writer
+        .register_peer(silent, key(9).verifying_key(), address)
+        .await;
+    writer
+        .register_peer(
+            HostId([2; 32]),
+            follower.verifying_key(),
+            follower.tcp_addr(),
+        )
+        .await;
+    follower
+        .register_peer(HostId([1; 32]), writer.verifying_key(), writer.tcp_addr())
+        .await;
+    tokio::time::timeout(
+        SHORT.dial,
+        writer.append_quorum_entry("key", b"value".to_vec()),
+    )
+    .await
+    .expect("the append waited for the silent peer")
+    .unwrap();
+    let call = writer.call_peer(silent, ClusterRpcOp::PeerPing, Vec::new());
+    let ended = tokio::time::timeout(PATIENCE, call).await;
+    assert!(ended.expect("the call never ended").is_err());
 }

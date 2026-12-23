@@ -26,6 +26,8 @@ pub(crate) struct Limits {
     pub(crate) probation: Duration,
     /// How long a peer may send nothing while it owes an answer.
     pub(crate) silence: Duration,
+    /// How long a cluster peer may take to answer a request.
+    pub(crate) call: Duration,
 }
 
 impl Default for Limits {
@@ -34,6 +36,7 @@ impl Default for Limits {
             dial: Duration::from_secs(10),
             probation: Duration::from_secs(30),
             silence: STALL_LIMIT,
+            call: Duration::from_secs(30),
         }
     }
 }

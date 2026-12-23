@@ -21,6 +21,17 @@ fn make_identity(seed: u8) -> (SigningKey, HostId) {
     (sk, host_id)
 }
 
+/// Waits for `node` to hold the log up to `index`: an append returns once a majority has it.
+async fn reaches(node: &ClusterRpcNode, index: u64) {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while node.wal_commit_index().await != index {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the entry did not reach the node");
+}
+
 #[tokio::test]
 async fn m7_1_multi_daemon_cluster_rpc_handshakes_quorum_wal_and_unix_socket() {
     let dir1 = tempfile::tempdir().unwrap();
@@ -97,8 +108,8 @@ async fn m7_1_multi_daemon_cluster_rpc_handshakes_quorum_wal_and_unix_socket() {
         .await
         .unwrap();
     assert_eq!(e1.index, 1);
-    assert_eq!(n2.wal_commit_index().await, 1);
-    assert_eq!(n3.wal_commit_index().await, 1);
+    reaches(&n2, 1).await;
+    reaches(&n3, 1).await;
 
     // 4. Stop n2 (leaving 2-of-3 quorum alive), append entry 2 on n1.
     n2.shutdown();
@@ -108,7 +119,7 @@ async fn m7_1_multi_daemon_cluster_rpc_handshakes_quorum_wal_and_unix_socket() {
         .await
         .unwrap();
     assert_eq!(e2.index, 2);
-    assert_eq!(n3.wal_commit_index().await, 2);
+    reaches(&n3, 2).await;
 
     // 5. Restart n2 from the same persistent state_dir, verify entry 1 persisted on disk,
     //    then catch up missing entry 2 via QuorumWalSyncReq.
