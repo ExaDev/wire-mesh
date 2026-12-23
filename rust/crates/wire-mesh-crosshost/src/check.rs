@@ -3,7 +3,7 @@
 //! Each check proves the module does its job between the processes, and that it refuses what it must. A module known not to work is still run, and a run fails when one starts to pass, until its entry in [`KNOWN_FAILURES`] is removed. The `streams` check cannot notice that by itself: a session offers nothing to serve a stream from, so whoever adds it registers it in `node.rs` too.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::ToSocketAddrs;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -14,7 +14,7 @@ use fabric_schema::otel::W3cTraceContext;
 use fabric_traits::{MeshTransport, QosClass, TransportEvent};
 use wire_mesh_core::adapters::tls_transport::TlsIdentity;
 use wire_mesh_core::adapters::{
-    MemoryStorage, NodeIdentity, SystemClock, TcpTransport, TlsTransport,
+    AuthenticatedStream, MemoryStorage, NodeIdentity, SystemClock, TcpTransport, TlsTransport,
 };
 use wire_mesh_core::domain::bulk::{
     compute_source_digest, random_transfer_id, BulkConnection, BulkLink, BulkOpenOptions,
@@ -61,25 +61,20 @@ use crate::node::{
 };
 use crate::support::{
     direct_session, drive, drive_command, eventually, hex, join_hub, node_scope, sha256, shifted,
-    Events, HubSession, Outcome, MARKER, QUIET, STEP,
+    tap, Events, Fields, HubSession, Outcome, MARKER, QUIET, STEP,
 };
 
 /// The checks expected to fail, each with the issue that tracks making it pass.
-const KNOWN_FAILURES: [(&str, &str); 4] = [
+const KNOWN_FAILURES: [(&str, &str); 2] = [
     ("streams", "https://github.com/ExaDev/wire-mesh/issues/371"),
     (
         "streams over a relay",
         "https://github.com/ExaDev/wire-mesh/issues/340",
     ),
-    (
-        "kernel stream authentication",
-        "https://github.com/ExaDev/wire-mesh/issues/491",
-    ),
-    (
-        "kernel stream resumption",
-        "https://github.com/ExaDev/wire-mesh/issues/491",
-    ),
 ];
+
+/// The domain the kernel checks open streams in.
+const KERNEL_DOMAIN: &str = "core/data";
 
 struct Context {
     hub: String,
@@ -967,156 +962,242 @@ fn trace() -> W3cTraceContext {
     }
 }
 
-/// A kernel client that calls itself `host`, with a stream open to the node under a capability token signed by nobody.
-async fn kernel_stream(
-    cx: &Context,
-    host: HostId,
-) -> Outcome<(TokioMeshTransport, fabric_traits::StreamHandle)> {
-    let client = TokioMeshTransport::new(host, REGION, [REGION.to_owned()]);
-    let address = shifted(&cx.node, KERNEL_OFFSET)?
+fn kernel_address(cx: &Context) -> Outcome<SocketAddr> {
+    Ok(shifted(&cx.node, KERNEL_OFFSET)?
         .to_socket_addrs()?
         .next()
-        .ok_or("the node's address resolves to nothing")?;
+        .ok_or("the node's address resolves to nothing")?)
+}
+
+/// Asks the node something about its kernel transport.
+async fn kernel_drive(
+    cx: &Context,
+    action: &str,
+    fields: Vec<(&str, CborValue)>,
+) -> Outcome<Fields> {
+    let (session, _events) =
+        tls_session(&cx.identity, &cx.node, cx.node_id, HandlerRegistry::new()).await?;
+    let answer = drive(&session, None, action, fields, None).await?;
+    session.close().await?;
+    Ok(answer)
+}
+
+/// The token the node issues `host` for one kernel stream.
+async fn kernel_token(cx: &Context, host: HostId) -> Outcome<CoseSign1Envelope> {
+    let fields = vec![
+        ("host", bytes(host.0)),
+        ("domain", CborValue::Text(KERNEL_DOMAIN.to_owned())),
+    ];
+    let answer = kernel_drive(cx, "kernel-grant", fields).await?;
+    Ok(minicbor::decode(&answer.bytes("token")?)?)
+}
+
+/// A kernel client with a stream open to the node, reached at `address`.
+async fn kernel_stream(
+    cx: &Context,
+    address: SocketAddr,
+) -> Outcome<(TokioMeshTransport, fabric_traits::StreamHandle)> {
+    let client =
+        TokioMeshTransport::new(TlsIdentity::generate_p256(), REGION, [REGION.to_owned()])?;
     let node = HostId(cx.node_id.0);
     client.register_peer_addr(node, address).await;
-    let unsigned = CoseSign1Envelope {
-        protected_bytes: vec![0xa0],
-        unprotected: BTreeMap::new(),
-        payload: vec![0xa0],
-        signature: vec![0; 64],
-    };
+    let token = kernel_token(cx, client.local_host_id()).await?;
+    let qos = QosClass::P1InteractiveRpc;
     let stream = client
-        .open_stream(
-            node,
-            "core/data",
-            QosClass::P1InteractiveRpc,
-            &unsigned,
-            trace(),
-        )
+        .open_stream(node, KERNEL_DOMAIN, qos, &token, trace())
         .await?;
     Ok((client, stream))
 }
 
-async fn kernel_delivered(cx: &Context, host: HostId, payload: &[u8]) -> Outcome<bool> {
-    let (session, _events) =
-        tls_session(&cx.identity, &cx.node, cx.node_id, HandlerRegistry::new()).await?;
-    let delivered = drive(
-        &session,
-        None,
-        "kernel-received",
-        vec![("host", bytes(host.0)), ("payload", bytes(payload))],
-        None,
-    )
-    .await?
-    .uint("delivered")?;
-    session.close().await?;
-    Ok(delivered == 1)
+/// The host the node says sent `payload` over a kernel stream: `None` when nobody did.
+async fn kernel_sender(cx: &Context, payload: &[u8]) -> Outcome<Option<DeviceId>> {
+    let answer = kernel_drive(cx, "kernel-received", vec![("payload", bytes(payload))]).await?;
+    match answer.uint("delivered")? {
+        0 => Ok(None),
+        _ => Ok(Some(answer.device("host")?)),
+    }
+}
+
+/// Has the node queue `payload` on `stream`, for its peer to collect by resuming it.
+async fn kernel_queue(cx: &Context, stream: [u8; 16], payload: &[u8]) -> Outcome<()> {
+    let fields = vec![
+        ("stream", bytes(stream)),
+        ("seq", CborValue::UInt(1)),
+        ("payload", bytes(payload)),
+    ];
+    // The stream may still be on its way there, and queueing on one that is not open does nothing.
+    eventually("the stream at the node", || async {
+        let opened = kernel_drive(cx, "kernel-opened", vec![("stream", bytes(stream))]).await?;
+        Ok((opened.uint("opened")? == 1).then_some(()))
+    })
+    .await?;
+    kernel_drive(cx, "kernel-queue", fields).await?;
+    Ok(())
 }
 
 async fn kernel_streams(cx: &Context) -> Outcome<String> {
-    let host = HostId(NodeIdentity::generate_ed25519().device_id().0);
     let node = HostId(cx.node_id.0);
-    let (client, stream) = kernel_stream(cx, host).await?;
+    let (tapped, recorded) = tap(kernel_address(cx)?).await?;
+    let (client, stream) = kernel_stream(cx, tapped).await?;
+    let sent = [MARKER, b" ", hex(&random_transfer_id()).as_bytes()].concat();
     client
-        .send_stream_data(stream.stream_id, b"over the wire".to_vec(), true)
+        .send_stream_data(stream.stream_id, sent.clone(), true)
         .await?;
-    eventually("stream data at the node", || async {
-        Ok(kernel_delivered(cx, host, b"over the wire")
-            .await?
-            .then_some(()))
-    })
-    .await?;
+    let sender = eventually("stream data at the node", || kernel_sender(cx, &sent)).await?;
+    ensure(
+        sender.0 == client.local_host_id().0,
+        "the node took stream data for another host's",
+    )?;
 
-    let (session, _events) =
-        tls_session(&cx.identity, &cx.node, cx.node_id, HandlerRegistry::new()).await?;
-    drive(
-        &session,
-        None,
-        "kernel-queue",
-        vec![
-            ("stream", bytes(stream.stream_id)),
-            ("seq", CborValue::UInt(1)),
-            ("payload", bytes(*b"kept while away")),
-        ],
-        None,
-    )
-    .await?;
+    let queued = [MARKER, b" kept while away"].concat();
+    kernel_queue(cx, stream.stream_id, &queued).await?;
     client
         .simulate_nat_drop_lane(node, TrafficLane::Lane1Interactive)
         .await;
-    let mac = client.resume_mac_for(node, stream.stream_id, 0);
+    let mac = client.resume_mac_for(stream.stream_id, 0)?;
     client.resume_stream(stream.stream_id, &mac, 0).await?;
-    let replayed = client.poll_events().await?.iter().any(|event| {
-        matches!(event, TransportEvent::StreamData { payload, .. } if payload == b"kept while away")
-    });
+    let replayed = client.poll_events().await?.iter().any(
+        |event| matches!(event, TransportEvent::StreamData { payload, .. } if *payload == queued),
+    );
     ensure(replayed, "the resumed stream replayed nothing")?;
-    session.close().await?;
-    Ok(
-        "stream data arrives, and a stream resumed on a new connection is given what it missed"
-            .to_owned(),
-    )
+
+    let recorded = recorded.lock().unwrap_or_else(|e| e.into_inner());
+    ensure(
+        recorded.len() > sent.len() + queued.len(),
+        "the tap recorded less than was sent",
+    )?;
+    ensure(
+        !recorded.windows(MARKER.len()).any(|held| held == MARKER),
+        "a tap on the connection read the stream's payload",
+    )?;
+    Ok(format!("stream data arrives, a stream resumed on a new connection is given what it missed, and a tap that recorded {} bytes saw none of the payload", recorded.len()))
+}
+
+/// A peer that proves a key of its own and then writes kernel frames by hand.
+struct RawKernelPeer {
+    id: HostId,
+    connection: AuthenticatedStream,
+}
+
+impl RawKernelPeer {
+    /// Connects, and says in `HELLO` to be `named`, or itself.
+    async fn greet(cx: &Context, named: Option<HostId>) -> Outcome<Self> {
+        let identity = TlsIdentity::generate_p256();
+        let id = HostId(identity.device_id()?.0);
+        let mut connection = TlsTransport::new(identity)
+            .connect_authenticated(kernel_address(cx)?, cx.node_id)
+            .await?;
+        let hello = FramePayload::Hello {
+            version: 1,
+            cipher_suites: Vec::new(),
+            capabilities_bits: 0,
+            node_id: named.unwrap_or(id).0,
+            region: REGION.to_owned(),
+        };
+        write_kernel_frame(&mut connection, &hello).await?;
+        Ok(Self { id, connection })
+    }
+
+    /// Opens a stream with `token` and sends `payload` on it. The node may close the connection at any point, so a failed write is not an error.
+    async fn send(&mut self, token: &CoseSign1Envelope, payload: &[u8]) -> Outcome<()> {
+        let mut stream_id = random_transfer_id();
+        stream_id[..8].copy_from_slice(&self.id.0[..8]);
+        let open = FramePayload::StreamOpen {
+            stream_id,
+            qos_class: 1,
+            domain_id: KERNEL_DOMAIN.to_owned(),
+            cap_cose1_cbor: minicbor::to_vec(token)?,
+            traceparent: None,
+        };
+        let data = FramePayload::StreamData {
+            stream_id,
+            seq: 1,
+            digest: None,
+            payload: payload.to_vec(),
+        };
+        for frame in [open, data] {
+            let _ = write_kernel_frame(&mut self.connection, &frame).await;
+        }
+        Ok(())
+    }
+
+    /// The node's next frame, if it sends one while the connection is held open.
+    async fn answer(&mut self) -> Option<FramePayload> {
+        tokio::time::timeout(QUIET, read_kernel_frame(&mut self.connection))
+            .await
+            .ok()?
+            .ok()
+    }
 }
 
 async fn kernel_authentication(cx: &Context) -> Outcome<String> {
     // The second node's id: this process holds no key for it.
-    let host = HostId(cx.second_id.0);
-    let payload = [MARKER, b" ", hex(&random_transfer_id()).as_bytes()].concat();
-    let sent = async {
-        let (client, stream) = kernel_stream(cx, host).await?;
-        client
-            .send_stream_data(stream.stream_id, payload.clone(), true)
-            .await?;
-        Outcome::Ok(())
-    };
-    if sent.await.is_ok() {
+    let other = HostId(cx.second_id.0);
+    let marked = || [MARKER, b" ", hex(&random_transfer_id()).as_bytes()].concat();
+
+    // The same peer with nothing wrong, so that a refusal below is for the reason given.
+    let payload = marked();
+    let mut peer = RawKernelPeer::greet(cx, None).await?;
+    let token = kernel_token(cx, peer.id).await?;
+    peer.send(&token, &payload).await?;
+    let sender = eventually("a raw peer's stream data", || kernel_sender(cx, &payload)).await?;
+    ensure(sender.0 == peer.id.0, "its data went to another host")?;
+
+    for case in [
+        "another host's id",
+        "a token nobody signed",
+        "another host's token",
+    ] {
+        let payload = marked();
+        let named = (case == "another host's id").then_some(other);
+        let mut peer = RawKernelPeer::greet(cx, named).await?;
+        let mut token = kernel_token(cx, peer.id).await?;
+        match case {
+            "a token nobody signed" => token.signature = vec![0; 64],
+            "another host's token" => token = kernel_token(cx, other).await?,
+            _ => {}
+        }
+        peer.send(&token, &payload).await?;
         tokio::time::sleep(QUIET).await;
         ensure(
-            !kernel_delivered(cx, host, &payload).await?,
-            "the node delivered stream data from a peer that claimed another host's id, under a token nobody signed",
+            kernel_sender(cx, &payload).await?.is_none(),
+            format!("the node delivered stream data from a peer with {case}"),
         )?;
     }
-    Ok("a peer without the key it claims, or without a signed token, opens no stream".to_owned())
+    Ok(
+        "a peer without the key it claims, or without a signed token of its own, opens no stream"
+            .to_owned(),
+    )
 }
 
 async fn kernel_resumption(cx: &Context) -> Outcome<String> {
-    let node = HostId(cx.node_id.0);
-    let owner = HostId(NodeIdentity::generate_ed25519().device_id().0);
-    let (_client, stream) = kernel_stream(cx, owner).await?;
+    let (client, stream) = kernel_stream(cx, kernel_address(cx)?).await?;
     let secret = [MARKER, b" ", hex(&random_transfer_id()).as_bytes()].concat();
-    let (session, _events) =
-        tls_session(&cx.identity, &cx.node, cx.node_id, HandlerRegistry::new()).await?;
-    drive(
-        &session,
-        None,
-        "kernel-queue",
-        vec![
-            ("stream", bytes(stream.stream_id)),
-            ("seq", CborValue::UInt(1)),
-            ("payload", bytes(secret.clone())),
-        ],
-        None,
-    )
-    .await?;
-    session.close().await?;
+    kernel_queue(cx, stream.stream_id, &secret).await?;
 
-    // A third party, on a connection of its own, that knows only the node's id and the stream's.
-    let thief = TokioMeshTransport::new(
-        HostId(NodeIdentity::generate_ed25519().device_id().0),
-        REGION,
-        [REGION.to_owned()],
-    );
-    let mut socket = tokio::net::TcpStream::connect(shifted(&cx.node, KERNEL_OFFSET)?).await?;
+    // A third party on a connection of its own, given even the owner's own resume code.
+    let mut third = RawKernelPeer::greet(cx, None).await?;
     let resume = FramePayload::StreamResume {
         stream_id: stream.stream_id,
-        resume_mac: thief.resume_mac_for(node, stream.stream_id, 0),
+        resume_mac: client.resume_mac_for(stream.stream_id, 0)?,
         ack_seq: 0,
     };
-    write_kernel_frame(&mut socket, &resume).await?;
-    let reply = tokio::time::timeout(QUIET, read_kernel_frame(&mut socket)).await;
+    write_kernel_frame(&mut third.connection, &resume).await?;
+    let answer = third.answer().await;
     ensure(
-        !matches!(&reply, Ok(Ok(FramePayload::StreamData { payload, .. })) if *payload == secret),
-        "the node replayed a stream's data to a third party, whose resume code it had computed from the node's and the stream's public ids",
+        matches!(answer, Some(FramePayload::Close { .. })),
+        format!("a third party's resume was answered with {answer:?}"),
     )?;
+
+    client
+        .simulate_nat_drop_lane(HostId(cx.node_id.0), TrafficLane::Lane1Interactive)
+        .await;
+    let mac = client.resume_mac_for(stream.stream_id, 0)?;
+    client.resume_stream(stream.stream_id, &mac, 0).await?;
+    let replayed = client.poll_events().await?.iter().any(
+        |event| matches!(event, TransportEvent::StreamData { payload, .. } if *payload == secret),
+    );
+    ensure(replayed, "the stream's own peer could not resume it")?;
     Ok("only a stream's own peer can resume it".to_owned())
 }
 

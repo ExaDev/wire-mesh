@@ -23,7 +23,9 @@ fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "e88d8d3c9
 fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "e88d8d3c9f95805e465064389b3cbc48cc26a348" }
 frost-ed25519 = { workspace = true }
 async-trait = { workspace = true }
+ed25519-dalek = { workspace = true }
 futures-core = { workspace = true }
+minicbor = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
 

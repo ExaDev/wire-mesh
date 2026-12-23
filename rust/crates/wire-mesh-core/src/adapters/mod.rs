@@ -31,6 +31,9 @@ pub use system_clock::SystemClock;
 #[cfg(feature = "net")]
 pub use tcp_transport::TcpTransport;
 #[cfg(feature = "tls")]
-pub use tls_transport::{extract_spki_public_key_bytes, TlsIdentity, TlsTransport};
+pub use tls_transport::{
+    extract_spki_public_key_bytes, AuthenticatedAcceptor, AuthenticatedStream, TlsIdentity,
+    TlsTransport,
+};
 #[cfg(feature = "websocket")]
 pub use ws_transport::WsTransport;

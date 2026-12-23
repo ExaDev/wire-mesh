@@ -275,6 +275,51 @@ impl FramePayload {
         }
     }
 
+    /// The peer this frame says it comes from, if it says. A peer may only name itself, so a receiver compares this with the peer its connection authenticated. A signed advert names its peer inside its own encoding and is not covered here.
+    pub fn named_sender(&self) -> Option<&[u8; 32]> {
+        match self {
+            Self::Hello { node_id, .. } => Some(node_id),
+            Self::Relay(RelaySubFrame::Offer { relay_id, .. }) => Some(relay_id),
+            Self::Gossip(GossipSubFrame::Election { candidate_id, .. }) => Some(candidate_id),
+            // These name a third party, not their sender.
+            Self::Relay(
+                RelaySubFrame::Connect { .. }
+                | RelaySubFrame::Data { .. }
+                | RelaySubFrame::Inbound { .. },
+            ) => None,
+            Self::Gossip(
+                GossipSubFrame::Advert { .. }
+                | GossipSubFrame::Revoke { .. }
+                | GossipSubFrame::PunchCandidate { .. },
+            )
+            | Self::Ping { .. }
+            | Self::Pong { .. }
+            | Self::Close { .. }
+            | Self::StreamOpen { .. }
+            | Self::StreamData { .. }
+            | Self::StreamCredit { .. }
+            | Self::StreamResume { .. }
+            | Self::StreamClose { .. } => None,
+        }
+    }
+
+    /// The stream this frame acts on, if it acts on one.
+    pub fn stream_id(&self) -> Option<&[u8; 16]> {
+        match self {
+            Self::StreamOpen { stream_id, .. }
+            | Self::StreamData { stream_id, .. }
+            | Self::StreamCredit { stream_id, .. }
+            | Self::StreamResume { stream_id, .. }
+            | Self::StreamClose { stream_id, .. } => Some(stream_id),
+            Self::Hello { .. }
+            | Self::Ping { .. }
+            | Self::Pong { .. }
+            | Self::Close { .. }
+            | Self::Relay(_)
+            | Self::Gossip(_) => None,
+        }
+    }
+
     /// Encode into complete wire frame `[ver_flags, kind, len_be32, body...]`.
     pub fn encode_frame(&self) -> Result<Vec<u8>, FrameError> {
         let mut body = Vec::new();

@@ -196,6 +196,8 @@ pub struct BufferedFrame {
 
 #[derive(Debug, Clone)]
 pub struct StreamState {
+    /// The other end of the stream, the only peer whose frames may act on it.
+    pub peer: [u8; 32],
     pub stream_id: [u8; 16],
     pub qos_class: u8,
     pub domain_id: String,
@@ -210,7 +212,9 @@ pub enum KernelEvent {
     AdvanceClockMs {
         now_ms: u64,
     },
+    /// Records a stream with `peer`, before any of its frames are handled. An id already in use is refused.
     RegisterStreamSession {
+        peer: [u8; 32],
         stream_id: [u8; 16],
         qos_class: u8,
         domain_id: String,
@@ -224,6 +228,7 @@ pub enum KernelEvent {
     SimulateNatDrop {
         stream_id: [u8; 16],
     },
+    /// A frame from `from_peer`, which must be the identity the connection authenticated and never one the frame states.
     FrameReceived {
         from_peer: [u8; 32],
         frame: FramePayload,
@@ -275,6 +280,11 @@ pub enum KernelAction {
         stream_id: [u8; 16],
         reason: String,
     },
+    /// The frame named a sender other than the peer it came from, and changed nothing.
+    SenderRejected {
+        peer: [u8; 32],
+        reason: String,
+    },
 }
 
 /// Sans-I/O state machine driving all `wire-mesh` protocol transitions cleanly in `#![no_std]`.
@@ -317,14 +327,23 @@ impl MeshKernel {
                 self.directory.purge_expired(self.now_ms);
             }
             KernelEvent::RegisterStreamSession {
+                peer,
                 stream_id,
                 qos_class,
                 domain_id,
                 session_key,
             } => {
+                if self.streams.contains_key(&stream_id) {
+                    actions.push(KernelAction::StreamRejected {
+                        stream_id,
+                        reason: String::from("stream id already in use"),
+                    });
+                    return actions;
+                }
                 self.streams.insert(
                     stream_id,
                     StreamState {
+                        peer,
                         stream_id,
                         qos_class,
                         domain_id,
@@ -349,150 +368,398 @@ impl MeshKernel {
                     st.nat_dropped = true;
                 }
             }
-            KernelEvent::FrameReceived { from_peer, frame } => match frame {
-                FramePayload::Hello { cipher_suites, .. } => {
-                    if let Some(suite) = negotiate_cipher(&self.supported_ciphers, &cipher_suites) {
-                        actions.push(KernelAction::CipherNegotiated {
-                            peer: from_peer,
-                            suite,
+            KernelEvent::FrameReceived { from_peer, frame } => {
+                match self.refusal(&from_peer, &frame) {
+                    Some(refused) => actions.push(refused),
+                    None => self.handle_frame(from_peer, frame, &mut actions),
+                }
+            }
+        }
+        actions
+    }
+
+    /// Why `frame` may not act, when it names a sender other than `from_peer` or a stream that is not `from_peer`'s.
+    fn refusal(&self, from_peer: &[u8; 32], frame: &FramePayload) -> Option<KernelAction> {
+        if frame.named_sender().is_some_and(|named| named != from_peer) {
+            return Some(sender_rejected(*from_peer));
+        }
+        let stream_id = frame.stream_id()?;
+        let own = self
+            .streams
+            .get(stream_id)
+            .is_some_and(|stream| stream.peer == *from_peer);
+        // One answer whether the stream is unknown or another peer's, so it does not say which.
+        (!own).then(|| KernelAction::StreamRejected {
+            stream_id: *stream_id,
+            reason: String::from("no such stream with this peer"),
+        })
+    }
+
+    /// Acts on a frame [`Self::refusal`] let through.
+    fn handle_frame(
+        &mut self,
+        from_peer: [u8; 32],
+        frame: FramePayload,
+        actions: &mut Vec<KernelAction>,
+    ) {
+        match frame {
+            FramePayload::Hello { cipher_suites, .. } => {
+                if let Some(suite) = negotiate_cipher(&self.supported_ciphers, &cipher_suites) {
+                    actions.push(KernelAction::CipherNegotiated {
+                        peer: from_peer,
+                        suite,
+                    });
+                }
+            }
+            FramePayload::Ping { nonce, sent_ms } => {
+                actions.push(KernelAction::SendFrame {
+                    to_peer: from_peer,
+                    frame: FramePayload::Pong {
+                        nonce,
+                        echoed_ms: sent_ms,
+                    },
+                });
+            }
+            FramePayload::Relay(sub) => match sub {
+                RelaySubFrame::Offer {
+                    relay_id, region, ..
+                } => {
+                    if self.relay_hub.register_offer(relay_id, region.clone()) {
+                        actions.push(KernelAction::RelayAccepted { relay_id, region });
+                    } else {
+                        actions.push(KernelAction::RelayRejected {
+                            region,
+                            reason: String::from("relay region denied by residency_allow"),
                         });
                     }
                 }
-                FramePayload::Ping { nonce, sent_ms } => {
-                    actions.push(KernelAction::SendFrame {
-                        to_peer: from_peer,
-                        frame: FramePayload::Pong {
-                            nonce,
-                            echoed_ms: sent_ms,
-                        },
-                    });
+                RelaySubFrame::Connect { region, .. } => {
+                    if !self.relay_hub.check_region(&region) {
+                        actions.push(KernelAction::RelayRejected {
+                            region,
+                            reason: String::from("connect region denied by residency_allow"),
+                        });
+                    }
                 }
-                FramePayload::Relay(sub) => match sub {
-                    RelaySubFrame::Offer {
-                        relay_id, region, ..
-                    } => {
-                        if self.relay_hub.register_offer(relay_id, region.clone()) {
-                            actions.push(KernelAction::RelayAccepted { relay_id, region });
-                        } else {
-                            actions.push(KernelAction::RelayRejected {
-                                region,
-                                reason: String::from("relay region denied by residency_allow"),
-                            });
+                RelaySubFrame::Data { .. } | RelaySubFrame::Inbound { .. } => {}
+            },
+            FramePayload::Gossip(sub) => match sub {
+                GossipSubFrame::Advert { signed_advert_cbor } => {
+                    if let Ok(advert) = minicbor::decode::<PeerAdvert>(&signed_advert_cbor) {
+                        let peer_id = advert.peer_id;
+                        let epoch = advert.epoch;
+                        if peer_id != from_peer {
+                            actions.push(sender_rejected(from_peer));
+                        } else if self.directory.upsert(advert, self.now_ms) {
+                            actions.push(KernelAction::AdvertAccepted { peer_id, epoch });
                         }
                     }
-                    RelaySubFrame::Connect { region, .. } => {
-                        if !self.relay_hub.check_region(&region) {
-                            actions.push(KernelAction::RelayRejected {
-                                region,
-                                reason: String::from("connect region denied by residency_allow"),
-                            });
-                        }
-                    }
-                    RelaySubFrame::Data { .. } | RelaySubFrame::Inbound { .. } => {}
-                },
-                FramePayload::Gossip(sub) => match sub {
-                    GossipSubFrame::Advert { signed_advert_cbor } => {
-                        if let Ok(advert) = minicbor::decode::<PeerAdvert>(&signed_advert_cbor) {
-                            let peer_id = advert.peer_id;
-                            let epoch = advert.epoch;
-                            if self.directory.upsert(advert, self.now_ms) {
-                                actions.push(KernelAction::AdvertAccepted { peer_id, epoch });
-                            }
-                        }
-                    }
-                    GossipSubFrame::Election {
-                        term,
-                        candidate_epoch,
-                        candidate_id,
-                    } => {
-                        if self.election.observe(term, candidate_epoch, candidate_id) {
-                            actions.push(KernelAction::LeaderChanged {
-                                term,
-                                leader: candidate_id,
-                            });
-                        }
-                    }
-                    GossipSubFrame::Revoke { .. } | GossipSubFrame::PunchCandidate { .. } => {}
-                },
-                FramePayload::StreamOpen {
-                    stream_id,
-                    qos_class,
-                    domain_id,
-                    ..
+                }
+                GossipSubFrame::Election {
+                    term,
+                    candidate_epoch,
+                    candidate_id,
                 } => {
-                    actions.push(KernelAction::StreamOpened {
-                        stream_id,
-                        domain_id,
-                        qos_class,
-                    });
+                    if self.election.observe(term, candidate_epoch, candidate_id) {
+                        actions.push(KernelAction::LeaderChanged {
+                            term,
+                            leader: candidate_id,
+                        });
+                    }
                 }
-                FramePayload::StreamData {
+                GossipSubFrame::Revoke { .. } | GossipSubFrame::PunchCandidate { .. } => {}
+            },
+            FramePayload::StreamOpen {
+                stream_id,
+                qos_class,
+                domain_id,
+                ..
+            } => {
+                actions.push(KernelAction::StreamOpened {
+                    stream_id,
+                    domain_id,
+                    qos_class,
+                });
+            }
+            FramePayload::StreamData {
+                stream_id,
+                seq,
+                payload,
+                ..
+            } => {
+                actions.push(KernelAction::DeliverStreamData {
                     stream_id,
                     seq,
                     payload,
-                    ..
-                } => {
-                    actions.push(KernelAction::DeliverStreamData {
-                        stream_id,
-                        seq,
-                        payload,
-                    });
+                });
+            }
+            FramePayload::StreamCredit {
+                stream_id, ack_seq, ..
+            } => {
+                if let Some(st) = self.streams.get_mut(&stream_id) {
+                    st.highest_acked_seq = st.highest_acked_seq.max(ack_seq);
+                    st.unacked_outbound.retain(|f| f.seq > st.highest_acked_seq);
                 }
-                FramePayload::StreamCredit {
-                    stream_id, ack_seq, ..
-                } => {
-                    if let Some(st) = self.streams.get_mut(&stream_id) {
+            }
+            FramePayload::StreamResume {
+                stream_id,
+                resume_mac,
+                ack_seq,
+            } => {
+                if let Some(st) = self.streams.get_mut(&stream_id) {
+                    let expected = compute_resume_mac(&st.session_key, &stream_id, ack_seq);
+                    if ct_eq_32(&resume_mac, &expected) {
+                        st.nat_dropped = false;
                         st.highest_acked_seq = st.highest_acked_seq.max(ack_seq);
                         st.unacked_outbound.retain(|f| f.seq > st.highest_acked_seq);
-                    }
-                }
-                FramePayload::StreamResume {
-                    stream_id,
-                    resume_mac,
-                    ack_seq,
-                } => {
-                    if let Some(st) = self.streams.get_mut(&stream_id) {
-                        let expected = compute_resume_mac(&st.session_key, &stream_id, ack_seq);
-                        if ct_eq_32(&resume_mac, &expected) {
-                            st.nat_dropped = false;
-                            st.highest_acked_seq = st.highest_acked_seq.max(ack_seq);
-                            st.unacked_outbound.retain(|f| f.seq > st.highest_acked_seq);
-                            let to_replay: Vec<BufferedFrame> = st.unacked_outbound.clone();
-                            let count = to_replay.len();
-                            for f in to_replay {
-                                actions.push(KernelAction::SendFrame {
-                                    to_peer: from_peer,
-                                    frame: FramePayload::StreamData {
-                                        stream_id,
-                                        seq: f.seq,
-                                        digest: None,
-                                        payload: f.payload,
-                                    },
-                                });
-                            }
-                            actions.push(KernelAction::StreamResumed {
-                                stream_id,
-                                ack_seq: st.highest_acked_seq,
-                                replayed_frames: count,
-                            });
-                        } else {
-                            actions.push(KernelAction::StreamRejected {
-                                stream_id,
-                                reason: String::from("invalid 1-RTT StreamResume MAC"),
+                        let to_replay: Vec<BufferedFrame> = st.unacked_outbound.clone();
+                        let count = to_replay.len();
+                        for f in to_replay {
+                            actions.push(KernelAction::SendFrame {
+                                to_peer: from_peer,
+                                frame: FramePayload::StreamData {
+                                    stream_id,
+                                    seq: f.seq,
+                                    digest: None,
+                                    payload: f.payload,
+                                },
                             });
                         }
+                        actions.push(KernelAction::StreamResumed {
+                            stream_id,
+                            ack_seq: st.highest_acked_seq,
+                            replayed_frames: count,
+                        });
                     } else {
                         actions.push(KernelAction::StreamRejected {
                             stream_id,
-                            reason: String::from("unknown stream_id on StreamResume"),
+                            reason: String::from("invalid 1-RTT StreamResume MAC"),
                         });
                     }
                 }
-                FramePayload::Pong { .. }
-                | FramePayload::Close { .. }
-                | FramePayload::StreamClose { .. } => {}
-            },
+            }
+            FramePayload::Pong { .. }
+            | FramePayload::Close { .. }
+            | FramePayload::StreamClose { .. } => {}
         }
-        actions
+    }
+}
+
+fn sender_rejected(peer: [u8; 32]) -> KernelAction {
+    KernelAction::SenderRejected {
+        peer,
+        reason: String::from("a peer may only name itself as a frame's sender"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    const LOCAL: [u8; 32] = [1; 32];
+    const OWNER: [u8; 32] = [2; 32];
+    const STRANGER: [u8; 32] = [3; 32];
+    const STREAM: [u8; 16] = [0xaa; 16];
+    const KEY: [u8; 32] = [0x55; 32];
+
+    fn new_kernel() -> MeshKernel {
+        MeshKernel::new(LOCAL, 16, Vec::new())
+    }
+
+    fn receive(
+        kernel: &mut MeshKernel,
+        from_peer: [u8; 32],
+        frame: FramePayload,
+    ) -> Vec<KernelAction> {
+        kernel.handle_event(KernelEvent::FrameReceived { from_peer, frame })
+    }
+
+    fn open_frame() -> FramePayload {
+        FramePayload::StreamOpen {
+            stream_id: STREAM,
+            qos_class: 1,
+            domain_id: String::from("core/data"),
+            cap_cose1_cbor: Vec::new(),
+            traceparent: None,
+        }
+    }
+
+    fn resume_frame() -> FramePayload {
+        FramePayload::StreamResume {
+            stream_id: STREAM,
+            resume_mac: compute_resume_mac(&KEY, &STREAM, 0),
+            ack_seq: 0,
+        }
+    }
+
+    /// A kernel with a stream open to `OWNER` and one frame it has not acknowledged.
+    fn with_open_stream() -> MeshKernel {
+        let mut kernel = new_kernel();
+        kernel.handle_event(KernelEvent::RegisterStreamSession {
+            peer: OWNER,
+            stream_id: STREAM,
+            qos_class: 1,
+            domain_id: String::from("core/data"),
+            session_key: KEY,
+        });
+        let opened = receive(&mut kernel, OWNER, open_frame());
+        assert!(matches!(opened[..], [KernelAction::StreamOpened { .. }]));
+        kernel.handle_event(KernelEvent::QueueOutboundData {
+            stream_id: STREAM,
+            seq: 1,
+            payload: b"queued".to_vec(),
+        });
+        kernel
+    }
+
+    /// Every frame that names a stream.
+    fn stream_frames() -> Vec<FramePayload> {
+        vec![
+            open_frame(),
+            FramePayload::StreamData {
+                stream_id: STREAM,
+                seq: 1,
+                digest: None,
+                payload: b"data".to_vec(),
+            },
+            FramePayload::StreamCredit {
+                stream_id: STREAM,
+                ack_seq: 1,
+                credit_bytes: 0,
+            },
+            resume_frame(),
+            FramePayload::StreamClose {
+                stream_id: STREAM,
+                code: 0,
+            },
+        ]
+    }
+
+    /// Every frame in which a peer states its own id.
+    fn frames_naming(peer: [u8; 32]) -> Vec<FramePayload> {
+        let advert = PeerAdvert {
+            peer_id: peer,
+            epoch: 1,
+            addrs: Vec::new(),
+            residency_regions: Vec::new(),
+            published_at_ms: 0,
+            ttl_ms: 1_000,
+            ext: BTreeMap::new(),
+        };
+        vec![
+            FramePayload::Hello {
+                version: 1,
+                cipher_suites: vec![CipherSuite::X25519MlKem768ChaCha20Poly1305],
+                capabilities_bits: 0,
+                node_id: peer,
+                region: String::from("uk-lon"),
+            },
+            FramePayload::Relay(RelaySubFrame::Offer {
+                relay_id: peer,
+                region: String::from("uk-lon"),
+                ttl_ms: 1_000,
+            }),
+            FramePayload::Gossip(GossipSubFrame::Advert {
+                signed_advert_cbor: minicbor::to_vec(&advert).unwrap(),
+            }),
+            FramePayload::Gossip(GossipSubFrame::Election {
+                term: 1,
+                candidate_epoch: 1,
+                candidate_id: peer,
+            }),
+        ]
+    }
+
+    #[test]
+    fn a_stream_frame_is_refused_from_any_peer_but_the_streams_own() {
+        let mut failures = Vec::new();
+        for frame in stream_frames() {
+            let opcode = frame.opcode();
+            let mut kernel = with_open_stream();
+            let actions = receive(&mut kernel, STRANGER, frame);
+            let refused = matches!(actions[..], [KernelAction::StreamRejected { .. }]);
+            // The owner still finds the stream as it left it.
+            let intact = receive(&mut kernel, OWNER, resume_frame()).contains(
+                &KernelAction::StreamResumed {
+                    stream_id: STREAM,
+                    ack_seq: 0,
+                    replayed_frames: 1,
+                },
+            );
+            if !refused || !intact {
+                failures.push((opcode, refused, intact));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "(frame, refused, intact): {failures:?}"
+        );
+    }
+
+    #[test]
+    fn a_stream_frame_is_accepted_from_the_streams_own_peer() {
+        for frame in stream_frames() {
+            let opcode = frame.opcode();
+            let actions = receive(&mut with_open_stream(), OWNER, frame);
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| matches!(action, KernelAction::StreamRejected { .. })),
+                "{opcode:?}: {actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_frame_for_a_stream_that_is_not_registered_is_refused() {
+        let mut accepted = Vec::new();
+        for frame in stream_frames() {
+            let opcode = frame.opcode();
+            let actions = receive(&mut new_kernel(), OWNER, frame);
+            if !matches!(actions[..], [KernelAction::StreamRejected { .. }]) {
+                accepted.push(opcode);
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    #[test]
+    fn registering_a_stream_id_in_use_is_refused_and_keeps_the_stream() {
+        for peer in [OWNER, STRANGER] {
+            let mut kernel = with_open_stream();
+            let actions = kernel.handle_event(KernelEvent::RegisterStreamSession {
+                peer,
+                stream_id: STREAM,
+                qos_class: 1,
+                domain_id: String::from("core/data"),
+                session_key: [0; 32],
+            });
+            assert!(matches!(actions[..], [KernelAction::StreamRejected { .. }]));
+            let stream = &kernel.streams[&STREAM];
+            assert_eq!((stream.peer, stream.session_key), (OWNER, KEY));
+            assert_eq!(stream.unacked_outbound.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_frame_naming_its_sender_is_refused_from_any_other_peer() {
+        let mut failures = Vec::new();
+        for frame in frames_naming(OWNER) {
+            let name = alloc::format!("{frame:?}");
+            let accepted = receive(&mut new_kernel(), OWNER, frame.clone());
+            assert_eq!(accepted.len(), 1, "{name} from its own peer: {accepted:?}");
+
+            let mut kernel = new_kernel();
+            let actions = receive(&mut kernel, STRANGER, frame);
+            let refused = matches!(actions[..], [KernelAction::SenderRejected { .. }]);
+            let unchanged = kernel.directory.is_empty()
+                && kernel.relay_hub.registered_relays.is_empty()
+                && kernel.election.current_leader.is_none();
+            if !unchanged || !refused {
+                failures.push(name);
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

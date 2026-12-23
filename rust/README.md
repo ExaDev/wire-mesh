@@ -34,7 +34,7 @@ crates/
                                state machine with no I/O, pinned by conformance/kernel-vectors.json.
                                Not interoperable with the CBOR protocol above.
   wire-mesh-domains/           Domain multiplexing for kernel streams.
-  wire-mesh-tokio/             The kernel format over Tokio TCP, with cluster RPC.
+  wire-mesh-tokio/             The kernel format over mutual TLS on Tokio TCP, with cluster RPC.
   wire-mesh-crosshost/         The cross-host binary: runs every module between separate machines and
                                reports which work (see Checking across machines).
   wire-mesh-bindings/          The C ABI of the kernel's frame header.
@@ -62,7 +62,7 @@ The root `justfile` already dispatches the workspace checks (`just build`, `just
 
 ## Checking across machines
 
-`cross-host` runs identity, tokens and delegation, revocation, gossip, data sync, the hub mailbox, the relay, the secure channel, bulk transfer, streams and threshold signing between separate processes, each with the cases it must refuse. CI runs it on one machine, which cannot show what a network does. To run it across machines, start a hub and two nodes, each on an address the others can reach, then the check:
+`cross-host` runs identity, tokens and delegation, revocation, gossip, data sync, the hub mailbox, the relay, the secure channel, bulk transfer, streams, the kernel transport and threshold signing between separate processes, each with the cases it must refuse. CI runs it on one machine, which cannot show what a network does. To run it across machines, start a hub and two nodes, each on an address the others can reach, then the check:
 
 ```
 cross-host hub 192.0.2.1:7000
@@ -72,6 +72,12 @@ cross-host check 192.0.2.1:7000 192.0.2.2:7000 192.0.2.3:7000
 ```
 
 A hub also listens on the next port and a node on the next two. They answer anyone who connects, so run them on a network you trust and stop them afterwards. A module known not to work is printed as `KNOWN` with the issue tracking it. The run fails when one starts to work, except for `streams`, which has nothing to serve one from until a session does. On macOS, keep the shell that started a hub or a node open: a process left behind by a closed `ssh` session can lose its connections.
+
+## The kernel transport
+
+`TokioMeshTransport` runs the kernel's frames over TLS 1.3 with a certificate at both ends. A host's id is the device-id of its certificate's key, and every frame is attributed to the host the handshake authenticated: one that names another sender, or another host's stream, ends the connection.
+
+A host opens a stream by presenting a capability token (`sign_stream_token`) that an issuer the receiver was told to trust (`trust_issuer`) signed for that host, with the stream's domain as its audience. A receiver that trusts nobody admits no streams. A token opens one stream, and `STREAM_OPEN` carries one token, so a delegated token cannot be presented. A stream's resume key is exported from the TLS connection it was opened on.
 
 ## Publishing
 

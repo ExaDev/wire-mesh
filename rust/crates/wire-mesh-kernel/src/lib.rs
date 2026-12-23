@@ -349,7 +349,7 @@ mod tests {
 
         // Residency allow enforcement on RELAY Offer.
         let ok_relay = kernel.handle_event(KernelEvent::FrameReceived {
-            from_peer: [2u8; 32],
+            from_peer: [9u8; 32],
             frame: FramePayload::Relay(RelaySubFrame::Offer {
                 relay_id: [9u8; 32],
                 region: String::from("uk-lon"),
@@ -359,7 +359,7 @@ mod tests {
         assert!(matches!(ok_relay[0], KernelAction::RelayAccepted { .. }));
 
         let bad_relay = kernel.handle_event(KernelEvent::FrameReceived {
-            from_peer: [3u8; 32],
+            from_peer: [10u8; 32],
             frame: FramePayload::Relay(RelaySubFrame::Offer {
                 relay_id: [10u8; 32],
                 region: String::from("disallowed-region"),
@@ -389,6 +389,7 @@ mod tests {
         let stream_id = [0xaa; 16];
         let key = [0x55; 32];
         kernel.handle_event(KernelEvent::RegisterStreamSession {
+            peer: [5u8; 32],
             stream_id,
             qos_class: 1,
             domain_id: String::from("fabric/exec-vm"),

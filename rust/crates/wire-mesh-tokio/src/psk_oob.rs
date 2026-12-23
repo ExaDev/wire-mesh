@@ -150,7 +150,7 @@ impl PskOobDriver {
                     psk_material,
                 } => {
                     let sender = HostId(peer_id);
-                    if sender == HostId([0u8; 32]) && from_id != HostId([0u8; 32]) {
+                    if sender != from_id {
                         continue;
                     }
                     self.sessions.insert(
@@ -180,6 +180,9 @@ impl PskOobDriver {
                     psk_epoch,
                 } => {
                     let sender = HostId(peer_id);
+                    if sender != from_id {
+                        continue;
+                    }
                     if let Some(st) = self.sessions.get_mut(&sender) {
                         if st.boot_nonce == boot_nonce && st.pending_epoch == Some(psk_epoch) {
                             st.current_epoch = psk_epoch;
@@ -250,32 +253,30 @@ impl PskOobDriver {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::time::Duration;
 
-    use fabric_schema::cose::CoseSign1Envelope;
+    use ed25519_dalek::SigningKey;
     use fabric_schema::otel::W3cTraceContext;
     use fabric_traits::{MeshTransport, QosClass, TransportEvent};
+    use wire_mesh_core::adapters::{SystemClock, TlsIdentity};
+    use wire_mesh_core::ports::Clock;
     use wire_mesh_domains::DOMAIN_CORE_DATA;
 
     use super::*;
-
-    fn dummy_cap_token() -> CoseSign1Envelope {
-        CoseSign1Envelope {
-            protected_bytes: vec![0xa0],
-            unprotected: BTreeMap::new(),
-            payload: vec![0xa0],
-            signature: vec![0u8; 64],
-        }
-    }
+    use crate::stream_token::sign_stream_token;
 
     #[tokio::test]
     async fn live_tcp_oob_psk_rotation_refuses_wg_and_recovers_1rtt_stream_resume() {
-        let id_a = HostId([0x10; 32]);
-        let id_b = HostId([0x20; 32]);
-
-        let t_a = TokioMeshTransport::new(id_a, "uk-lon", vec!["uk-lon".into()]);
-        let t_b = TokioMeshTransport::new(id_b, "uk-lon", vec!["uk-lon".into()]);
+        let mut hosts = [TlsIdentity::generate_p256(), TlsIdentity::generate_p256()]
+            .map(|id| TokioMeshTransport::new(id, "uk-lon", vec!["uk-lon".into()]).unwrap());
+        // Only the smaller id may propose.
+        hosts.sort_by_key(TokioMeshTransport::local_host_id);
+        let [t_a, t_b] = hosts;
+        let (id_a, id_b) = (t_a.local_host_id(), t_b.local_host_id());
+        let issuer = HostId([0x77; 32]);
+        let issuer_key = SigningKey::from_bytes(&[0x42; 32]);
+        t_b.trust_issuer(issuer, issuer_key.verifying_key())
+            .unwrap();
 
         let addr_a = t_a
             .bind_and_serve("127.0.0.1:0".parse().unwrap())
@@ -348,7 +349,8 @@ mod tests {
             tracestate: None,
             baggage: Vec::new(),
         };
-        let cap = dummy_cap_token();
+        let expires = SystemClock.now_unix_ms() + 3_600_000;
+        let cap = sign_stream_token(issuer, &issuer_key, id_a, DOMAIN_CORE_DATA, expires).unwrap();
         let stream = t_a
             .open_stream(
                 id_b,
@@ -368,7 +370,7 @@ mod tests {
 
         t_a.simulate_nat_drop_lane(id_b, crate::TrafficLane::Lane1Interactive)
             .await;
-        let mac = t_b.resume_mac_for(id_b, stream.stream_id, 1);
+        let mac = t_a.resume_mac_for(stream.stream_id, 1).unwrap();
         t_a.resume_stream(stream.stream_id, &mac, 1).await.unwrap();
 
         let events = t_a.poll_events().await.unwrap();
