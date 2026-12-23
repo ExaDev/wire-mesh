@@ -1,0 +1,25 @@
+[package]
+name = "wire-mesh-hub-deploy"
+description = "Rolls out a version of the hosted hub in stages, and checks a running hub as a client sees it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+
+[[bin]]
+name = "hub-deploy"
+path = "src/main.rs"
+
+[dependencies]
+wire-mesh-wire = { path = "../wire-mesh-wire" }
+wire-mesh-core = { path = "../wire-mesh-core", features = ["websocket"] }
+clap = { workspace = true }
+futures-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

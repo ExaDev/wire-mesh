@@ -1,0 +1,295 @@
+//! Core's [`RelayHub`] over sockets that outlive the object serving them.
+//!
+//! The runtime discards an idle Durable Object while its sockets stay open, and builds a new one when the next message arrives. Neither client sees that happen, so neither would know to pair again. Each connection's relay state is therefore kept on its own socket as it changes, and a new hub is built from the sockets it inherits before it handles anything.
+//!
+//! Everything is written against [`HubSocket`], the few things the hub does to a socket, so the tests drive the same code with sockets of their own.
+
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+
+use futures_core::Stream;
+use wire_mesh_core::domain::{
+    HubConnection, HubMailbox, RelayConnectionRestore, RelayHub, RelayHubOptions,
+};
+use wire_mesh_core::ports::{Connection, CoreError};
+use wire_mesh_wire::value::CborValue;
+use wire_mesh_wire::{decode_message, encode_frame, Frame, MessageFault};
+
+use crate::advert_policy::public_hub_advert_policy;
+use crate::attachment::{state_from_value, state_to_value};
+use crate::verifier::Verifier;
+
+/// RFC 6455 close codes.
+const CLOSE_NORMAL: u16 = 1000;
+const CLOSE_PROTOCOL_ERROR: u16 = 1002;
+const CLOSE_SERVICE_RESTART: u16 = 1012;
+
+/// The number the host knows a socket by, unique for the life of one hub.
+pub type SocketId = u32;
+
+/// What the hub does to one server socket.
+pub trait HubSocket: Send + Sync + 'static {
+    /// Sends one binary message.
+    ///
+    /// # Errors
+    ///
+    /// When the socket is no longer open.
+    fn send(&self, message: &[u8]) -> Result<(), CoreError>;
+
+    /// Closes the socket.
+    ///
+    /// # Errors
+    ///
+    /// When the socket cannot be closed, having closed already.
+    fn close(&self, code: u16, reason: &str) -> Result<(), CoreError>;
+
+    /// Keeps `state` on the socket for the next hub to find, or nothing.
+    ///
+    /// # Errors
+    ///
+    /// When the runtime refuses it, as it does a state over its size limit.
+    fn keep(&self, state: Option<&CborValue>) -> Result<(), CoreError>;
+
+    /// What [`HubSocket::keep`] last kept, whichever hub called it.
+    fn kept(&self) -> Kept;
+}
+
+/// What a socket was found to keep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kept {
+    /// Nothing: its client has yet to say which device it is.
+    Nothing,
+    Value(CborValue),
+    /// Something no hub this one knows of kept.
+    Unreadable,
+}
+
+/// One message as the runtime delivers it.
+#[derive(Debug, Clone, Copy)]
+pub enum Message<'a> {
+    Binary(&'a [u8]),
+    /// A text message, whose content is never read: frames are binary.
+    Text,
+}
+
+/// Takes one line for the host's log.
+pub type Report = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The sending half of a connection. The receiving half is [`HibernatingHub::message`], which the runtime drives.
+struct SocketConnection<S>(Arc<S>);
+
+#[async_trait::async_trait]
+impl<S: HubSocket> Connection for SocketConnection<S> {
+    async fn send(&self, frame: Frame) -> Result<(), CoreError> {
+        self.0.send(&encode_frame(&frame))
+    }
+
+    fn receive(&mut self) -> Result<Pin<Box<dyn Stream<Item = Frame> + Send>>, CoreError> {
+        Err(CoreError::Transport(
+            "the runtime delivers this connection's messages".to_owned(),
+        ))
+    }
+
+    async fn close(&mut self) -> Result<(), CoreError> {
+        self.0.close(CLOSE_NORMAL, "hub closing connection")
+    }
+}
+
+struct Held<S> {
+    socket: Arc<S>,
+    connection: HubConnection,
+    /// Held while a frame of this socket is handled. Waiters are served in the order they came, so frames are handled in the order they arrived even when one of them waits on storage.
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl<S> Clone for Held<S> {
+    fn clone(&self) -> Self {
+        Self {
+            socket: Arc::clone(&self.socket),
+            connection: self.connection.clone(),
+            turn: Arc::clone(&self.turn),
+        }
+    }
+}
+
+/// The sockets this hub holds, by their own number and by their connection's.
+struct Sockets<S> {
+    held: HashMap<SocketId, Held<S>>,
+    by_connection: HashMap<u64, Arc<S>>,
+}
+
+type Shared<S> = Arc<Mutex<Sockets<S>>>;
+
+fn lock<S>(sockets: &Mutex<Sockets<S>>) -> MutexGuard<'_, Sockets<S>> {
+    sockets.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The relay hub as a Durable Object's socket events drive it.
+pub struct HibernatingHub<S> {
+    hub: Arc<RelayHub>,
+    sockets: Shared<S>,
+    report: Report,
+}
+
+impl<S: HubSocket> HibernatingHub<S> {
+    /// Builds the hub over `survivors`, every socket the runtime still holds, with `mailbox` as the store of other devices' logs.
+    ///
+    /// All the survivors are registered before any pairing is restored, because a pairing names its peer by device, and the peer is another survivor. A survivor whose state cannot be read is closed: its client believes itself paired and would wait for ever, where a closed one connects again.
+    #[must_use]
+    pub fn new(survivors: Vec<(SocketId, S)>, mailbox: HubMailbox, report: Report) -> Self {
+        let sockets: Shared<S> = Arc::new(Mutex::new(Sockets {
+            held: HashMap::new(),
+            by_connection: HashMap::new(),
+        }));
+        let hub = Arc::new_cyclic(|hub: &Weak<RelayHub>| {
+            let mut options = RelayHubOptions::new(Arc::new(Verifier::new()));
+            options.extension_policy = Some(public_hub_advert_policy());
+            options.mailbox = Some(mailbox);
+            let refused = Arc::clone(&report);
+            options.on_advert_refused = Some(Arc::new(move |refusal| {
+                refused(&format!(
+                    "refused an advert carrying the extension \"{}\"",
+                    refusal.key
+                ));
+            }));
+            let refused = Arc::clone(&report);
+            options.on_mailbox_refused = Some(Arc::new(move |refusal| {
+                refused(&format!(
+                    "refused a data frame: {}",
+                    refusal.reason.as_str()
+                ));
+            }));
+            let (hub, held, refused) =
+                (Weak::clone(hub), Arc::clone(&sockets), Arc::clone(&report));
+            options.on_connection_state_changed = Some(Arc::new(move |connection| {
+                if let Some(hub) = hub.upgrade() {
+                    keep_state(&hub, &held, &refused, connection);
+                }
+            }));
+            RelayHub::new(options)
+        });
+        let this = Self {
+            hub,
+            sockets,
+            report,
+        };
+        let mut restored = Vec::new();
+        for (id, socket) in survivors {
+            let state = match socket.kept() {
+                Kept::Nothing => None,
+                Kept::Value(value) => Some(state_from_value(&value)),
+                Kept::Unreadable => Some(None),
+            };
+            match state {
+                None => {
+                    this.accept(id, socket);
+                }
+                Some(Some(state)) => restored.push(RelayConnectionRestore {
+                    connection: this.accept(id, socket),
+                    state,
+                }),
+                Some(None) => {
+                    (this.report)("closed a connection whose state could not be read");
+                    if let Err(error) = socket.close(CLOSE_SERVICE_RESTART, "hub restarted") {
+                        (this.report)(&error.to_string());
+                    }
+                }
+            }
+        }
+        this.hub.restore_connections(&restored);
+        this
+    }
+
+    /// Takes on a socket the runtime has just accepted, under a number no other socket of this hub has had.
+    pub fn accept(&self, id: SocketId, socket: S) -> HubConnection {
+        let socket = Arc::new(socket);
+        let connection = self
+            .hub
+            .register_connection(Arc::new(SocketConnection(Arc::clone(&socket))));
+        let mut sockets = lock(&self.sockets);
+        sockets
+            .by_connection
+            .insert(connection.id(), Arc::clone(&socket));
+        sockets.held.insert(
+            id,
+            Held {
+                socket,
+                connection: connection.clone(),
+                turn: Arc::default(),
+            },
+        );
+        connection
+    }
+
+    /// Handles one message from a socket, after every earlier one from it.
+    ///
+    /// Bytes that are not canonical CBOR, or a text message, close the socket. A frame outside the schema is dropped, since a newer peer may send one. A message for a socket this hub has forgotten is ignored, as is one still waiting its turn when the socket is forgotten.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure of the mailbox.
+    pub async fn message(&self, id: SocketId, message: Message<'_>) -> Result<(), CoreError> {
+        let Some(held) = lock(&self.sockets).held.get(&id).cloned() else {
+            return Ok(());
+        };
+        let decoded = match message {
+            Message::Text => None,
+            Message::Binary(bytes) => match decode_message(bytes) {
+                Ok(frame) => Some(frame),
+                Err(MessageFault::NotInSchema(_)) => return Ok(()),
+                Err(MessageFault::Undecodable(_)) => None,
+            },
+        };
+        let Some(frame) = decoded else {
+            if let Err(error) = held.socket.close(CLOSE_PROTOCOL_ERROR, "protocol error") {
+                (self.report)(&error.to_string());
+            }
+            self.forget(id);
+            return Ok(());
+        };
+        let _turn = held.turn.lock().await;
+        if !lock(&self.sockets).held.contains_key(&id) {
+            return Ok(());
+        }
+        self.hub.on_frame(&held.connection, &frame).await
+    }
+
+    /// Drops everything about a socket that has closed or failed.
+    pub fn forget(&self, id: SocketId) {
+        let forgotten = {
+            let mut sockets = lock(&self.sockets);
+            let forgotten = sockets.held.remove(&id);
+            if let Some(held) = &forgotten {
+                sockets.by_connection.remove(&held.connection.id());
+            }
+            forgotten
+        };
+        if let Some(held) = forgotten {
+            self.hub.on_disconnect(&held.connection);
+        }
+    }
+}
+
+/// Keeps on its socket what the hub now knows about `connection`. A connection whose socket has closed has nowhere to keep it and no need to.
+fn keep_state<S: HubSocket>(
+    hub: &RelayHub,
+    sockets: &Mutex<Sockets<S>>,
+    report: &Report,
+    connection: &HubConnection,
+) {
+    let Some(socket) = lock(sockets).by_connection.get(&connection.id()).cloned() else {
+        return;
+    };
+    let state = hub
+        .export_connection(connection)
+        .as_ref()
+        .map(state_to_value);
+    // The connection works until the object is evicted, after which its device has to gossip again, so it is served and the loss is reported.
+    if let Err(error) = socket.keep(state.as_ref()) {
+        report(&format!("a connection's state was not kept: {error}"));
+    }
+}
+
+#[cfg(test)]
+mod tests;

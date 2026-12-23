@@ -96,7 +96,9 @@ Two wire formats live in the workspace. The specification describes the CBOR pro
 
 The Rust workspace is described in [`rust/README.md`](rust/README.md). The unified `wire-mesh` facade crate re-exports `wire-mesh-wire` (the grammar as hand-written types over a canonical, strict CBOR codec), `wire-mesh-core` (the ports, the domain logic and the adapters) and optionally `wire-mesh-threshold`.
 
-The TypeScript implementation (the npm packages `wire-mesh-core`, `wire-mesh-browser` and `wire-mesh`, a browser console and a Cloudflare Worker hub) was removed when the workspace became Rust only. Its source is at [`wire-mesh@3.6.37`](https://github.com/ExaDev/wire-mesh/tree/wire-mesh%403.6.37/ts), the last release that carried it.
+The hub at `mesh.exadev.io` is built from it too (see [The hosted hub](rust/README.md#the-hosted-hub)).
+
+The TypeScript implementation (the npm packages `wire-mesh-core`, `wire-mesh-browser` and `wire-mesh`, and a browser console the hosted hub still serves) was removed when the workspace became Rust only. Its source is at [`wire-mesh@3.6.37`](https://github.com/ExaDev/wire-mesh/tree/wire-mesh%403.6.37/ts), the last release that carried it.
 
 Two projects share the protocol:
 

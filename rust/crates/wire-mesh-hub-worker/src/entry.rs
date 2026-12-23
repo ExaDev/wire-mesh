@@ -1,0 +1,239 @@
+//! The Worker: routes a request to the hub's Durable Object, a health answer or the console's static files, and hands the object's socket events to the [`HibernatingHub`].
+//!
+//! The hub is one named object because a plain Worker's request ends when its response is sent, while an object lives as long as the sockets it accepted. The sockets are accepted for hibernation, so the runtime delivers each message as a call, and may discard the object between calls while the sockets stay open.
+
+use std::cell::Cell;
+use std::sync::Arc;
+
+use serde::Serialize;
+use wire_mesh_core::domain::HubMailbox;
+use wire_mesh_core::ports::CoreError;
+use wire_mesh_wire::value::CborValue;
+use worker::js_sys::Map;
+use worker::wasm_bindgen::JsValue;
+use worker::worker_sys::ext::WebSocketExt;
+use worker::{
+    console_error, console_warn, durable_object, event, Context, DurableObject, Env, Error,
+    Request, Response, Result, State, WebSocket, WebSocketIncomingMessage, WebSocketPair,
+    WorkerVersionMetadata,
+};
+
+use crate::durable_storage::DurableStorage;
+use crate::hibernating_hub::{HibernatingHub, HubSocket, Kept, Message, SocketId};
+use crate::js_value::{from_js, to_js};
+use crate::mailbox_limits::MAILBOX_LIMITS;
+
+/// The binding of the hub's Durable Object, and the name of the one object behind it. Its stored logs are found by this name.
+const HUB_BINDING: &str = "HUB";
+const HUB_NAME: &str = "relay-hub";
+
+/// Where the Worker itself answers for its health, and where the hub's object does. The two differ while a rollout moves the object to a new version.
+const HEALTH_PATH: &str = "/health";
+const HUB_HEALTH_PATH: &str = "/health/hub";
+
+#[derive(Serialize)]
+struct Health {
+    ok: bool,
+    node: &'static str,
+    roles: [&'static str; 2],
+    /// The id of the Worker version that answered.
+    version: String,
+}
+
+fn health(env: &Env) -> Result<Response> {
+    Response::from_json(&Health {
+        ok: true,
+        node: "wire-mesh-cloudflare-hub",
+        roles: ["relay", "announcer"],
+        version: env
+            .get_binding::<WorkerVersionMetadata>("CF_VERSION_METADATA")?
+            .id(),
+    })
+}
+
+fn is_upgrade(request: &Request) -> Result<bool> {
+    Ok(request.headers().get("Upgrade")?.as_deref() == Some("websocket"))
+}
+
+#[event(fetch)]
+async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response> {
+    if is_upgrade(&request)? || request.path() == HUB_HEALTH_PATH {
+        return env
+            .durable_object(HUB_BINDING)?
+            .get_by_name(HUB_NAME)?
+            .fetch_with_request(request)
+            .await;
+    }
+    if request.path() == HEALTH_PATH {
+        return health(&env);
+    }
+    env.assets("ASSETS")?.fetch_request(request).await
+}
+
+struct ServerSocket(WebSocket);
+
+fn failed(operation: &str, error: &Error) -> CoreError {
+    CoreError::Transport(format!("socket {operation} failed: {error}"))
+}
+
+impl HubSocket for ServerSocket {
+    fn send(&self, message: &[u8]) -> std::result::Result<(), CoreError> {
+        self.0
+            .send_with_bytes(message)
+            .map_err(|e| failed("send", &e))
+    }
+
+    fn close(&self, code: u16, reason: &str) -> std::result::Result<(), CoreError> {
+        self.0
+            .close(Some(code), Some(reason))
+            .map_err(|e| failed("close", &e))
+    }
+
+    fn keep(&self, state: Option<&CborValue>) -> std::result::Result<(), CoreError> {
+        state
+            .map_or(Ok(JsValue::NULL), to_js)
+            .and_then(|value| self.runtime_socket().serialize_attachment(value))
+            .map_err(|e| failed("attachment", &Error::from(e)))
+    }
+
+    fn kept(&self) -> Kept {
+        match self.runtime_socket().deserialize_attachment() {
+            Ok(value) if value.is_null() || value.is_undefined() => Kept::Nothing,
+            Ok(value) => from_js(&value).map_or(Kept::Unreadable, Kept::Value),
+            Err(_) => Kept::Unreadable,
+        }
+    }
+}
+
+impl ServerSocket {
+    fn runtime_socket(&self) -> &worker::web_sys::WebSocket {
+        self.0.as_ref()
+    }
+}
+
+/// Numbers the runtime's socket objects. The runtime hands the same object to every event of one socket for as long as this Durable Object lives, and a JavaScript map finds it by identity.
+struct SocketIds {
+    ids: Map,
+    next: Cell<SocketId>,
+}
+
+impl SocketIds {
+    fn new() -> Self {
+        Self {
+            ids: Map::new(),
+            next: Cell::new(0),
+        }
+    }
+
+    fn key(socket: &WebSocket) -> &JsValue {
+        AsRef::<worker::web_sys::WebSocket>::as_ref(socket).as_ref()
+    }
+
+    fn assign(&self, socket: &WebSocket) -> SocketId {
+        let id = self.next.get();
+        self.next.set(id + 1);
+        self.ids.set(Self::key(socket), &JsValue::from(id));
+        id
+    }
+
+    fn get(&self, socket: &WebSocket) -> Option<SocketId> {
+        let id = self.ids.get(Self::key(socket)).as_f64()?;
+        // Every number in the map was a SocketId.
+        Some(id as SocketId)
+    }
+
+    fn release(&self, socket: &WebSocket) -> Option<SocketId> {
+        let id = self.get(socket);
+        self.ids.delete(Self::key(socket));
+        id
+    }
+}
+
+/// The hub's Durable Object. Its class name is the one its stored logs belong to.
+#[durable_object(websocket)]
+pub struct RelayHubDurableObject {
+    state: State,
+    env: Env,
+    ids: SocketIds,
+    hub: HibernatingHub<ServerSocket>,
+}
+
+impl DurableObject for RelayHubDurableObject {
+    fn new(state: State, env: Env) -> Self {
+        let ids = SocketIds::new();
+        let survivors = state
+            .get_websockets()
+            .into_iter()
+            .map(|socket| (ids.assign(&socket), ServerSocket(socket)))
+            .collect();
+        let mailbox = HubMailbox::new(
+            Arc::new(DurableStorage::new(state.storage())),
+            MAILBOX_LIMITS,
+        );
+        let hub = HibernatingHub::new(
+            survivors,
+            mailbox,
+            Arc::new(|line: &str| console_warn!("{line}")),
+        );
+        Self {
+            state,
+            env,
+            ids,
+            hub,
+        }
+    }
+
+    async fn fetch(&self, request: Request) -> Result<Response> {
+        if !is_upgrade(&request)? {
+            return health(&self.env);
+        }
+        let WebSocketPair { client, server } = WebSocketPair::new()?;
+        self.state.accept_web_socket(&server);
+        self.hub
+            .accept(self.ids.assign(&server), ServerSocket(server));
+        Response::from_websocket(client)
+    }
+
+    async fn websocket_message(
+        &self,
+        socket: WebSocket,
+        message: WebSocketIncomingMessage,
+    ) -> Result<()> {
+        // A message can still arrive for a socket this object has closed.
+        let Some(id) = self.ids.get(&socket) else {
+            return Ok(());
+        };
+        let message = match &message {
+            WebSocketIncomingMessage::Binary(bytes) => Message::Binary(bytes),
+            WebSocketIncomingMessage::String(_) => Message::Text,
+        };
+        self.hub.message(id, message).await.map_err(|error| {
+            console_error!("{error}");
+            Error::from(error.to_string())
+        })
+    }
+
+    async fn websocket_close(
+        &self,
+        socket: WebSocket,
+        _code: usize,
+        _reason: String,
+        _was_clean: bool,
+    ) -> Result<()> {
+        self.forget(&socket);
+        Ok(())
+    }
+
+    async fn websocket_error(&self, socket: WebSocket, _error: Error) -> Result<()> {
+        self.forget(&socket);
+        Ok(())
+    }
+}
+
+impl RelayHubDurableObject {
+    fn forget(&self, socket: &WebSocket) {
+        if let Some(id) = self.ids.release(socket) {
+            self.hub.forget(id);
+        }
+    }
+}

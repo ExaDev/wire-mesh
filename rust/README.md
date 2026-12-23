@@ -37,6 +37,10 @@ crates/
   wire-mesh-tokio/             The kernel format over mutual TLS on Tokio TCP, with cluster RPC.
   wire-mesh-crosshost/         The cross-host binary: runs every module between separate machines and
                                reports which work (see Checking across machines).
+  wire-mesh-hub-worker/        The hosted relay hub as a Cloudflare Worker: RelayHub and HubMailbox over
+                               the hibernating WebSockets and storage of one Durable Object.
+  wire-mesh-hub-deploy/        The hub-deploy binary: rolls a hub version out in stages and checks a
+                               running hub as a client sees it (see The hosted hub).
   wire-mesh-bindings/          The C ABI of the kernel's frame header.
   xtask/                       Repository tasks: kernel vectors, SDK emission and the source guards.
 ```
@@ -78,6 +82,24 @@ A hub also listens on the next port and a node on the next two. They answer anyo
 `TokioMeshTransport` runs the kernel's frames over TLS 1.3 with a certificate at both ends. A host's id is the device-id of its certificate's key, and every frame is attributed to the host the handshake authenticated: one that names another sender, or another host's stream, ends the connection.
 
 A host opens a stream by presenting a capability token (`sign_stream_token`) that an issuer the receiver was told to trust (`trust_issuer`) signed for that host, with the stream's domain as its audience. A receiver that trusts nobody admits no streams. A token opens one stream, and `STREAM_OPEN` carries one token, so a delegated token cannot be presented. A stream's resume key is exported from the TLS connection it was opened on.
+
+## The hosted hub
+
+`wire-mesh-hub-worker` is the hub at `mesh.exadev.io`: `RelayHub` and `HubMailbox` as a Cloudflare Worker with one Durable Object, serving the web console on the same origin. Anyone can connect to it and read its directory, so it carries only the advert extensions in `src/advert_policy.rs`, each in an exact shape, and its mailbox is bounded by `src/mailbox_limits.rs`. An application that must keep a name or a room private keeps it out of its advert.
+
+The runtime discards the object when it is idle and keeps its sockets open, so each connection's relay state is kept on its own socket and a pairing outlives the object. That holds across a deployment too, so every version must read what the others keep there (`src/attachment.rs`). Stored logs belong to the Durable Object class and object name in `wrangler.toml` and `src/entry.rs`; changing either loses them.
+
+```
+just hub-tools                         # once: the Worker builder
+just hub-build                         # the Worker and the console
+just hub-serve                         # at ws://localhost:8787
+just hub-check ws://localhost:8787/    # relay through a running hub, before and after a quiet spell
+just hub-test                          # serve and check in one go, as CI does
+```
+
+`hub-deploy rollout` puts a build into service. It uploads the build without traffic and checks it by name, gives it a tenth of the traffic, then all of it, and then relays through it as a client. `/health` names the Worker version that answered and `/health/hub` the version the Durable Object runs, so an answer from the old version is never taken for the new one. If any step fails the previous version is put back. Promoting a version restarts a running object, which closes its sockets, and clients reconnect; one that has hibernated keeps them and wakes on the new version.
+
+A new entry under `migrations` in `wrangler.toml` can be neither staged nor rolled back.
 
 ## Publishing
 

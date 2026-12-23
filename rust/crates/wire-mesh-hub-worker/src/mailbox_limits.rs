@@ -1,0 +1,19 @@
+//! How much the hub's mailbox holds. One SQLite-backed Durable Object is given 10 GB (<https://developers.cloudflare.com/durable-objects/platform/limits/>) and stored data is billed by size, so the worst case is kept to a small part of that.
+
+use wire_mesh_core::domain::MailboxLimits;
+
+const KIB: usize = 1024;
+
+/// The most every log together may hold: one gibibyte.
+pub const MAILBOX_BUDGET_BYTES: usize = KIB * KIB * KIB;
+
+/// How many devices' logs are held.
+const MAX_LOGS: usize = 256;
+
+/// The limits of the hosted hub's mailbox: the budget shared equally between the logs, entries no larger than the smallest value limit the storage API documents, and replies of a bounded number of entries.
+pub const MAILBOX_LIMITS: MailboxLimits = MailboxLimits {
+    max_logs: MAX_LOGS,
+    max_log_bytes: MAILBOX_BUDGET_BYTES / MAX_LOGS,
+    max_entry_bytes: 128 * KIB,
+    read_batch: 32,
+};

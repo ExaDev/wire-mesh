@@ -1,0 +1,33 @@
+# The hosted hub. The build output it points at comes from `just hub-build`, and .github/workflows/deploy-hub.yml deploys it.
+name = "wire-mesh-hub"
+# The ExaDev account, explicit so a deploy that is not interactive never lands in another.
+account_id = "71ead1d40a4edda71baa7722524ba3b4"
+main = "../../target/hub-worker/index.js"
+compatibility_date = "2026-09-01"
+
+# A Workers custom domain: Cloudflare manages its DNS record, so deploying needs no DNS permission.
+routes = [
+  { pattern = "mesh.exadev.io", custom_domain = true },
+]
+
+# The id of the running Worker version, which the health answers report so a rollout can tell which version answered.
+[version_metadata]
+binding = "CF_VERSION_METADATA"
+
+[durable_objects]
+bindings = [{ name = "HUB", class_name = "RelayHubDurableObject" }]
+
+# The web console, on the hub's own origin. The Worker runs first only for the paths it answers itself: "/", where a WebSocket upgrade must reach the Durable Object and not the console's index page, and the two health answers. Every other request is served as a static file without running the Worker.
+[assets]
+directory = "../../target/web-console"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/", "/health", "/health/hub"]
+
+# The stored logs belong to this class under this tag. Another migration cannot be uploaded as a version, so it could not be rolled out in stages or rolled back.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayHubDurableObject"]
+
+[dev]
+port = 8787

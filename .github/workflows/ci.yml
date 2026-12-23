@@ -94,6 +94,49 @@ jobs:
       - name: Check the crate allowlist, licences and sources
         run: just rust-deny
 
+  # The hosted hub, built as it is deployed and run in the Workers runtime, where two clients pair, relay and store a log. Bundling alone executes nothing, so it cannot show that a frame is ever answered.
+  hub:
+    name: Hosted hub
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: just@1.59.0
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+
+      - name: Install the Worker builder
+        run: just hub-tools
+
+      - name: Build the Worker
+        run: just hub-build
+
+      - name: Use the running Worker as clients do
+        run: just hub-test
+
+      # The built Worker, to run by hand against clients and stored data this repository does not hold.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: hub-worker
+          path: rust/target/hub-worker
+          retention-days: 7
+
   # The crates published to crates.io, packaged and verified as crates.io would receive them, without uploading anything: each one's version is checked against the workspace version and sibling path requirements, the files each would ship are listed, and the publish dry run packages them together in dependency order and builds each from its own package against the others (a crate crates.io does not hold yet resolves from that set). A version crates.io already holds is a warning in a dry run, so this passes between releases too. Publishable crates are discovered dynamically from cargo metadata (where publish is unset or non-empty), so a crate that becomes publishable is covered without an edit here.
   crates:
     name: Crates publish dry run
@@ -215,7 +258,7 @@ jobs:
 
   required-checks:
     name: Required Checks
-    needs: [rust-verify, rust-version, cargo-deny, crates]
+    needs: [rust-verify, rust-version, cargo-deny, hub, crates]
     if: always()
     runs-on: ubuntu-latest
     steps:
