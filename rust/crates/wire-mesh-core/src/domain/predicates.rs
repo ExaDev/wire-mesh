@@ -395,6 +395,7 @@ impl PredicateNode {
 /// [`PredicateNode::Unsupported`] rather than failing the whole list (see the module doc
 /// comment).
 pub fn decode_conditions(bytes: &[u8]) -> Result<Vec<PredicateNode>, DecodeError> {
+    wire_mesh_wire::check_item_count(bytes)?;
     let mut d = Decoder::new(bytes);
     let root = CborValue::decode_strict(&mut d)?;
     match root {

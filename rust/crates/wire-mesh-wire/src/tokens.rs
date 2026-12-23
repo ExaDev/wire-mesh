@@ -351,6 +351,7 @@ impl CoseSign1 {
     /// Strictly decode a `COSE_Sign1` from a complete byte string,
     /// rejecting trailing bytes.
     pub fn decode_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
+        crate::check_item_count(bytes)?;
         let mut d = Decoder::new(bytes);
         let value = cose_sign1_from(&mut d)?;
         if d.position() != bytes.len() {
@@ -370,6 +371,7 @@ impl CoseSign1 {
     /// Parse the protected header map on demand. The frozen vectors' text
     /// "1"/"4" key quirk is preserved verbatim by [`CoseTokenHeaders`].
     pub fn decode_protected(&self) -> Result<CoseTokenHeaders, DecodeError> {
+        crate::check_item_count(&self.protected)?;
         let mut d = Decoder::new(&self.protected);
         let headers = headers_from(&mut d)?;
         if d.position() != self.protected.len() {
@@ -540,6 +542,7 @@ impl TokenClaims {
     /// Strictly decode from a complete byte string, rejecting trailing
     /// bytes.
     pub fn decode_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
+        crate::check_item_count(bytes)?;
         let mut d = Decoder::new(bytes);
         let claims = token_claims_from(&mut d)?;
         if d.position() != bytes.len() {

@@ -134,6 +134,7 @@ impl Frame {
     /// Strictly decode a frame from a complete byte string, rejecting
     /// trailing bytes after the frame.
     pub fn decode_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
+        crate::check_item_count(bytes)?;
         let mut d = Decoder::new(bytes);
         let frame = frame_from(&mut d)?;
         if d.position() != bytes.len() {

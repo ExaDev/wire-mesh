@@ -34,6 +34,7 @@ pub mod frame;
 pub mod handshake;
 pub mod identity;
 pub mod introspection;
+mod items;
 pub mod management;
 pub(crate) mod open_tail;
 pub mod room;
@@ -49,6 +50,7 @@ pub mod webrtc;
 
 pub use error::{DecodeError, EncodeError};
 pub use frame::{Frame, ValidationError};
+pub use items::{check_item_count, ANY_ITEMS_MESSAGE_BYTES};
 pub use open_tail::Extra;
 
 use minicbor::Decoder;
@@ -75,7 +77,7 @@ pub enum MessageFault {
 /// A [`MessageFault`] holding the first rule the bytes break.
 pub fn decode_message(bytes: &[u8]) -> Result<Frame, MessageFault> {
     decode_frame(bytes).map_err(|error| {
-        if value::is_one_canonical_item(bytes) {
+        if items::is_one_canonical_item(bytes) {
             MessageFault::NotInSchema(error)
         } else {
             MessageFault::Undecodable(error)
@@ -97,6 +99,7 @@ pub fn to_vec<T: minicbor::Encode<()>>(value: &T) -> Vec<u8> {
 
 /// Strictly decode a value of any wire type from a complete byte string.
 pub fn decode_exact<'b, T: minicbor::Decode<'b, ()>>(bytes: &'b [u8]) -> Result<T, DecodeError> {
+    check_item_count(bytes)?;
     let mut d = Decoder::new(bytes);
     let value = T::decode(&mut d, &mut ()).map_err(DecodeError::from_minicbor)?;
     if d.position() != bytes.len() {
@@ -146,5 +149,66 @@ mod tests {
         ]
         .to_vec();
         assert!(decode_frame(&bytes).is_err());
+    }
+
+    fn classed(bytes: &[u8]) -> &'static str {
+        match decode_message(bytes) {
+            Ok(_) => "frame",
+            Err(MessageFault::NotInSchema(_)) => "not in schema",
+            Err(MessageFault::Undecodable(_)) => "undecodable",
+        }
+    }
+
+    #[test]
+    fn a_whole_item_no_wire_type_uses_is_only_outside_the_schema() {
+        for whole in [
+            &[0xf9, 0x3c, 0x00][..],
+            &[0xfa, 0x47, 0xc3, 0x50, 0x00],
+            &[0xfb, 0x3f, 0xf1, 0x99, 0x99, 0x99, 0x99, 0x99, 0x9a],
+            &[0xc0, 0x60],
+            &[0xd8, 0x20, 0x60],
+            &[0xe0],
+            &[0xf7],
+            &[0xf8, 0xff],
+            &[0x82, 0xf9, 0x3c, 0x00, 0x01],
+        ] {
+            assert_eq!(classed(whole), "not in schema", "{whole:02x?}");
+        }
+    }
+
+    #[test]
+    fn an_item_that_is_cut_short_is_undecodable() {
+        for cut in [
+            &[0xf9][..],
+            &[0xf9, 0x3c],
+            &[0xfa, 0x47, 0xc3, 0x50],
+            &[0xfb, 0x3f, 0xf1],
+            &[0xc0],
+            &[0xd8],
+            &[0xd8, 0x20],
+            &[0xf8],
+            &[0x82, 0xf9, 0x3c, 0x00],
+        ] {
+            assert_eq!(classed(cut), "undecodable", "{cut:02x?}");
+        }
+    }
+
+    /// The head of an array of `count` items, in its nine-byte form when `count` needs it.
+    fn array_of(count: u32, item: u8) -> Vec<u8> {
+        let mut bytes = vec![0x9a];
+        bytes.extend_from_slice(&count.to_be_bytes());
+        bytes.resize(bytes.len() + count as usize, item);
+        bytes
+    }
+
+    #[test]
+    fn a_message_of_too_many_items_for_its_size_is_refused() {
+        // Nulls, empty arrays and empty byte strings: one byte each, and each a whole value once decoded.
+        for item in [0xf6, 0x80, 0x40] {
+            assert!(
+                decode_exact::<value::CborValue>(&array_of(1 << 20, item)).is_err(),
+                "{item:02x}"
+            );
+        }
     }
 }

@@ -35,6 +35,7 @@ pub struct HandleClaims {
 
 impl HandleClaims {
     pub fn decode_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
+        crate::check_item_count(bytes)?;
         let mut d = Decoder::new(bytes);
         let claims = handle_claims_from(&mut d)?;
         if d.position() != bytes.len() {
