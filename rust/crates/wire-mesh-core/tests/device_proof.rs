@@ -22,6 +22,8 @@ use wire_mesh_wire::data::DataHaveFrame;
 use wire_mesh_wire::identity::DeviceId;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for an answer that is not to come.
+const SILENCE: Duration = Duration::from_millis(300);
 
 /// A hub that takes a log only from a connection that has proven its device.
 fn hub(names: &[&str], identity: Arc<NodeIdentity>) -> Arc<RelayHub> {
@@ -160,30 +162,43 @@ impl Connection for Silent {
 }
 
 #[tokio::test]
-async fn a_session_goes_by_its_hub_address_when_its_connection_says_nothing() {
+async fn a_session_proves_nothing_over_a_connection_that_does_not_say_what_it_dialled() {
     let (_guard, address) = ws_hub(NodeIdentity::generate_ed25519()).await;
-    for (options, proves) in [
-        (SessionOptions::new().hub_address(address.clone()), true),
-        (
-            SessionOptions::new().hub_address("wss://other.example.com/"),
-            false,
-        ),
-        (SessionOptions::new(), false),
-    ] {
-        let identity = Arc::new(NodeIdentity::generate_ed25519());
-        let connection = WsTransport::new().connect(&address).await.expect("dial");
-        let (session, mut events) = session(Box::new(Silent(connection)), &identity, options).await;
-        let timeout = if proves {
-            TIMEOUT
-        } else {
-            Duration::from_millis(300)
-        };
-        let device = *identity.device_id();
-        assert_eq!(
-            offers_its_log(&session, &mut events, device, timeout).await,
-            proves
-        );
-    }
+    let identity = Arc::new(NodeIdentity::generate_ed25519());
+    let connection = WsTransport::new().connect(&address).await.expect("dial");
+    let options = SessionOptions::new()
+        .hub_address(address)
+        .proving(Arc::clone(&identity) as Arc<dyn Identity>);
+    let (session, mut events) = session(Box::new(Silent(connection)), &identity, options).await;
+    let device = *identity.device_id();
+    assert!(!offers_its_log(&session, &mut events, device, SILENCE).await);
+}
+
+#[tokio::test]
+async fn a_session_over_an_accepted_connection_answers_no_challenge() {
+    // One that says it was accepted answers nothing even over a connection that says what it dialled.
+    let (_guard, address) = ws_hub(NodeIdentity::generate_ed25519()).await;
+    let identity = Arc::new(NodeIdentity::generate_ed25519());
+    let connection = WsTransport::new().connect(&address).await.expect("dial");
+    let gossip = GossipConfig {
+        identity: Arc::clone(&identity) as Arc<dyn Identity>,
+        clock: Arc::new(SystemClock),
+        addresses: Vec::new(),
+        accepted: true,
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+    };
+    let (session, mut events) = Session::accept_with(
+        connection,
+        ["core/data".to_owned()],
+        HandlerRegistry::new(),
+        SessionOptions::new()
+            .gossiping(gossip)
+            .proving(Arc::clone(&identity) as Arc<dyn Identity>),
+    )
+    .await
+    .expect("session");
+    let device = *identity.device_id();
+    assert!(!offers_its_log(&session, &mut events, device, SILENCE).await);
 }
 
 #[tokio::test]
