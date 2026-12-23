@@ -20,6 +20,20 @@ pub const MAX_DIRECTORY_DEVICES: usize = 1024;
 /// The longest encoded advert a directory admits: 16 KiB. An honest advert is an identity key, a handful of addresses and a few small extensions (a presence status, a policy, the topology of the node), a few hundred bytes to a few kilobytes.
 pub const MAX_ADVERT_BYTES: usize = 16 * 1024;
 
+/// The length of the encoded frame that carries `advert` alone.
+pub(crate) fn encoded_length(advert: &PeerAdvert) -> usize {
+    encode_frame(&Frame::Gossip(GossipFrame {
+        peers: vec![advert.clone()],
+    }))
+    .len()
+}
+
+/// Whether the encoding of `advert` is no longer than [`MAX_ADVERT_BYTES`], measured as the frame that carries it alone.
+#[must_use]
+pub fn is_admissible_length(advert: &PeerAdvert) -> bool {
+    encoded_length(advert) <= MAX_ADVERT_BYTES
+}
+
 /// Why an advert did not enter the directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdvertRefusal {
@@ -96,12 +110,7 @@ impl GossipDirectory {
         if advert.snapshot_seconds.unsigned_abs() > MAX_EXACT_INTEGER {
             return AdvertOutcome::Refused(device, AdvertRefusal::SnapshotOutOfRange);
         }
-        if encode_frame(&Frame::Gossip(GossipFrame {
-            peers: vec![advert.clone()],
-        }))
-        .len()
-            > MAX_ADVERT_BYTES
-        {
+        if !is_admissible_length(advert) {
             return AdvertOutcome::Refused(device, AdvertRefusal::TooLarge);
         }
         let held = self.entries.iter().position(|entry| entry.device == device);

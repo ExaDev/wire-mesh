@@ -83,8 +83,8 @@ pub use peer_advert::{
     sign_peer_advert, verify_peer_advert, PeerAdvertRejection, PeerAdvertVerdict,
 };
 pub use relay_hub::{
-    AdvertRefusal, HubConnection, MailboxRefusal, RelayConnectionRestore, RelayConnectionState,
-    RelayHub, RelayHubOptions,
+    AdvertLimits, AdvertRefusal, AdvertRefusalReason, HubConnection, MailboxRefusal,
+    RelayConnectionRestore, RelayConnectionState, RelayHub, RelayHubOptions,
 };
 pub use revocation::{
     RevocationCheck, RevocationError, RevocationStore, RevocationUnavailable, RevocationView,

@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use wire_mesh_core::domain::HubMailbox;
-use wire_mesh_core::ports::CoreError;
+use wire_mesh_core::ports::{Clock, CoreError};
 use wire_mesh_wire::value::CborValue;
 use worker::js_sys::Map;
 use worker::wasm_bindgen::JsValue;
 use worker::worker_sys::ext::WebSocketExt;
 use worker::{
-    console_error, console_warn, durable_object, event, Context, DurableObject, Env, Error,
+    console_error, console_warn, durable_object, event, Context, Date, DurableObject, Env, Error,
     Request, Response, Result, State, WebSocket, WebSocketIncomingMessage, WebSocketPair,
     WorkerVersionMetadata,
 };
@@ -71,6 +71,15 @@ async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response
 }
 
 struct ServerSocket(WebSocket);
+
+/// The runtime's clock, which stands still while a message is handled and moves between messages.
+struct RuntimeClock;
+
+impl Clock for RuntimeClock {
+    fn now_unix_ms(&self) -> u64 {
+        Date::now().as_millis()
+    }
+}
 
 fn failed(operation: &str, error: &Error) -> CoreError {
     CoreError::Transport(format!("socket {operation} failed: {error}"))
@@ -173,6 +182,7 @@ impl DurableObject for RelayHubDurableObject {
         let hub = HibernatingHub::new(
             survivors,
             mailbox,
+            Arc::new(RuntimeClock),
             Arc::new(|line: &str| console_warn!("{line}")),
         );
         Self {

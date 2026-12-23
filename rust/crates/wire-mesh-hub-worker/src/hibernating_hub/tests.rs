@@ -3,7 +3,7 @@
 use super::*;
 
 use tokio::sync::Semaphore;
-use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity};
+use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity, SystemClock};
 use wire_mesh_core::domain::sign_peer_advert;
 use wire_mesh_core::ports::{Identity, KeyValueStorage};
 use wire_mesh_wire::data::{DataEntriesFrame, DataHaveFrame, DataRequestFrame};
@@ -128,6 +128,7 @@ impl Host {
                 .map(|peer| (peer.id, peer.socket.clone()))
                 .collect(),
             HubMailbox::new(Arc::clone(&self.storage), MAILBOX_LIMITS),
+            Arc::new(SystemClock),
             Arc::new(move |line: &str| lines.lock().expect("lines").push(line.to_owned())),
         )
     }
