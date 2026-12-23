@@ -3,12 +3,14 @@
 pub mod clock;
 pub mod direct;
 pub mod identity;
+pub mod source;
 pub mod storage;
 pub mod transport;
 
 pub use clock::Clock;
 pub use direct::{PathAttempt, PathFinder, PunchTerms};
 pub use identity::Identity;
+pub use source::SourceTag;
 pub use storage::KeyValueStorage;
 pub use transport::{Connection, ListenGuard, OnConnection, Stopped, Transport};
 

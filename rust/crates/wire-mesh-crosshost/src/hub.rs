@@ -11,7 +11,7 @@ use wire_mesh_core::domain::relay_hub::{MailboxRefusal, RelayHub, RelayHubOption
 use wire_mesh_core::domain::session::{
     HandlerRegistry, IncomingManageRequest, ManageRequestHandler,
 };
-use wire_mesh_core::ports::{Connection, CoreError, Identity, ListenGuard, Transport};
+use wire_mesh_core::ports::{Connection, CoreError, Identity, ListenGuard, SourceTag, Transport};
 use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::management::{ManageOutcome, ManageParams};
 use wire_mesh_wire::value::CborValue;
@@ -83,6 +83,10 @@ impl Connection for Tapped {
 
     fn dialled_address(&self) -> Option<&str> {
         self.inner.dialled_address()
+    }
+
+    fn source(&self) -> Option<SourceTag> {
+        self.inner.source()
     }
 }
 

@@ -70,11 +70,12 @@ impl Transport for TcpTransport {
             accept_until_fatal(
                 "tcp",
                 || listener.accept(),
-                move |(stream, _peer)| {
+                move |(stream, peer)| {
                     let (read_half, write_half) = stream.into_split();
-                    on_connection(Box::new(FramedConnection::from_split(
-                        read_half, write_half, None, "tcp",
-                    )));
+                    on_connection(Box::new(
+                        FramedConnection::from_split(read_half, write_half, None, "tcp")
+                            .accepted_from(peer.ip()),
+                    ));
                 },
             )
             .await

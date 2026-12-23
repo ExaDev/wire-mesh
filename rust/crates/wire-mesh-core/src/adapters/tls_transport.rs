@@ -424,7 +424,7 @@ impl Transport for TlsTransport {
             accept_until_fatal(
                 "tls",
                 || listener.accept(),
-                move |(stream, _peer)| {
+                move |(stream, peer)| {
                     let acceptor = acceptor.clone();
                     let on_connection = Arc::clone(&on_connection);
                     tokio::spawn(async move {
@@ -440,12 +440,15 @@ impl Transport for TlsTransport {
                             .and_then(|certs| certs.first())
                             .and_then(|cert| derive_peer_device_id(cert.as_ref()).ok());
                         let (read_half, write_half) = tokio::io::split(tls_stream);
-                        on_connection(Box::new(FramedConnection::from_split(
-                            read_half,
-                            write_half,
-                            peer_device_id,
-                            "tls",
-                        )));
+                        on_connection(Box::new(
+                            FramedConnection::from_split(
+                                read_half,
+                                write_half,
+                                peer_device_id,
+                                "tls",
+                            )
+                            .accepted_from(peer.ip()),
+                        ));
                     });
                 },
             )

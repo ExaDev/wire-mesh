@@ -10,7 +10,7 @@ use futures_core::Stream;
 use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::Frame;
 
-use crate::ports::CoreError;
+use crate::ports::{CoreError, SourceTag};
 
 /// A live connection to one peer.
 ///
@@ -44,6 +44,11 @@ pub trait Connection: Send + Sync {
 
     /// The address this connection was made to, or `None` for one that was accepted and for a transport that does not say. A device names the hub at this address when it proves itself to it, so it must be what was really dialled. A connection that wraps another passes this on.
     fn dialled_address(&self) -> Option<&str> {
+        None
+    }
+
+    /// Where an accepted connection comes from, or `None` for one that was dialled and for a transport that does not say. A hub shares some of its limits between the connections of one source. A connection that wraps another passes this on.
+    fn source(&self) -> Option<SourceTag> {
         None
     }
 }
