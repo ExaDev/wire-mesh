@@ -1,6 +1,6 @@
 {
   "protocol_version": 1,
-  "description": "Frame conformance vectors for protocol version 1, covering every $frame-variant in conformance/spec/frame.md except handshake-frame (see handshake.v1.json). manage-response-frame gets two vectors, one per branch of its manage-ok / manage-error outcome union. The four core/webrtc vectors (offer, answer, ice-candidate, end-of-candidates) exercise manage-request-frame's params socket with new content, not a new frame kind; the offer vector is also the first in this file to exercise manage-request-frame's optional token field. The core/room vectors (send with sent-at/content-type/a reply ref, batched read, leave, members, invite carrying its own pushed grant) carry the room:member token from tokens.v1.json's own root grant; the join vector is the first in this file to exercise an ungated manage-request (no token field at all). room-join-ok and room-members-ok are this domain's own named manage-ok variants (a minted grant plus membership, and a plain membership refresh, respectively), not the generic `* tstr => any` tail alone.",
+  "description": "Frame conformance vectors for protocol version 1, covering every $frame-variant in conformance/spec/frame.md except handshake-frame (see handshake.v1.json). manage-response-frame gets two vectors, one per branch of its manage-ok / manage-error outcome union. The four core/webrtc vectors (offer, answer, ice-candidate, end-of-candidates) exercise manage-request-frame's params socket with new content, not a new frame kind; the offer vector is also the first in this file to exercise manage-request-frame's optional token field. The core/room vectors (send with sent-at/content-type/a reply ref, batched read, leave, members, invite carrying its own pushed grant) carry the room:member token from tokens.v1.json's own root grant; the join vector is the first in this file to exercise an ungated manage-request (no token field at all). room-join-ok and room-members-ok are this domain's own named manage-ok variants (a minted grant plus membership, and a plain membership refresh, respectively), not the generic `* tstr => any` tail alone. The relay_use vector carries the webrtc offer vector's token, since what a relay makes of a token is not a matter of its encoding.",
   "vectors": [
     {
       "name": "ping_v1",
@@ -1333,6 +1333,35 @@
         }
       },
       "wire_hex": "a464747970656e6d616e6167652d726571756573746573636f7065a1646b696e646567726f757067636f6d6d616e64a26476657262781a6578616465762e696f2f7468726573686f6c643a6b657967656e66706172616d73a4647665726278187468726573686f6c642e6b657967656e2d636f6e6669726d6967726f75702d6b6579582066666666666666666666666666666666666666666666666666666666666666666a73657373696f6e2d696402717472616e7363726970742d64696765737458207d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d6a726571756573742d69641818"
+    },
+    {
+      "name": "manage_request_v1_relay_use",
+      "message": {
+        "type": "manage-request",
+        "request-id": 26,
+        "command": {
+          "verb": "relay:use",
+          "params": {
+            "verb": "relay.use"
+          }
+        },
+        "scope": {
+          "kind": "node"
+        },
+        "token": [
+          {
+            "hex": "a2613126613458201111111111111111111111111111111111111111111111111111111111111111"
+          },
+          {},
+          {
+            "hex": "a76573636f7065a2646b696e6466666f6c6465726470617468652f776f726b6662656172657258202222222222222222222222222222222222222222222222222222222222222222666973737565725820111111111111111111111111111111111111111111111111111111111111111167657870697265731b000001b8dac5b40068746f6b656e2d696450010101010101010101010101010101016a6361706162696c69747968657865633a7074796a6973737565722d6b6579a263616c67266a7075626c69632d6b6579584104aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          {
+            "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          }
+        ]
+      },
+      "wire_hex": "a564747970656e6d616e6167652d726571756573746573636f7065a1646b696e64646e6f646565746f6b656e845828a2613126613458201111111111111111111111111111111111111111111111111111111111111111a059010fa76573636f7065a2646b696e6466666f6c6465726470617468652f776f726b6662656172657258202222222222222222222222222222222222222222222222222222222222222222666973737565725820111111111111111111111111111111111111111111111111111111111111111167657870697265731b000001b8dac5b40068746f6b656e2d696450010101010101010101010101010101016a6361706162696c69747968657865633a7074796a6973737565722d6b6579a263616c67266a7075626c69632d6b6579584104aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb5840ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff67636f6d6d616e64a264766572626972656c61793a75736566706172616d73a164766572626972656c61792e7573656a726571756573742d6964181a"
     }
   ]
 }

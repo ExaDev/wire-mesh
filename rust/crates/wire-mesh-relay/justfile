@@ -1,0 +1,58 @@
+# Kept out of the root justfile, a change to which redeploys the hosted hub.
+
+# Reach one peer from another through a member-run relay, each peer in a network that holds the relay and not the other peer. Linux, as root.
+networks:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --locked
+    program="$PWD/../../target/debug/wire-mesh-relay"
+    work=$(mktemp -d)
+    # Named after this run, so it can only remove what it made.
+    owner="wmr$$o" member="wmr$$m" guest="wmr$$g"
+    running=()
+    clean() {
+        for pid in "${running[@]}"; do sudo kill "$pid" || true; done
+        for space in "$owner" "$member" "$guest"; do sudo ip netns delete "$space" || true; done
+        sudo rm -rf "$work"
+    }
+    trap clean EXIT
+    for space in "$owner" "$member" "$guest"; do sudo ip netns add "$space"; done
+    # The relay's owner has an address in each network and forwards nothing between them.
+    join_network() {
+        sudo ip link add "$1" netns "$owner" type veth peer name uplink netns "$1"
+        sudo ip netns exec "$owner" ip address add "$2.1/24" dev "$1"
+        sudo ip netns exec "$owner" ip link set "$1" up
+        sudo ip netns exec "$1" ip address add "$2.2/24" dev uplink
+        sudo ip netns exec "$1" ip link set uplink up
+        sudo ip netns exec "$1" ip route add default via "$2.1"
+    }
+    join_network "$member" 198.18.1
+    join_network "$guest" 198.18.2
+    sudo ip netns exec "$owner" sysctl -q -w net.ipv4.ip_forward=0
+    as() { local space=$1; shift; sudo ip netns exec "$space" "$program" --home "$work/$space" "$@"; }
+    await() { for _ in $(seq 100); do grep -q "$1" "$2" && return; sleep 0.1; done; cat "$2"; return 1; }
+
+    sudo ip netns exec "$member" ping -c 1 -W 2 198.18.1.1
+    sudo ip netns exec "$guest" ping -c 1 -W 2 198.18.2.1
+    if sudo ip netns exec "$guest" ping -c 1 -W 2 198.18.1.2; then
+        echo "the peers can reach each other without the relay" >&2
+        exit 1
+    fi
+
+    as "$owner" enable --listen 0.0.0.0:7443
+    as "$owner" run > "$work/relay.log" &
+    running+=($!)
+    await READY "$work/relay.log"
+    member_device=$(as "$member" device)
+    guest_device=$(as "$guest" device)
+    as "$owner" grant "$member_device" --for 1h > "$work/grant"
+    as "$member" ticket "$guest_device" --grant "$work/grant" --for 30m > "$work/ticket"
+    as "$member" join 198.18.1.1:7443 --token "$work/grant" > "$work/member.log" &
+    running+=($!)
+    await JOINED "$work/member.log"
+    as "$guest" reach "$member_device" 198.18.2.1:7443 --token "$work/ticket"
+    if as "$guest" reach "$member_device" 198.18.2.1:7443 --token "$work/grant"; then
+        echo "a token given to another device was accepted" >&2
+        exit 1
+    fi
+    cat "$work/relay.log"

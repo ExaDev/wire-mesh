@@ -2635,6 +2635,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "wire-mesh-relay"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "clap",
+ "futures-core",
+ "rand",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wire-mesh-core",
+ "wire-mesh-wire",
+ "zeroize",
+]
+
+[[package]]
 name = "wire-mesh-threshold"
 version = "0.1.0"
 dependencies = [

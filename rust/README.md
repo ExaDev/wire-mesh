@@ -37,6 +37,8 @@ crates/
   wire-mesh-tokio/             The kernel format over mutual TLS on Tokio TCP, with cluster RPC.
   wire-mesh-crosshost/         The cross-host binary: runs every module between separate machines and
                                reports which work (see Checking across machines).
+  wire-mesh-relay/             A relay any peer can switch on, serving only the devices it granted and those they
+                               gave a ticket, as a library and a program (see A relay of your own).
   wire-mesh-hub-worker/        The hosted relay hub as a Cloudflare Worker: RelayHub and HubMailbox over
                                the hibernating WebSockets and storage of one Durable Object.
   wire-mesh-hub-deploy/        The hub-deploy binary: rolls a hub version out in stages and checks a
@@ -84,6 +86,33 @@ A hub also listens on the next port and a node on the next two. They answer anyo
 A host opens a stream by presenting a capability token (`sign_stream_token`) that an issuer the receiver was told to trust (`trust_issuer`) signed for that host, with the stream's domain as its audience. A receiver that trusts nobody admits no streams. A token opens one stream, and `STREAM_OPEN` carries one token, so a delegated token cannot be presented. A stream's resume key is exported from the TLS connection it was opened on.
 
 A lane is one dialled connection. Once it ends, as when the peer refuses a frame and closes it, the next send dials a new one; a frame written before the close arrived is lost with it. A resume follows `STREAM_RESUME` with a `PING`, so it returns once the `PONG` shows that everything replayed, if anything, has arrived.
+
+## A relay of your own
+
+`wire-mesh-relay` is `RelayHub` behind mutual TLS and an admission check, for a peer that others can reach to carry traffic for the devices its owner chooses. It needs no other service. A device is served only while it holds a `relay:use` token whose chain starts at the relay: a grant the relay's owner made for it, or a ticket that the holder of a grant made for another device, which cannot be passed on and expires no later than the grant. Any other connection is closed before it learns or reaches anything. The rules are in [`transport.md`](../conformance/spec/transport.md). The hosted hub makes no such check and stays open to its clients.
+
+Each peer keeps its key, settings and revocations in a directory of its own. The relay is off until the settings switch it on:
+
+```
+wire-mesh-relay --home relay device                               # the relay's device-id
+wire-mesh-relay --home relay enable --listen 0.0.0.0:7443         # writes relay/settings.json
+wire-mesh-relay --home relay run
+wire-mesh-relay --home relay grant <device-id> --for 90d > grant  # give this file to the device
+wire-mesh-relay --home relay revoke grant                         # ends the device and every ticket it gave
+```
+
+A member needs the relay's address and its grant, which also says which relay to expect:
+
+```
+wire-mesh-relay --home me device                                  # the device-id to be granted
+wire-mesh-relay --home me join 192.0.2.1:7443 --token grant       # stay reachable
+wire-mesh-relay --home me ticket <device-id> --grant grant --for 12h > ticket
+wire-mesh-relay --home guest reach <device-id> 192.0.2.1:7443 --token ticket
+```
+
+The relay's address must be reachable from every member's network, so a relay behind a router needs its port forwarded. A running relay notices a revocation within seconds. Only a grant can be revoked, by the relay's owner: a ticket ends with its grant or when it expires, so give it a short life. A peer that embeds the relay calls `Relay::start` with its own `RelaySettings`, and joins one with `join_relay`.
+
+`just -f rust/crates/wire-mesh-relay/justfile networks` checks this between separate networks: it puts a relay and two peers in network namespaces where the peers can reach the relay and not each other. It needs Linux and root.
 
 ## The hosted hub
 
