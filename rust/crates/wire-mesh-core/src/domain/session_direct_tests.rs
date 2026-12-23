@@ -13,7 +13,9 @@ use wire_mesh_wire::tokens::CapabilityVerb;
 use wire_mesh_wire::transport::{CandidateKind, WireCandidate};
 use wire_mesh_wire::Frame;
 
-use super::relay_tests::{echo, node_with, open_echo, scope, within, Hub, Node, Zero};
+use super::relay_tests::{
+    echo, gossip_as_anyone, node_answering, node_with, open_echo, scope, within, Hub, Node, Zero,
+};
 use super::*;
 use crate::domain::bulk::{
     BulkConnection, BulkOpenOptions, BulkSendStatus, BulkSender, BulkSenderOptions,
@@ -540,4 +542,41 @@ async fn direct_paths_without_a_relay_are_refused() {
     )
     .await;
     assert!(matches!(refused, Err(CoreError::Transport(_))));
+}
+
+#[tokio::test]
+async fn a_registered_only_session_does_not_advertise_its_direct_paths() {
+    for registered_only in [false, true] {
+        let (hub, network) = (Hub::new(), Arc::new(Network::default()));
+        let mut a = node_answering(
+            &hub,
+            &Arc::default(),
+            |registry| {
+                if registered_only {
+                    registry.registered_only()
+                } else {
+                    registry
+                }
+            },
+            |options| {
+                options
+                    .direct_paths(direct(&network, true))
+                    .gossiping(gossip_as_anyone())
+            },
+        )
+        .await;
+        let b = connected(&hub, &network, true).await;
+        ask(&a, b.id).await;
+        until(&mut a, b.id, true).await;
+        a.session
+            .send_gossip_update(Vec::new())
+            .await
+            .expect("advertised");
+        let topology = hub.last_topology_of(&a.id);
+        assert_eq!(
+            topology.direct,
+            if registered_only { vec![] } else { vec![b.id] }
+        );
+        assert!(topology.relayed.is_empty());
+    }
 }
