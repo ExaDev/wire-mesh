@@ -146,7 +146,7 @@ impl HandlerRegistry {
 
     /// Answers only the registered verbs, and every other request with `unknown-verb`, `version.get`, `path.trace` and `topology.get` included.
     ///
-    /// Without it a session answers those three to whoever asks, and `topology.get` names every device it is paired with through a relay. Anyone who can reach the relay can ask, so a node that tells strangers nothing sets this.
+    /// Without it a session answers those three to whoever asks, and `topology.get` names every device it is paired with through a relay. Anyone who can reach the relay can ask, so a node that tells strangers nothing sets this. The adverts of a session that gossips then name none of those devices either.
     #[must_use]
     pub fn registered_only(mut self) -> Self {
         self.registered_only = true;
@@ -367,6 +367,8 @@ struct GossipState {
     config: GossipConfig,
     directory: AsyncMutex<GossipDirectory>,
     first_advertised: StdMutex<Option<DeviceId>>,
+    /// Whether the topology leaves out the devices this node is paired with through its relay, those it has since found a direct path to included.
+    pairings_private: bool,
 }
 
 impl GossipState {
@@ -379,6 +381,7 @@ impl GossipState {
             .first_advertised
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let relay = relay.filter(|_| !self.pairings_private);
         compute_topology_peers(&TopologyInputs {
             authenticated_peer,
             first_advertised_peer: first,
@@ -1125,6 +1128,7 @@ impl Session {
                 config,
                 directory: AsyncMutex::new(GossipDirectory::new()),
                 first_advertised: StdMutex::new(None),
+                pairings_private: registry.registered_only,
             })
         });
         if let Some(gossip) = &gossip {

@@ -199,6 +199,15 @@ pub(super) async fn node_with(
     answered: &Arc<Mutex<usize>>,
     adjust: impl FnOnce(SessionOptions) -> SessionOptions,
 ) -> Node {
+    node_answering(hub, answered, |registry| registry, adjust).await
+}
+
+pub(super) async fn node_answering(
+    hub: &Arc<Hub>,
+    answered: &Arc<Mutex<usize>>,
+    answering: impl FnOnce(HandlerRegistry) -> HandlerRegistry,
+    adjust: impl FnOnce(SessionOptions) -> SessionOptions,
+) -> Node {
     let identity = Arc::new(NodeIdentity::generate_ed25519());
     let id = *identity.device_id();
     let (to_node, inbound) = mpsc::unbounded_channel();
@@ -228,7 +237,7 @@ pub(super) async fn node_with(
     let (session, events) = Session::accept_with(
         connection,
         ["core/management".to_owned()],
-        registry,
+        answering(registry),
         adjust(options),
     )
     .await
@@ -797,4 +806,75 @@ async fn a_stream_is_cut_off_when_the_channel_to_its_peer_is_forgotten() {
         within(kept.recv()).await,
         Ok(StreamEvent::Data { bytes, .. }) if bytes == b"still here"
     ));
+}
+
+/// A wall clock a self-advert accepts.
+struct Fixed;
+
+impl Clock for Fixed {
+    fn now_unix_ms(&self) -> u64 {
+        1_700_000_000_000
+    }
+}
+
+pub(super) fn gossip_as_anyone() -> GossipConfig {
+    GossipConfig {
+        identity: Arc::new(NodeIdentity::generate_ed25519()),
+        clock: Arc::new(Fixed),
+        addresses: Vec::new(),
+        accepted: false,
+        handshake_timeout: Duration::from_secs(5),
+    }
+}
+
+impl Hub {
+    /// Every device the last advert `device` sent names in its topology.
+    pub(super) fn last_topology_of(
+        &self,
+        device: &DeviceId,
+    ) -> wire_mesh_wire::introspection::TopologyPeers {
+        let seen = self.seen.lock().expect("lock");
+        let advert = seen
+            .iter()
+            .rev()
+            .find_map(|(from, frame)| match frame {
+                Frame::Gossip(gossip) if from == device => gossip.peers.first(),
+                _ => None,
+            })
+            .expect("an advert");
+        crate::domain::topology::read_topology_peers(advert).expect("a topology")
+    }
+}
+
+#[tokio::test]
+async fn a_registered_only_session_does_not_advertise_its_pairings() {
+    for registered_only in [false, true] {
+        let hub = Hub::new();
+        let a = node_answering(
+            &hub,
+            &Arc::default(),
+            |registry| {
+                if registered_only {
+                    registry.registered_only()
+                } else {
+                    registry
+                }
+            },
+            |options| options.gossiping(gossip_as_anyone()),
+        )
+        .await;
+        let b = node(&hub, &Arc::default()).await;
+        a.session
+            .send_manage_request_via(b.id, echo(), scope(), None, Some(Duration::from_secs(5)))
+            .await
+            .expect("answered");
+        a.session
+            .send_gossip_update(Vec::new())
+            .await
+            .expect("advertised");
+        let topology = hub.last_topology_of(&a.id);
+        let named: Vec<DeviceId> = topology.relayed.iter().map(|peer| peer.device).collect();
+        assert_eq!(named, if registered_only { vec![] } else { vec![b.id] });
+        assert!(topology.direct.is_empty());
+    }
 }
