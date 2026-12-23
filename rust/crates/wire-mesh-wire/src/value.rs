@@ -306,6 +306,9 @@ impl CdeMapBuilder {
     }
 }
 
+/// How deeply arrays and maps may nest in an `any` position. Decoding recurses once per level, so without a bound a message of a few kilobytes that only opens arrays exhausts the stack of whoever decodes it.
+pub const MAX_NESTING: usize = 128;
+
 /// The CBOR value DOM for `any` positions.
 ///
 /// Covers exactly the value space any wire-mesh structure can contain:
@@ -339,7 +342,21 @@ impl CdeKey for CborValue {
 
 impl CborValue {
     /// Decode a `CborValue` with strict CDE-shape rules.
+    ///
+    /// # Errors
+    ///
+    /// The first rule the bytes break, or a [`DecodeError::Constraint`] when arrays and maps nest deeper than [`MAX_NESTING`].
     pub fn decode_strict(d: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        CborValue::decode_nested(d, MAX_NESTING)
+    }
+
+    /// Decodes one value that may open `levels` more arrays or maps.
+    fn decode_nested(d: &mut Decoder<'_>, levels: usize) -> Result<Self, DecodeError> {
+        let deeper = || {
+            levels
+                .checked_sub(1)
+                .ok_or(DecodeError::Constraint("arrays and maps nested too deeply"))
+        };
         let ty = d.datatype().map_err(DecodeError::from_minicbor)?;
         match ty {
             Type::Null => {
@@ -356,21 +373,24 @@ impl CborValue {
             Type::Bytes => Ok(CborValue::Bytes(crate::strict::bytes_value(d)?)),
             Type::String => Ok(CborValue::Text(crate::strict::text_value(d)?)),
             Type::Array => {
+                let levels = deeper()?;
                 let n = crate::strict::definite_array(d)?;
-                let mut items = Vec::with_capacity(usize::try_from(n).map_err(|_| DecodeError::Constraint("array too large"))?);
+                // Grown as items arrive: `n` is the sender's claim, and reserving for it would let a nine-byte message ask for any amount of memory.
+                let mut items = Vec::new();
                 for _ in 0..n {
-                    items.push(CborValue::decode_strict(d)?);
+                    items.push(CborValue::decode_nested(d, levels)?);
                 }
                 Ok(CborValue::Array(items))
             }
             Type::Map => {
+                let levels = deeper()?;
                 let n = crate::strict::definite_map(d)?;
                 let mut order = crate::strict::KeyOrder::new();
                 let mut map = CanonicalMap::new();
                 for _ in 0..n {
-                    let key = CborValue::decode_strict(d)?;
+                    let key = CborValue::decode_nested(d, levels)?;
                     order.push(&key.encoded())?;
-                    let value = CborValue::decode_strict(d)?;
+                    let value = CborValue::decode_nested(d, levels)?;
                     map.insert(key, value)?;
                 }
                 Ok(CborValue::Map(map))
@@ -447,6 +467,28 @@ mod tests {
 
     fn encode_value(v: &CborValue) -> Vec<u8> {
         minicbor::to_vec(v).expect("encoding a CborValue to a Vec cannot fail")
+    }
+
+    #[test]
+    fn an_array_claiming_more_items_than_it_holds_is_refused_without_reserving_for_them() {
+        let mut claims_most_of_memory = vec![0x9b];
+        claims_most_of_memory.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert!(CborValue::decode_strict(&mut Decoder::new(&claims_most_of_memory)).is_err());
+    }
+
+    #[test]
+    fn nesting_is_bounded() {
+        let nested = |levels: usize| {
+            let mut bytes = vec![0x81; levels];
+            bytes.push(0xf6);
+            CborValue::decode_strict(&mut Decoder::new(&bytes)).map(|_| ())
+        };
+        assert_eq!(nested(MAX_NESTING), Ok(()));
+        assert_eq!(
+            nested(MAX_NESTING + 1),
+            Err(DecodeError::Constraint("arrays and maps nested too deeply"))
+        );
+        assert!(nested(1 << 20).is_err());
     }
 
     /// CDE orders map keys by encoded length first, then bytewise on the
