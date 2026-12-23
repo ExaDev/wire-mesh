@@ -19,6 +19,9 @@ conformance:
 check-pure-rust:
     cargo run --manifest-path rust/Cargo.toml -p xtask -- check-pure-rust
 
+check-references:
+    cargo run --manifest-path rust/Cargo.toml -p xtask -- check-references
+
 emit-c-header:
     cargo run --manifest-path rust/Cargo.toml -p xtask -- emit-c-header
     gcc -fsyntax-only rust/target/bindings/wire_mesh.h

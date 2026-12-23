@@ -2,6 +2,7 @@
 //! Pure-Rust workspace tooling for `ExaDev/wire-mesh`:
 //! - `emit-vectors`: emits `conformance/kernel-vectors.json`
 //! - `check-pure-rust`: rejects `.c`, `.h`, `.ts`, `.js`, `.py`, `.sh`, `.cddl`, `.udl`, etc. in git/workspace
+//! - `check-references`: rejects a mention of a repository path that does not exist
 //! - `emit-c-header`: generates `rust/target/bindings/wire_mesh.h` via `cbindgen`
 
 use clap::{Parser, Subcommand};
@@ -31,6 +32,8 @@ enum Command {
     EmitVectors,
     /// Check that zero non-Rust source files exist outside git/target directories.
     CheckPureRust,
+    /// Check that every repository path named in Markdown, Rust and TOML files exists.
+    CheckReferences,
     /// Emit C header into rust/target/bindings/wire_mesh.h using cbindgen.
     EmitCHeader,
     /// Emit all 6 cross-language consumer SDKs strictly into rust/target/bindings/.
@@ -78,10 +81,13 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-fn emit_vectors(root: &Path) -> Result<(), String> {
-    let out_dir = root.join("conformance");
-    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+/// Where the kernel's golden vectors are committed.
+fn kernel_vectors_file(root: &Path) -> PathBuf {
+    root.join("conformance/kernel-vectors.json")
+}
 
+/// The kernel's golden vectors as they are committed. Every input is fixed, so the text is the same on every run.
+fn kernel_vectors() -> Result<String, String> {
     let issuer_sk = SigningKey::from_bytes(&[0x11u8; 32]);
     let issuer_id = issuer_sk.verifying_key().to_bytes();
     let subject_id = [0x22u8; 32];
@@ -233,12 +239,12 @@ fn emit_vectors(root: &Path) -> Result<(), String> {
         cauchy_4_2_shards_hex: shards.iter().map(|s| hex(s)).collect(),
     };
 
-    let out_file = out_dir.join("kernel-vectors.json");
-    fs::write(
-        &out_file,
-        serde_json::to_string_pretty(&vectors).map_err(|e| e.to_string())? + "\n",
-    )
-    .map_err(|e| e.to_string())?;
+    Ok(serde_json::to_string_pretty(&vectors).map_err(|e| e.to_string())? + "\n")
+}
+
+fn emit_vectors(root: &Path) -> Result<(), String> {
+    let out_file = kernel_vectors_file(root);
+    fs::write(&out_file, kernel_vectors()?).map_err(|e| e.to_string())?;
     println!("Emitted {}", out_file.display());
     Ok(())
 }
@@ -278,6 +284,101 @@ fn walk_pure_rust(root: &Path, dir: &Path, forbidden: &[&str], out: &mut Vec<Str
             }
         }
     }
+}
+
+/// The top-level directories a reference may start with, those that have been removed included, so that a mention of one is caught.
+const REFERENCE_ROOTS: [&str; 5] = ["conformance", "rust", "spec", "ts", ".github"];
+
+/// Build output, which exists only after a build.
+const BUILD_OUTPUT: &str = "rust/target";
+
+/// The targets of the relative links in `text`, without their fragments. A target holding any character a repository path does not is a URL, or a pattern in a code block that only looks like a link.
+fn relative_links(text: &str) -> Vec<&str> {
+    text.split("](")
+        .skip(1)
+        .filter_map(|rest| rest.split_once(')'))
+        .map(|(target, _)| target.split('#').next().unwrap_or(target))
+        .filter(|target| {
+            !target.is_empty()
+                && target
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
+        })
+        .collect()
+}
+
+/// The words of `text` that name a path under one of [`REFERENCE_ROOTS`], cut before the first component holding a wildcard or a placeholder.
+fn named_paths(text: &str) -> Vec<String> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || "._-/*<>:%@".contains(c)))
+        .filter(|word| {
+            word.split_once('/')
+                .is_some_and(|(first, _)| REFERENCE_ROOTS.contains(&first))
+        })
+        .map(|word| {
+            word.trim_end_matches(['.', ':'])
+                .split('/')
+                .take_while(|part| !part.contains(['*', '<', '>']))
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .filter(|path| !path.starts_with(BUILD_OUTPUT))
+        .collect()
+}
+
+/// The files named `<name>.cddl` in `text`. The grammar is Markdown, so there are none to name.
+fn named_cddl_files(text: &str) -> Vec<&str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || "._-/".contains(c)))
+        .filter(|word| {
+            word.split_once(".cddl")
+                .is_some_and(|(stem, _)| stem.ends_with(|c: char| c.is_ascii_alphanumeric()))
+        })
+        .collect()
+}
+
+/// Every mention, in the Markdown, Rust and TOML files under `root`, of a repository path that does not exist. A path is looked up from `root` and from the directory of the file that names it.
+fn check_references(root: &Path) -> Result<Vec<String>, String> {
+    let mut problems = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    let mut read = 0usize;
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+            if path.is_dir() {
+                if !path.ends_with(".git") && !path.ends_with("target") {
+                    pending.push(path);
+                }
+                continue;
+            }
+            let extension = path.extension().and_then(|e| e.to_str());
+            if !matches!(extension, Some("md" | "rs" | "toml")) {
+                continue;
+            }
+            let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            read += 1;
+            let shown = path.strip_prefix(root).unwrap_or(&path).display();
+            if extension == Some("md") {
+                for link in relative_links(&text) {
+                    if !dir.join(link).exists() {
+                        problems.push(format!("{shown}: link to {link}"));
+                    }
+                }
+            }
+            for named in named_paths(&text) {
+                if !root.join(&named).exists() && !dir.join(&named).exists() {
+                    problems.push(format!("{shown}: path {named}"));
+                }
+            }
+            for named in named_cddl_files(&text) {
+                problems.push(format!("{shown}: file {named}"));
+            }
+        }
+    }
+    if read == 0 {
+        return Err(format!("{} holds no file to check", root.display()));
+    }
+    problems.sort();
+    problems.dedup();
+    Ok(problems)
 }
 
 fn emit_c_header(root: &Path) -> Result<PathBuf, String> {
@@ -900,6 +1001,23 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::CheckReferences => match check_references(&root) {
+            Ok(problems) if problems.is_empty() => {
+                println!("check-references PASSED");
+                ExitCode::SUCCESS
+            }
+            Ok(problems) => {
+                eprintln!("check-references FAILED, not in the repository:");
+                for problem in problems {
+                    eprintln!("  {problem}");
+                }
+                ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("check-references failed: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Command::EmitCHeader => match emit_c_header(&root) {
             Ok(_) => ExitCode::SUCCESS,
             Err(e) => {
@@ -950,16 +1068,48 @@ mod tests {
     }
 
     #[test]
+    fn references_are_read_from_links_prose_and_comments() {
+        assert_eq!(
+            relative_links("[a](b.md#c) [d](https://example.com) [e](#f)"),
+            ["b.md"]
+        );
+        // Assembled here because this file is itself checked.
+        let gone = ["sp", "ec/gone"].concat();
+        assert_eq!(
+            named_paths(&format!(
+                "`{gone}`, conformance/*.json, https://example.com/{gone}"
+            )),
+            [gone, "conformance".to_owned()]
+        );
+        let grammar = ["frame", ".cddl"].concat();
+        assert_eq!(
+            named_cddl_files(&format!("`{grammar}`, `.cddl`, `*.cddl`, cddl.js")),
+            [grammar]
+        );
+    }
+
+    #[test]
+    fn a_missing_path_is_reported_and_the_repository_has_none() {
+        let dir = repo_root().join("rust/target/check-references-test");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.md"), "[b](gone.md)").unwrap();
+        assert_eq!(
+            check_references(&dir),
+            Ok(vec!["a.md: link to gone.md".to_owned()])
+        );
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(check_references(&dir).is_err());
+        assert_eq!(check_references(&repo_root()), Ok(Vec::new()));
+    }
+
+    #[test]
     fn kernel_golden_vectors_and_pure_rust_guard_pass() {
         let root = repo_root();
         assert_eq!(check_pure_rust(&root), Ok(()));
 
-        let path = root.join("conformance/kernel-vectors.json");
-        if !path.exists() {
-            emit_vectors(&root).unwrap();
-        }
-        let vecs: KernelGoldenVectors =
-            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let committed = fs::read_to_string(kernel_vectors_file(&root)).unwrap();
+        assert_eq!(committed, kernel_vectors().unwrap());
+        let vecs: KernelGoldenVectors = serde_json::from_str(&committed).unwrap();
         assert_eq!(vecs.frames.len(), 11);
 
         for entry in &vecs.frames {

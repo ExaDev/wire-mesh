@@ -7,7 +7,7 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A new push to a pull request supersedes that PR's in-flight run. A push to main never cancels: the release job publishes to npm and pushes a release commit and tags mid-run, and cancelling it partway would leave a published package with no committed version bump.
+# A new push to a pull request supersedes that PR's in-flight run. A push to main never cancels: the publish job uploads several crates in turn, and cancelling it partway would leave a release half published.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -26,7 +26,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           components: clippy, rustfmt
-          # check-members.sh checks the wasm crate on wasm32.
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -49,7 +48,7 @@ jobs:
         working-directory: rust
         run: cargo test -- --test-threads=2
 
-      - name: Conformance-check every golden vector byte-exactly
+      - name: Check the specification and every golden vector against it
         working-directory: rust
         run: cargo run --bin conformance-check
 
@@ -57,13 +56,17 @@ jobs:
         working-directory: rust
         run: cargo run -p xtask -- check-pure-rust
 
+      - name: Every repository path the docs and comments name exists
+        working-directory: rust
+        run: cargo run -p xtask -- check-references
+
   rust-version:
     name: rust-version floor
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      # The toolchain is the workspace's declared rust-version; check-deny-policy.py fails when the two differ, or when the declared version is not the highest any dependency needs.
+      # The toolchain is the workspace's declared rust-version in rust/Cargo.toml, so the two are changed together.
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: "1.88"
