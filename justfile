@@ -82,7 +82,7 @@ hub-test:
     }
     : > rust/target/hub-serve.log
     serve no
-    curl -fsS http://localhost:8787/health/hub | grep '"ok":true'
+    curl -fsS http://localhost:8787/health/hub | grep '"ok":true' | grep '"seesSource":true'
     curl -fsS http://localhost:8787/ | grep 'wire-mesh console'
     curl -fsS http://localhost:8787/manifest.webmanifest | grep 'wire-mesh console'
     curl -fsS http://localhost:8787/any/other/page | grep 'wire-mesh console'

@@ -12,8 +12,9 @@ use futures_core::Stream;
 use wire_mesh_core::domain::{
     AdvertRefusalReason, DeviceProofOptions, DeviceProofRejection, HubConnection, HubMailbox,
     ProofRefusalReason, RelayConnectionRestore, RelayConnectionState, RelayHub, RelayHubOptions,
+    Unrecorded,
 };
-use wire_mesh_core::ports::{Clock, Connection, CoreError};
+use wire_mesh_core::ports::{Clock, Connection, CoreError, SourceTag};
 use wire_mesh_wire::value::CborValue;
 use wire_mesh_wire::{decode_exact, decode_message, encode_frame, to_vec, Frame, MessageFault};
 
@@ -55,6 +56,9 @@ pub trait HubSocket: Send + Sync + 'static {
 
     /// What [`HubSocket::keep`] last kept, whichever hub called it.
     fn kept(&self) -> Kept;
+
+    /// Where its client connected from, whichever hub accepted it, or `None` when that was not noted.
+    fn source(&self) -> Option<SourceTag>;
 }
 
 /// What a socket was found to keep.
@@ -95,6 +99,10 @@ impl<S: HubSocket> Connection for SocketConnection<S> {
 
     async fn close(&mut self) -> Result<(), CoreError> {
         self.0.close(CLOSE_NORMAL, "hub closing connection")
+    }
+
+    fn source(&self) -> Option<SourceTag> {
+        self.0.source()
     }
 }
 
@@ -190,8 +198,14 @@ impl<S: HubSocket> HibernatingHub<S> {
                     ProofRefusalReason::Rejected(DeviceProofRejection::BadSignature) => {
                         "refused a proof whose signature does not verify"
                     }
-                    ProofRefusalReason::NotRemembered => {
+                    ProofRefusalReason::NotRemembered(Unrecorded::Full) => {
                         "the record of proven devices is full, so one was not added"
+                    }
+                    ProofRefusalReason::NotRemembered(Unrecorded::ConnectionLimit) => {
+                        "a proven device was not recorded: its connection has proven too many"
+                    }
+                    ProofRefusalReason::NotRemembered(Unrecorded::SourceLimit) => {
+                        "a proven device was not recorded: its source has added too many today"
                     }
                 });
             }));

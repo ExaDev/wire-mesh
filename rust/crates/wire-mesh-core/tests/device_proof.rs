@@ -13,7 +13,7 @@ use wire_mesh_core::adapters::{
 use wire_mesh_core::domain::session::{GossipConfig, HANDSHAKE_TIMEOUT};
 use wire_mesh_core::domain::{
     DataFrame, DeviceProofOptions, HandlerRegistry, HubMailbox, MailboxLimits, ProvenDevices,
-    RelayHub, RelayHubOptions, Session, SessionEvent, SessionOptions,
+    ProvenLimits, RelayHub, RelayHubOptions, Session, SessionEvent, SessionOptions,
 };
 use wire_mesh_core::ports::{
     Connection, Identity, KeyValueStorage, ListenGuard, OnConnection, Transport,
@@ -33,7 +33,7 @@ fn hub(names: &[&str], identity: Arc<NodeIdentity>) -> Arc<RelayHub> {
     ));
     options.device_proof = Some(DeviceProofOptions {
         hub_names: names.iter().map(|name| (*name).to_owned()).collect(),
-        proven: ProvenDevices::new(storage, 100),
+        proven: ProvenDevices::new(storage, ProvenLimits::default()),
         required_for_writes: true,
     });
     Arc::new(RelayHub::new(options))

@@ -9,7 +9,7 @@ use futures_core::Stream;
 use wire_mesh_core::adapters::{NodeIdentity, WsTransport};
 use wire_mesh_core::domain::{prove_device, sign_peer_advert};
 use wire_mesh_core::ports::{Connection, Identity, Transport};
-use wire_mesh_wire::data::{DataEntriesFrame, DataHaveFrame, DataRequestFrame};
+use wire_mesh_wire::data::{DataEntriesFrame, DataHaveFrame, DataRequestFrame, DataResetFrame};
 use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::transport::{
     DeviceChallengeFrame, GossipFrame, PeerAdvert, PingFrame, RelayConnectFrame, RelayDataFrame,
@@ -28,7 +28,7 @@ const REFUSED: &str = "hub-check/refused";
 /// What the check may leave behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mailbox {
-    /// Reads storage and writes nothing. A hub never evicts a log and holds a bounded number of them, so a check that stored one each time would in the end fill it.
+    /// Reads storage and writes nothing. A hub holds a bounded number of logs, fewer still from one address, and keeps those of proven devices for good, so a check that stored one each time would in the end be refused.
     ReadOnly,
     /// Also stores a log and reads it back, announces a gateway's many devices and has devices prove themselves, which a hub never forgets, for a hub of its own whose storage is thrown away.
     Store {
@@ -323,6 +323,39 @@ impl Proven {
     }
 }
 
+/// Has a device write a log, start it over and write another.
+async fn start_over(url: &str, now: i64, reader: &mut Client) -> Result<(), String> {
+    let mut owner = Client::connect("starting over", NodeIdentity::generate_es256(), url).await?;
+    let device = owner.device();
+    let reset = Frame::DataReset(DataResetFrame { peer: device });
+    owner.gossip(CARRIED, now).await?;
+    owner.prove().await?;
+    owner.append(device, 0, b"to be removed").await?;
+    // Nobody else can, and the owner is told when it is done.
+    reader.send(reset.clone()).await?;
+    reader.settle().await?;
+    owner.offer(device, 2).await?;
+    owner
+        .expect(
+            "a request for the rest of the log",
+            |frame| matches!(frame, Frame::DataRequest(r) if r.peer == device && r.from_seq == 1),
+        )
+        .await?;
+    owner.send(reset).await?;
+    owner
+        .expect(
+            "word that the log is empty",
+            |frame| matches!(frame, Frame::DataHave(have) if have.peer == device && have.head_seq == 0),
+        )
+        .await?;
+    for (from_seq, entry) in LOG.iter().enumerate() {
+        owner.append(device, from_seq, entry).await?;
+    }
+    owner.settle().await?;
+    read_log(device, reader).await?;
+    owner.connection.close().await.map_err(|e| e.to_string())
+}
+
 fn names(frame: &Frame, wanted: impl Fn(&PeerAdvert) -> bool) -> bool {
     matches!(frame, Frame::Gossip(gossip) if gossip.peers.iter().any(wanted))
 }
@@ -433,6 +466,8 @@ pub async fn run(url: &str, idle: Duration, mailbox: Mailbox) -> Result<(), Stri
             let mut proven = Proven::leave_behind(url, now).await?;
             proven.is_left_alone(&mut b).await?;
             println!("ok: a proven device is taken from no unproven connection");
+            start_over(url, now, &mut b).await?;
+            println!("ok: a device started its log over");
             Some(proven)
         }
     };

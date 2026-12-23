@@ -236,6 +236,28 @@ pub async fn handle_data_entries(
     Ok(DataEntriesOutcome::Applied)
 }
 
+/// How many entries [`clear_log`] removes at a time.
+const CLEARED_AT_ONCE: u64 = 128;
+
+/// Removes `peer`'s log. The caller must keep it from being written meanwhile, as [`handle_data_entries`] says.
+///
+/// The head goes down before the entries it covered are removed, so a failure part way leaves a shorter log without a hole.
+///
+/// # Errors
+///
+/// A storage error.
+pub async fn clear_log(storage: &dyn KeyValueStorage, peer: &DeviceId) -> Result<(), CoreError> {
+    let mut head = read_head_seq(storage, peer).await?;
+    while head > 0 {
+        let kept = head.saturating_sub(CLEARED_AT_ONCE);
+        write_head_seq(storage, peer, kept).await?;
+        let removed: Vec<String> = (kept + 1..=head).map(|seq| entry_key(peer, seq)).collect();
+        storage.delete_all(&removed).await?;
+        head = kept;
+    }
+    storage.delete(&head_key(peer)).await
+}
+
 /// The entries this store holds for `peer` after `from_seq_exclusive`, in sequence order: the local read side of [`append_own_entry`] and [`handle_data_entries`], for replaying a log directly rather than syncing it.
 ///
 /// # Errors
@@ -295,6 +317,23 @@ mod tests {
                 .expect("get"),
             Some(b"x".to_vec())
         );
+    }
+
+    #[tokio::test]
+    async fn a_cleared_log_leaves_nothing_and_no_other_log_changes() {
+        let storage = MemoryStorage::new();
+        for _ in 0..CLEARED_AT_ONCE * 2 + 1 {
+            append_own_entry(&storage, &OWN, b"x".to_vec())
+                .await
+                .expect("append");
+        }
+        append_own_entry(&storage, &PEER, b"y".to_vec())
+            .await
+            .expect("append");
+        clear_log(&storage, &OWN).await.expect("clear");
+        let keys = storage.keys("").await.expect("keys");
+        assert_eq!(keys, [entry_key(&PEER, 1), head_key(&PEER)]);
+        clear_log(&storage, &OWN).await.expect("clear nothing");
     }
 
     #[tokio::test]
