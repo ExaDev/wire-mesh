@@ -127,6 +127,11 @@ impl LanDiscovery {
         raw_socket
             .set_reuse_address(true)
             .map_err(|error| CoreError::Transport(format!("set_reuse_address failed: {error}")))?;
+        // Every peer on a host listens on the same port. SO_REUSEADDR alone allows that on Linux; on Apple's BSD sockets a second bind to the wildcard address also needs SO_REUSEPORT, and a multicast datagram still reaches every socket.
+        #[cfg(target_vendor = "apple")]
+        raw_socket
+            .set_reuse_port(true)
+            .map_err(|error| CoreError::Transport(format!("set_reuse_port failed: {error}")))?;
         raw_socket
             .bind(&SockAddr::from(bind_socket_addr))
             .map_err(|error| {
@@ -503,6 +508,34 @@ mod tests {
 
         listener.close();
         announcer.close();
+    }
+
+    #[tokio::test]
+    async fn two_peers_on_one_host_share_the_port_and_hear_each_other() {
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock(TEST_NOW_MS));
+        let bind = |port| {
+            LanDiscovery::bind(
+                config_for(port, None, vec!["192.0.2.10:4000".to_owned()]),
+                Arc::new(NodeIdentity::generate_ed25519()),
+                Arc::clone(&clock),
+            )
+        };
+        let (first, mut heard_by_first) = bind(0).await.expect("bind first");
+        let port = first.local_addr().port();
+        let (second, mut heard_by_second) = bind(port).await.expect("bind second");
+
+        first.announce().await.expect("first announces");
+        second.announce().await.expect("second announces");
+        for (heard, other) in [
+            (&mut heard_by_first, &second),
+            (&mut heard_by_second, &first),
+        ] {
+            let peer = tokio::time::timeout(Duration::from_secs(5), heard.recv())
+                .await
+                .expect("the other peer is heard")
+                .expect("event channel open");
+            assert_eq!(peer.advert.device, *other.identity.device_id());
+        }
     }
 
     #[tokio::test]
