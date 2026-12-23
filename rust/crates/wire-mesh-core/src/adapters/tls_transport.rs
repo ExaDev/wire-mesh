@@ -7,6 +7,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{DerSignature, SigningKey as P256SigningKey};
 use rand::rngs::OsRng;
@@ -91,6 +92,40 @@ impl TlsIdentity {
         let cert_der = encode_self_signed_p256_cert(&signing, pubkey_bytes);
         Ok(Self {
             cert_der,
+            key_pkcs8_der,
+        })
+    }
+
+    /// Builds a self-signed Ed25519 certificate and PKCS#8 private key from the
+    /// 32-byte secret of an Ed25519 node identity, so the device-id TLS
+    /// authenticates is that identity's own. The same secret always gives the
+    /// same certificate.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Crypto`] when `secret` is not 32 bytes.
+    pub fn from_ed25519_secret(secret: &[u8]) -> Result<Self, CoreError> {
+        let secret: &[u8; 32] = secret.try_into().map_err(|_| {
+            CoreError::Crypto(format!(
+                "an Ed25519 secret is 32 bytes, not {}",
+                secret.len()
+            ))
+        })?;
+        let signing = Ed25519SigningKey::from_bytes(secret);
+        let public_key = signing.verifying_key().to_bytes();
+        // OID 1.3.101.112 (id-Ed25519, RFC 8410), which names both the key and the signature algorithm and takes no parameters.
+        let algorithm = der_seq(&[&[0x06, 0x03, 0x2b, 0x65, 0x70]]);
+        let tbs = encode_tbs_certificate(&algorithm, &algorithm, &public_key);
+        let signature = ed25519_dalek::Signer::sign(&signing, &tbs).to_bytes();
+        let mut wrapped_secret = der_tlv(0x04, secret);
+        let key_pkcs8_der = der_seq(&[
+            &[0x02, 0x01, 0x00],
+            &algorithm,
+            &der_tlv(0x04, &wrapped_secret),
+        ]);
+        wrapped_secret.zeroize();
+        Ok(Self {
+            cert_der: der_seq(&[&tbs, &algorithm, &der_bit_string(&signature)]),
             key_pkcs8_der,
         })
     }
@@ -561,6 +596,17 @@ fn encode_p256_pkcs8(secret: &[u8], pubkey_sec1: &[u8]) -> Vec<u8> {
 fn encode_self_signed_p256_cert(signing: &P256SigningKey, pubkey_sec1: &[u8]) -> Vec<u8> {
     // OID 1.2.840.10045.4.3.2 (ecdsa-with-SHA256)
     let sig_alg = der_seq(&[&[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]]);
+    let key_alg = der_seq(&[
+        &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01],
+        &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07],
+    ]);
+    let tbs = encode_tbs_certificate(&sig_alg, &key_alg, pubkey_sec1);
+    let signature: DerSignature = signing.sign(&tbs);
+    der_seq(&[&tbs, &sig_alg, &der_bit_string(signature.as_bytes())])
+}
+
+/// The to-be-signed part of a self-signed certificate over `public_key`, given the DER `AlgorithmIdentifier`s of its signature and of its key.
+fn encode_tbs_certificate(sig_alg: &[u8], key_alg: &[u8], public_key: &[u8]) -> Vec<u8> {
     // CN=wire-mesh
     let cn_attr = der_seq(&[
         &[0x06, 0x03, 0x55, 0x04, 0x03],
@@ -573,31 +619,23 @@ fn encode_self_signed_p256_cert(signing: &P256SigningKey, pubkey_sec1: &[u8]) ->
         &der_tlv(0x18, b"19700101000000Z"),
         &der_tlv(0x18, b"20991231235959Z"),
     ]);
-    let spki = der_seq(&[
-        &der_seq(&[
-            &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01],
-            &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07],
-        ]),
-        &der_bit_string(pubkey_sec1),
-    ]);
+    let spki = der_seq(&[key_alg, &der_bit_string(public_key)]);
     // Derive a deterministic positive 8-byte serial from the public key bytes.
-    let dev = derive_device_id_from_public_key(pubkey_sec1);
+    let dev = derive_device_id_from_public_key(public_key);
     let mut serial = dev.0[..8].to_vec();
     serial[0] &= 0x7f;
     if serial[0] == 0 {
         serial[0] = 0x01;
     }
-    let tbs = der_seq(&[
+    der_seq(&[
         &der_tlv(0xa0, &[0x02, 0x01, 0x02]),
         &der_tlv(0x02, &serial),
-        &sig_alg,
+        sig_alg,
         &name,
         &validity,
         &name,
         &spki,
-    ]);
-    let signature: DerSignature = signing.sign(&tbs);
-    der_seq(&[&tbs, &sig_alg, &der_bit_string(signature.as_bytes())])
+    ])
 }
 
 fn decode_first_pem_block(pem: &str, label: &str) -> Result<Vec<u8>, CoreError> {
@@ -680,6 +718,56 @@ mod tests {
             id1.device_id().expect("dev"),
             derive_device_id_from_public_key(&pubkey)
         );
+    }
+
+    #[tokio::test]
+    async fn an_ed25519_node_identity_is_the_device_each_side_of_mutual_tls_authenticates() {
+        use crate::adapters::NodeIdentity;
+        use crate::ports::Identity;
+
+        let server_node = NodeIdentity::generate_ed25519();
+        let client_node = NodeIdentity::generate_ed25519();
+        let tls = |node: &NodeIdentity| {
+            TlsIdentity::from_ed25519_secret(node.export_secret().as_slice()).expect("tls identity")
+        };
+        assert_eq!(
+            tls(&server_node).device_id().expect("device id"),
+            *server_node.device_id()
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Box<dyn Connection>>();
+        let guard = TlsTransport::new(tls(&server_node))
+            .require_client_cert(true)
+            .listen(
+                "127.0.0.1:0",
+                Arc::new(move |conn| {
+                    let _ = tx.send(conn);
+                }),
+            )
+            .await
+            .expect("listen");
+        let dialled = TlsTransport::new(tls(&client_node))
+            .with_expected_server_peer(Some(*server_node.device_id()))
+            .connect(&guard.address())
+            .await
+            .expect("connect");
+        let accepted = rx.recv().await.expect("accepted");
+        assert_eq!(dialled.peer_device_id(), Some(*server_node.device_id()));
+        assert_eq!(accepted.peer_device_id(), Some(*client_node.device_id()));
+
+        let other = NodeIdentity::generate_ed25519();
+        assert!(TlsTransport::new(tls(&client_node))
+            .with_expected_server_peer(Some(*other.device_id()))
+            .connect(&guard.address())
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn an_ed25519_secret_of_another_length_is_refused() {
+        for length in [0, 31, 33] {
+            assert!(TlsIdentity::from_ed25519_secret(&vec![7; length]).is_err());
+        }
     }
 
     #[tokio::test]
