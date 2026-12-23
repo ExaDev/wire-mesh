@@ -18,7 +18,7 @@ use wire_mesh_core::domain::{
 use wire_mesh_core::ports::{
     Connection, Identity, KeyValueStorage, ListenGuard, OnConnection, Transport,
 };
-use wire_mesh_wire::data::DataHaveFrame;
+use wire_mesh_wire::data::{DataEntriesFrame, DataHaveFrame};
 use wire_mesh_wire::identity::DeviceId;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -199,6 +199,41 @@ async fn a_session_over_an_accepted_connection_answers_no_challenge() {
     .expect("session");
     let device = *identity.device_id();
     assert!(!offers_its_log(&session, &mut events, device, SILENCE).await);
+}
+
+#[tokio::test]
+async fn a_session_has_the_hub_empty_its_own_log() {
+    let (_guard, address) = ws_hub(NodeIdentity::generate_ed25519()).await;
+    let identity = Arc::new(NodeIdentity::generate_ed25519());
+    let device = *identity.device_id();
+    let connection = WsTransport::new().connect(&address).await.expect("dial");
+    let (session, mut events) = session(connection, &identity, SessionOptions::new()).await;
+    assert!(offers_its_log(&session, &mut events, device, TIMEOUT).await);
+    session
+        .send_data_frame(DataFrame::Entries(DataEntriesFrame {
+            peer: device,
+            from_seq: 0,
+            entries: vec![b"entry".to_vec()],
+        }))
+        .await
+        .expect("send");
+    assert!(!offers_its_log(&session, &mut events, device, SILENCE).await);
+    session.reset_log(device).await.expect("reset");
+    let emptied = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if let Some(SessionEvent::Data { frame }) = events.recv().await {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("an answer");
+    let expected = DataHaveFrame {
+        peer: device,
+        head_seq: 0,
+    };
+    assert!(matches!(emptied, DataFrame::Have(have) if have == expected));
+    assert!(offers_its_log(&session, &mut events, device, TIMEOUT).await);
 }
 
 #[tokio::test]
