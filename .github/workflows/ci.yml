@@ -129,12 +129,14 @@ jobs:
       - name: Use the running Worker as clients do
         run: just hub-test
 
-      # The built Worker, to run by hand against clients and stored data this repository does not hold.
+      # The built Worker and the tool that checks a hub, to run by hand against clients, stored data and hubs this repository does not hold.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ !cancelled() }}
         with:
           name: hub-worker
-          path: rust/target/hub-worker
+          path: |
+            rust/target/hub-worker
+            rust/target/debug/hub-deploy
           retention-days: 7
 
   # The crates published to crates.io, packaged and verified as crates.io would receive them, without uploading anything: each one's version is checked against the workspace version and sibling path requirements, the files each would ship are listed, and the publish dry run packages them together in dependency order and builds each from its own package against the others (a crate crates.io does not hold yet resolves from that set). A version crates.io already holds is a warning in a dry run, so this passes between releases too. Publishable crates are discovered dynamically from cargo metadata (where publish is unset or non-empty), so a crate that becomes publishable is covered without an edit here.
