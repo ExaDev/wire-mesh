@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use ed25519_dalek::SigningKey;
 use fabric_schema::identity::HostId;
 use fabric_traits::FabricError;
-use tokio::net::TcpStream;
+use wire_mesh_core::adapters::{TlsIdentity, TlsTransport};
 use wire_mesh_tokio::cluster_rpc::{
     call_unix_socket, read_rpc_frame, sign_envelope, write_rpc_frame, ClusterRpcEnvelope,
     ClusterRpcNode, ClusterRpcOp, WalSyncRequest, WalSyncResponse,
@@ -36,9 +36,16 @@ async fn m7_1_multi_daemon_cluster_rpc_handshakes_quorum_wal_and_unix_socket() {
     let sock2 = dir2.path().join("fabricd.sock");
     let sock3 = dir3.path().join("fabricd.sock");
 
-    let n1 = ClusterRpcNode::bind(dir1.path(), sk1, id1, loopback, Some(sock1.clone()), None)
-        .await
-        .unwrap();
+    let n1 = ClusterRpcNode::bind(
+        dir1.path(),
+        sk1.clone(),
+        id1,
+        loopback,
+        Some(sock1.clone()),
+        None,
+    )
+    .await
+    .unwrap();
     let n2 = ClusterRpcNode::bind(dir2.path(), sk2.clone(), id2, loopback, Some(sock2), None)
         .await
         .unwrap();
@@ -64,7 +71,7 @@ async fn m7_1_multi_daemon_cluster_rpc_handshakes_quorum_wal_and_unix_socket() {
     assert_eq!(n2.authenticated_peers().await, vec![id1]);
     assert_eq!(n3.authenticated_peers().await, vec![id1]);
 
-    // 2. Forged signature / wrong key must fail closed.
+    // 2. Forged signature / wrong key must fail closed, even on a connection its sender authenticated.
     let rogue_sk = SigningKey::from_bytes(&[99u8; 32]);
     let forged = sign_envelope(
         &rogue_sk,
@@ -73,10 +80,16 @@ async fn m7_1_multi_daemon_cluster_rpc_handshakes_quorum_wal_and_unix_socket() {
         ClusterRpcOp::PeerPing,
         b"forged".to_vec(),
     );
-    let mut tcp = TcpStream::connect(n2.tcp_addr()).await.unwrap();
-    write_rpc_frame(&mut tcp, &forged).await.unwrap();
-    let forged_resp: ClusterRpcEnvelope = read_rpc_frame(&mut tcp).await.unwrap();
+    let tls_identity =
+        |key: &SigningKey| TlsIdentity::from_ed25519_secret(&key.to_bytes()).unwrap();
+    let mut connection = TlsTransport::new(tls_identity(&sk1))
+        .connect_authenticated(n2.tcp_addr(), tls_identity(&sk2).device_id().unwrap())
+        .await
+        .unwrap();
+    write_rpc_frame(&mut connection, &forged).await.unwrap();
+    let forged_resp: ClusterRpcEnvelope = read_rpc_frame(&mut connection).await.unwrap();
     assert_eq!(forged_resp.op, ClusterRpcOp::Error);
+    assert!(String::from_utf8_lossy(&forged_resp.payload).contains("signature invalid"));
 
     // 3. Append quorum WAL entry across all 3 peers.
     let e1 = n1
