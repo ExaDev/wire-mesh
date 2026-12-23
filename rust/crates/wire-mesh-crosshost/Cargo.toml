@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 wire-mesh-wire = { path = "../wire-mesh-wire" }
-wire-mesh-core = { path = "../wire-mesh-core" }
+wire-mesh-core = { path = "../wire-mesh-core", features = ["hole-punching", "websocket"] }
 wire-mesh-threshold = { path = "../wire-mesh-threshold" }
 wire-mesh-kernel = { path = "../wire-mesh-kernel" }
 wire-mesh-tokio = { path = "../wire-mesh-tokio" }
@@ -27,7 +27,7 @@ ed25519-dalek = { workspace = true }
 futures-core = { workspace = true }
 minicbor = { workspace = true }
 sha2 = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["io-std"] }
 
 [lints]
 workspace = true
