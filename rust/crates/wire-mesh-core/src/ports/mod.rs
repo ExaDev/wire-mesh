@@ -8,7 +8,7 @@ pub mod transport;
 pub use clock::Clock;
 pub use identity::Identity;
 pub use storage::KeyValueStorage;
-pub use transport::{Connection, ListenGuard, OnConnection, Transport};
+pub use transport::{Connection, ListenGuard, OnConnection, Stopped, Transport};
 
 /// The error type every port and adapter reports through.
 #[derive(Debug, Clone, PartialEq, Eq)]

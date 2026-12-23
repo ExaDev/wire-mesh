@@ -14,13 +14,8 @@ use tokio::task::AbortHandle;
 
 use crate::adapters::framing::FramedConnection;
 pub use crate::adapters::framing::MAX_FRAME_BYTES;
+use crate::adapters::listener::{accept_until_fatal, ListenerStatus};
 use crate::ports::{Connection, CoreError, ListenGuard, OnConnection, Transport};
-
-/// How many consecutive `accept()` failures a listener tolerates before
-/// stopping, and how long it pauses between them (bounded backoff instead
-/// of a hot spin on persistent errors such as EMFILE).
-const ACCEPT_ERROR_LIMIT: u32 = 32;
-const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TcpTransport;
@@ -70,35 +65,25 @@ impl Transport for TcpTransport {
         let local = listener
             .local_addr()
             .map_err(|e| CoreError::Transport(format!("local_addr failed: {e}")))?;
-        let task = tokio::spawn(async move {
-            let mut consecutive_errors = 0u32;
-            loop {
-                let (stream, _peer) = match listener.accept().await {
-                    Ok(accepted) => accepted,
-                    // A persistent accept failure (e.g. EMFILE under fd
-                    // exhaustion) would otherwise hot-spin, so back off
-                    // briefly and give up after a sustained run of them —
-                    // fail-closed rather than burning a core forever.
-                    Err(e) => {
-                        consecutive_errors += 1;
-                        if consecutive_errors >= ACCEPT_ERROR_LIMIT {
-                            eprintln!("tcp accept failed {consecutive_errors} times in a row ({e}); listener stopping");
-                            return;
-                        }
-                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
-                        continue;
-                    }
-                };
-                consecutive_errors = 0;
-                let (read_half, write_half) = stream.into_split();
-                on_connection(Box::new(FramedConnection::from_split(
-                    read_half, write_half, None, "tcp",
-                )));
-            }
+        let status = ListenerStatus::default();
+        let task = status.spawn(async move {
+            accept_until_fatal(
+                "tcp",
+                || listener.accept(),
+                move |(stream, _peer)| {
+                    let (read_half, write_half) = stream.into_split();
+                    on_connection(Box::new(FramedConnection::from_split(
+                        read_half, write_half, None, "tcp",
+                    )));
+                },
+            )
+            .await
         });
+
         Ok(Box::new(TcpListenGuard {
             local,
-            abort: task.abort_handle(),
+            abort: task,
+            status,
         }))
     }
 }
@@ -106,6 +91,7 @@ impl Transport for TcpTransport {
 pub struct TcpListenGuard {
     local: SocketAddr,
     abort: AbortHandle,
+    status: ListenerStatus,
 }
 
 impl TcpListenGuard {
@@ -116,6 +102,10 @@ impl TcpListenGuard {
 }
 
 impl ListenGuard for TcpListenGuard {
+    fn stopped(&self) -> crate::ports::Stopped {
+        self.status.stopped()
+    }
+
     fn address(&self) -> String {
         self.local.to_string()
     }
@@ -231,5 +221,20 @@ mod tests {
             client_frames.next().await.is_none(),
             "receive stream ends after close"
         );
+    }
+
+    #[tokio::test]
+    async fn the_guard_reports_its_listener_stopped_only_once_it_is() {
+        let guard = TcpTransport::new()
+            .listen("127.0.0.1:0", std::sync::Arc::new(|_| {}))
+            .await
+            .expect("listen");
+        let mut stopped = guard.stopped();
+        let running = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(running, &mut stopped).await.is_err());
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(10), stopped)
+            .await
+            .expect("told");
     }
 }

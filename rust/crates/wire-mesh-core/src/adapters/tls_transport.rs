@@ -30,12 +30,10 @@ use wire_mesh_wire::identity::DeviceId;
 use zeroize::Zeroize;
 
 use crate::adapters::framing::FramedConnection;
+use crate::adapters::listener::{accept_until_fatal, ListenerStatus};
 use crate::adapters::node_identity::derive_device_id_from_public_key;
 use crate::adapters::tcp_transport::parse_host_port;
 use crate::ports::{Connection, CoreError, ListenGuard, OnConnection, Transport};
-
-const ACCEPT_ERROR_LIMIT: u32 = 32;
-const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// How long an accepted connection may take to complete the TLS handshake before it is closed. A handshake is a few round trips, and a client that never finishes one would otherwise hold a socket and a task for as long as it likes without having authenticated.
 const ACCEPT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -423,50 +421,43 @@ impl Transport for TlsTransport {
             .map_err(|e| CoreError::Transport(format!("local_addr failed: {e}")))?;
 
         let handshake_timeout = self.accept_handshake_timeout;
-        let task = tokio::spawn(async move {
-            let mut consecutive_errors = 0u32;
-            loop {
-                let (stream, _peer) = match listener.accept().await {
-                    Ok(accepted) => accepted,
-                    Err(e) => {
-                        consecutive_errors += 1;
-                        if consecutive_errors >= ACCEPT_ERROR_LIMIT {
-                            eprintln!("tls accept failed {consecutive_errors} times in a row ({e}); listener stopping");
+        let status = ListenerStatus::default();
+        let task = status.spawn(async move {
+            accept_until_fatal(
+                "tls",
+                || listener.accept(),
+                move |(stream, _peer)| {
+                    let acceptor = acceptor.clone();
+                    let on_connection = Arc::clone(&on_connection);
+                    tokio::spawn(async move {
+                        let Ok(Ok(tls_stream)) =
+                            tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await
+                        else {
                             return;
-                        }
-                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
-                        continue;
-                    }
-                };
-                consecutive_errors = 0;
-                let acceptor = acceptor.clone();
-                let on_connection = Arc::clone(&on_connection);
-                tokio::spawn(async move {
-                    let Ok(Ok(tls_stream)) =
-                        tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await
-                    else {
-                        return;
-                    };
-                    let peer_device_id = tls_stream
-                        .get_ref()
-                        .1
-                        .peer_certificates()
-                        .and_then(|certs| certs.first())
-                        .and_then(|cert| derive_peer_device_id(cert.as_ref()).ok());
-                    let (read_half, write_half) = tokio::io::split(tls_stream);
-                    on_connection(Box::new(FramedConnection::from_split(
-                        read_half,
-                        write_half,
-                        peer_device_id,
-                        "tls",
-                    )));
-                });
-            }
+                        };
+                        let peer_device_id = tls_stream
+                            .get_ref()
+                            .1
+                            .peer_certificates()
+                            .and_then(|certs| certs.first())
+                            .and_then(|cert| derive_peer_device_id(cert.as_ref()).ok());
+                        let (read_half, write_half) = tokio::io::split(tls_stream);
+                        on_connection(Box::new(FramedConnection::from_split(
+                            read_half,
+                            write_half,
+                            peer_device_id,
+                            "tls",
+                        )));
+                    });
+                },
+            )
+            .await
         });
 
         Ok(Box::new(TlsListenGuard {
             local,
-            abort: task.abort_handle(),
+            abort: task,
+            status,
         }))
     }
 }
@@ -474,9 +465,14 @@ impl Transport for TlsTransport {
 pub struct TlsListenGuard {
     local: SocketAddr,
     abort: AbortHandle,
+    status: ListenerStatus,
 }
 
 impl ListenGuard for TlsListenGuard {
+    fn stopped(&self) -> crate::ports::Stopped {
+        self.status.stopped()
+    }
+
     fn address(&self) -> String {
         self.local.to_string()
     }
@@ -1105,5 +1101,21 @@ mod tests {
             .expect("listen");
         let err = client.connect(&guard.address()).await.err();
         assert!(err.is_some(), "mismatched peer device-id must fail");
+    }
+
+    #[tokio::test]
+    async fn the_guard_reports_its_listener_stopped_only_once_it_is() {
+        let guard =
+            TlsTransport::new(TlsIdentity::from_p256_secret(&[0x42u8; 32]).expect("identity"))
+                .listen("127.0.0.1:0", std::sync::Arc::new(|_| {}))
+                .await
+                .expect("listen");
+        let mut stopped = guard.stopped();
+        let running = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(running, &mut stopped).await.is_err());
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(10), stopped)
+            .await
+            .expect("told");
     }
 }
