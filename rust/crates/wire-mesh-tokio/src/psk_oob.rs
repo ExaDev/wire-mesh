@@ -98,7 +98,8 @@ impl PskOobDriver {
     }
 
     /// Initiate OOB `PSK_PROPOSE` over `underlay_iface` (refusing `"wg-*"` tunnels), enforcing
-    /// asymmetric tie-break `local_host_id < peer_id`. The epoch must be later than any used or proposed with the peer.
+    /// asymmetric tie-break `local_host_id < peer_id`. The epoch must be later than any used or proposed with the peer,
+    /// which refuses an earlier one without an answer. A host that restarts has to carry on from the last epoch it used.
     pub async fn propose_psk(
         &mut self,
         underlay_iface: &str,
