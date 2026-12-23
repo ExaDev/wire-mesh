@@ -394,6 +394,7 @@ mod tests {
         kernel.handle_event(KernelEvent::RegisterStreamSession {
             peer: [5u8; 32],
             stream_id,
+            opened_by_peer: false,
             qos_class: 1,
             domain_id: String::from("fabric/exec-vm"),
             session_key: key,

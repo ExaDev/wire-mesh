@@ -72,6 +72,11 @@ const MAX_PSK_MESSAGES_PER_PEER: usize = 16;
 /// How many leading bytes of a stream id are its opener's host id, so no peer can take an id another would use.
 const STREAM_ID_OPENER_LEN: usize = 8;
 
+/// Whether `stream_id` is one that `peer` may give a stream it opens.
+fn opened_by(peer: HostId, stream_id: &[u8; 16]) -> bool {
+    stream_id[..STREAM_ID_OPENER_LEN] == peer.0[..STREAM_ID_OPENER_LEN]
+}
+
 /// Map `QosClass` onto 3 HoL-isolated TCP transport lanes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TrafficLane {
@@ -518,24 +523,35 @@ impl TokioMeshTransport {
                 None
             };
 
+            if let FramePayload::StreamClose { stream_id, .. } = &frame {
+                // A peer also closes a stream that was refused here, or that this host had before it restarted.
+                if opened_by(from_id, stream_id) && !self.kernel()?.streams.contains_key(stream_id)
+                {
+                    continue;
+                }
+            }
+
             let actions = {
                 let mut k = self.kernel()?;
+                let mut actions = Vec::new();
                 if let Some((stream_id, qos_class, domain_id, session_key)) = opening {
-                    let refused = k.handle_event(KernelEvent::RegisterStreamSession {
+                    actions = k.handle_event(KernelEvent::RegisterStreamSession {
                         peer: from_id.0,
                         stream_id,
+                        opened_by_peer: true,
                         qos_class,
                         domain_id,
                         session_key,
                     });
-                    if let Some(KernelAction::StreamRejected { reason, .. }) = refused.first() {
+                    if let Some(KernelAction::StreamRejected { reason, .. }) = actions.first() {
                         return Err(FabricError::Denied(reason.clone()));
                     }
                 }
-                k.handle_event(KernelEvent::FrameReceived {
+                actions.extend(k.handle_event(KernelEvent::FrameReceived {
                     from_peer: from_id.0,
                     frame,
-                })
+                }));
+                actions
             };
 
             for action in actions {
@@ -644,7 +660,7 @@ impl TokioMeshTransport {
         domain_id: &str,
         cap_token: &[u8],
     ) -> FabricResult<()> {
-        if stream_id[..STREAM_ID_OPENER_LEN] != peer.0[..STREAM_ID_OPENER_LEN] {
+        if !opened_by(peer, stream_id) {
             return Err(FabricError::Denied(
                 "a stream id must start with its opener's host id".into(),
             ));
@@ -993,6 +1009,7 @@ impl MeshTransport for TokioMeshTransport {
             .handle_event(KernelEvent::RegisterStreamSession {
                 peer: peer.0,
                 stream_id,
+                opened_by_peer: false,
                 qos_class: qos_u8,
                 domain_id: domain_id.to_string(),
                 session_key,
