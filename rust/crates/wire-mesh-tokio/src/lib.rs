@@ -63,6 +63,12 @@ const RESUME_KEY_LABEL: &[u8] = b"EXPORTER-wire-mesh-stream-resume";
 /// The most connections kept from one peer. It needs one for each lane, and those it has replaced may not have been seen to end.
 const MAX_CONNECTIONS_PER_PEER: usize = 16;
 
+/// The longest encoded `PSK_*` message, with room to spare over the largest the driver writes.
+const MAX_PSK_MESSAGE_LEN: usize = 256;
+
+/// The most `PSK_*` messages kept from one peer until the driver reads them. The oldest makes way, since a later one supersedes it.
+const MAX_PSK_MESSAGES_PER_PEER: usize = 16;
+
 /// How many leading bytes of a stream id are its opener's host id, so no peer can take an id another would use.
 const STREAM_ID_OPENER_LEN: usize = 8;
 
@@ -481,9 +487,7 @@ impl TokioMeshTransport {
 
             if let FramePayload::Gossip(GossipSubFrame::Advert { signed_advert_cbor }) = &frame {
                 if let Some(body) = signed_advert_cbor.strip_prefix(psk_oob::PSK_OOB_WIRE_MAGIC) {
-                    if let Ok(mut q) = self.inbound_psk_oob.lock() {
-                        q.push_back((from_id, body.to_vec()));
-                    }
+                    self.queue_psk_message(from_id, body)?;
                     self.notify.notify_waiters();
                     continue;
                 }
@@ -612,6 +616,24 @@ impl TokioMeshTransport {
 
     fn streams(&self) -> FabricResult<std::sync::MutexGuard<'_, BTreeMap<[u8; 16], StreamMeta>>> {
         lock_streams(&self.streams)
+    }
+
+    /// Keeps a `PSK_*` message for the driver when it is from a peer this host has registered, and ignores any other.
+    fn queue_psk_message(&self, from: HostId, body: &[u8]) -> FabricResult<()> {
+        if body.len() > MAX_PSK_MESSAGE_LEN || !self.peers().contains_key(&from) {
+            return Ok(());
+        }
+        let mut queue = self
+            .inbound_psk_oob
+            .lock()
+            .map_err(|_| FabricError::InvalidState("psk queue mutex poisoned".into()))?;
+        if queue.iter().filter(|(peer, _)| *peer == from).count() >= MAX_PSK_MESSAGES_PER_PEER {
+            if let Some(oldest) = queue.iter().position(|(peer, _)| *peer == from) {
+                queue.remove(oldest);
+            }
+        }
+        queue.push_back((from, body.to_vec()));
+        Ok(())
     }
 
     /// Refuses `peer` a stream in `domain_id` unless `cap_token` is a capability token a trusted issuer signed for `peer` with that domain as its audience, valid now, not revoked, allowed in this host's region and not used before.

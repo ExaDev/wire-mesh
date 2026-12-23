@@ -23,8 +23,12 @@ use wire_mesh_kernel::state::{MAX_STREAMS_PER_PEER, STREAM_BUFFER_BYTES};
 use wire_mesh_wire::identity::DeviceId;
 
 use crate::patience::Limits;
+use crate::psk_oob::PSK_OOB_WIRE_MAGIC;
 use crate::stream_token::sign_stream_token;
-use crate::{read_kernel_frame, write_kernel_frame, TokioMeshTransport, MAX_CONNECTIONS_PER_PEER};
+use crate::{
+    read_kernel_frame, write_kernel_frame, TokioMeshTransport, MAX_CONNECTIONS_PER_PEER,
+    MAX_PSK_MESSAGES_PER_PEER, MAX_PSK_MESSAGE_LEN,
+};
 
 const REGION: &str = "uk-lon";
 const ISSUER: HostId = HostId([0x77; 32]);
@@ -441,6 +445,40 @@ async fn control_frames_count_only_from_a_trusted_peer() {
             trusted
         );
     }
+}
+
+#[tokio::test]
+async fn key_messages_are_kept_from_registered_peers_only_and_not_without_end() {
+    let (server, address) = serving().await;
+    let (registered, stranger) = (transport(), transport());
+    server
+        .register_peer_addr(registered.local_host_id(), address)
+        .await;
+    for host in [&stranger, &registered] {
+        let id = server.local_host_id();
+        host.register_peer_addr(id, address).await;
+        let mut messages = vec![vec![0; MAX_PSK_MESSAGE_LEN + 1]];
+        messages.extend((0..=MAX_PSK_MESSAGES_PER_PEER).map(|number| vec![number as u8]));
+        for message in messages {
+            let framed = [PSK_OOB_WIRE_MAGIC, &message[..]].concat();
+            host.send_oob_psk_on_underlay("eth0", id, framed)
+                .await
+                .unwrap();
+        }
+    }
+    let newest = vec![MAX_PSK_MESSAGES_PER_PEER as u8];
+    let mut kept = Vec::new();
+    let arrived = tokio::time::timeout(PATIENCE, async {
+        while kept.last().map(|(_, message)| message) != Some(&newest) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            kept = server.inbound_psk_oob.lock().unwrap().clone().into();
+        }
+    });
+    arrived.await.expect("the messages did not arrive");
+    let expected: Vec<_> = (1..=MAX_PSK_MESSAGES_PER_PEER)
+        .map(|number| (registered.local_host_id(), vec![number as u8]))
+        .collect();
+    assert_eq!(kept, expected);
 }
 
 #[tokio::test]

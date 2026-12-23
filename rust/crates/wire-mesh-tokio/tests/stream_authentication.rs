@@ -400,12 +400,17 @@ async fn a_peer_speaks_only_for_itself() {
 
 #[tokio::test]
 async fn a_pre_shared_key_is_taken_only_from_the_host_it_names() {
-    let (server, address) = serving().await;
-    let client = transport(TlsIdentity::generate_p256());
+    // Only the smaller id may propose.
+    let mut hosts = [serving().await, serving().await];
+    hosts.sort_by_key(|(host, _)| host.local_host_id());
+    let [(client, back), (server, address)] = hosts;
     client
         .register_peer_addr(server.local_host_id(), address)
         .await;
-    let other = HostId([9; 32]);
+    server
+        .register_peer_addr(client.local_host_id(), back)
+        .await;
+    let other = HostId([0; 32]);
     for peer_id in [other, client.local_host_id()] {
         let frame = PskOobDriver::encode_wire(&PskOobFrame::Propose {
             peer_id: peer_id.0,
@@ -419,17 +424,9 @@ async fn a_pre_shared_key_is_taken_only_from_the_host_it_names() {
             .await
             .unwrap();
     }
-    // The server answers the proposal it takes, so it has to know where.
-    let back = client
-        .bind_and_serve("127.0.0.1:0".parse().unwrap())
-        .await
-        .unwrap();
-    server
-        .register_peer_addr(client.local_host_id(), back)
-        .await;
     let mut driver = PskOobDriver::new(server);
     for _ in 0..1_000 {
-        driver.poll_inbound("eth0").await.unwrap();
+        driver.poll_inbound("eth0").await;
         if driver.state(client.local_host_id()).is_some() {
             break;
         }
