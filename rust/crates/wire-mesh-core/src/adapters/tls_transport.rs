@@ -34,6 +34,9 @@ use crate::ports::{Connection, CoreError, ListenGuard, OnConnection, Transport};
 const ACCEPT_ERROR_LIMIT: u32 = 32;
 const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// How long an accepted connection may take to complete the TLS handshake before it is closed. A handshake is a few round trips, and a client that never finishes one would otherwise hold a socket and a task for as long as it likes without having authenticated.
+const ACCEPT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Caller-supplied TLS certificate and private key in DER format.
 /// `TlsTransport` never generates or rotates keys on its own; callers that
 /// persist an identity across restarts keep serving the exact same bytes.
@@ -157,6 +160,7 @@ pub struct TlsTransport {
     require_client_cert: bool,
     expected_server_peer: Option<DeviceId>,
     provider: Arc<CryptoProvider>,
+    accept_handshake_timeout: std::time::Duration,
 }
 
 /// Returns the `ring` crypto provider without pulling in C/CMake post-quantum dependencies.
@@ -177,6 +181,7 @@ impl TlsTransport {
             require_client_cert: false,
             expected_server_peer: None,
             provider: ring_crypto_provider(),
+            accept_handshake_timeout: ACCEPT_HANDSHAKE_TIMEOUT,
         }
     }
 
@@ -277,6 +282,7 @@ impl Transport for TlsTransport {
             .local_addr()
             .map_err(|e| CoreError::Transport(format!("local_addr failed: {e}")))?;
 
+        let handshake_timeout = self.accept_handshake_timeout;
         let task = tokio::spawn(async move {
             let mut consecutive_errors = 0u32;
             loop {
@@ -296,7 +302,9 @@ impl Transport for TlsTransport {
                 let acceptor = acceptor.clone();
                 let on_connection = Arc::clone(&on_connection);
                 tokio::spawn(async move {
-                    let Ok(tls_stream) = acceptor.accept(stream).await else {
+                    let Ok(Ok(tls_stream)) =
+                        tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await
+                    else {
                         return;
                     };
                     let peer_device_id = tls_stream
@@ -831,6 +839,25 @@ mod tests {
         ));
         sa.close().await.expect("close a");
         sb.close().await.expect("close b");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_never_finishes_the_handshake_is_disconnected() {
+        use tokio::io::AsyncReadExt;
+
+        let mut server = TlsTransport::new(TlsIdentity::generate_p256());
+        server.accept_handshake_timeout = std::time::Duration::from_millis(50);
+        let guard = server
+            .listen("127.0.0.1:0", Arc::new(|_| {}))
+            .await
+            .expect("listen");
+        let mut silent = TcpStream::connect(guard.address()).await.expect("connect");
+        let mut buffer = [0u8; 1];
+        let read =
+            tokio::time::timeout(std::time::Duration::from_secs(10), silent.read(&mut buffer))
+                .await
+                .expect("the server closes the connection");
+        assert!(matches!(read, Ok(0) | Err(_)));
     }
 
     #[tokio::test]
