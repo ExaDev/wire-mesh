@@ -72,11 +72,6 @@ const MAX_PSK_MESSAGES_PER_PEER: usize = 16;
 /// How many leading bytes of a stream id are its opener's host id, so no peer can take an id another would use.
 const STREAM_ID_OPENER_LEN: usize = 8;
 
-/// Whether `stream_id` is one that `peer` may give a stream it opens.
-fn opened_by(peer: HostId, stream_id: &[u8; 16]) -> bool {
-    stream_id[..STREAM_ID_OPENER_LEN] == peer.0[..STREAM_ID_OPENER_LEN]
-}
-
 /// Map `QosClass` onto 3 HoL-isolated TCP transport lanes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TrafficLane {
@@ -524,9 +519,8 @@ impl TokioMeshTransport {
             };
 
             if let FramePayload::StreamClose { stream_id, .. } = &frame {
-                // A peer also closes a stream that was refused here, or that this host had before it restarted.
-                if opened_by(from_id, stream_id) && !self.kernel()?.streams.contains_key(stream_id)
-                {
+                // A peer also closes a stream that was refused here, or that this host had before it restarted. There is nothing left to close.
+                if !self.kernel()?.streams.contains_key(stream_id) {
                     continue;
                 }
             }
@@ -660,7 +654,7 @@ impl TokioMeshTransport {
         domain_id: &str,
         cap_token: &[u8],
     ) -> FabricResult<()> {
-        if !opened_by(peer, stream_id) {
+        if stream_id[..STREAM_ID_OPENER_LEN] != peer.0[..STREAM_ID_OPENER_LEN] {
             return Err(FabricError::Denied(
                 "a stream id must start with its opener's host id".into(),
             ));

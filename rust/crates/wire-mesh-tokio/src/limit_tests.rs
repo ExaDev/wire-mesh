@@ -421,13 +421,17 @@ async fn closing_a_stream_the_peer_does_not_have_leaves_the_lane_open() {
     let id = server.local_host_id();
     client.register_peer_addr(id, address).await;
     let kept = open(&client, id).await.unwrap().stream_id;
-    // One of the client's own ids that the server has no stream for, as when it refused to open it.
-    let mut stream_id = kept;
-    stream_id[15] ^= 1;
+    // Ids the server has no stream for: one the client chose, as when the server refused it, and one the server chose, as when it has restarted since.
+    let mut refused = kept;
+    refused[15] ^= 1;
+    let mut forgotten = refused;
+    forgotten[..crate::STREAM_ID_OPENER_LEN].copy_from_slice(&id.0[..crate::STREAM_ID_OPENER_LEN]);
     let lane = || client.get_or_connect_lane(id, crate::TrafficLane::Lane1Interactive);
     let before = lane().await.unwrap();
-    let close = FramePayload::StreamClose { stream_id, code: 0 };
-    before.write(&close).await.unwrap();
+    for stream_id in [refused, forgotten] {
+        let close = FramePayload::StreamClose { stream_id, code: 0 };
+        before.write(&close).await.unwrap();
+    }
     client.send_stream_data(kept, vec![1], true).await.unwrap();
     before.settle().await.unwrap();
     assert!(std::sync::Arc::ptr_eq(&before, &lane().await.unwrap()));
