@@ -53,31 +53,51 @@ hub-build: hub-console
     cd {{hub_worker}} && worker-build --release --out-dir ../../target/hub-worker -- --locked
     cd {{hub_worker}} && {{wrangler}} deploy --dry-run --outdir ../../target/hub-bundle
 
-# Serve the built hub at ws://localhost:8787, with storage under rust/target.
-hub-serve:
-    cd {{hub_worker}} && {{wrangler}} dev --persist-to ../../target/hub-state
+# Serve the built hub at ws://localhost:8787, with storage under rust/target. `yes` has it take a log only from a client that proves its device.
+hub-serve require_proof="no":
+    cd {{hub_worker}} && {{wrangler}} dev --persist-to ../../target/hub-state --var HUB_NAME:localhost:8787 --var REQUIRE_PROOF_FOR_WRITES:{{require_proof}}
 
 # Relay through a running hub, and again after a quiet spell: `just hub-check ws://localhost:8787/ --store`.
 hub-check url *options:
     cargo run --manifest-path rust/Cargo.toml --locked -p wire-mesh-hub-deploy -- check {{url}} {{options}}
 
-# Run the built hub in the Workers runtime and use it as clients do.
+# Use a running hub through the released crates, whose log it is expected to have `taken` or `refused`.
+hub-check-released url idle log:
+    cargo run --manifest-path rust/released-client/Cargo.toml --target-dir rust/target/released-client --locked -- {{url}} {{idle}} {{log}}
+
+# Run the built hub in the Workers runtime and use it as clients do, this version's and the released ones, with and without the setting that has every log need a proof.
 hub-test:
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --manifest-path rust/Cargo.toml --locked -p wire-mesh-hub-deploy
+    cargo build --manifest-path rust/released-client/Cargo.toml --target-dir rust/target/released-client --locked
     rm -rf rust/target/hub-state
     # Job control gives the server a process group of its own, so stopping it also stops the processes wrangler starts.
     set -m
-    just hub-serve > rust/target/hub-serve.log 2>&1 &
-    serving=$!
-    trap 'kill -- "-$serving"; cat rust/target/hub-serve.log' EXIT
-    curl -fsS --retry 60 --retry-delay 1 --retry-all-errors http://localhost:8787/health | grep '"ok":true'
+    serve() {
+        just hub-serve "$1" >> rust/target/hub-serve.log 2>&1 &
+        serving=$!
+        trap 'kill -- "-$serving"; cat rust/target/hub-serve.log' EXIT
+        curl -fsS --retry 60 --retry-delay 1 --retry-all-errors http://localhost:8787/health | grep '"ok":true'
+    }
+    : > rust/target/hub-serve.log
+    serve no
     curl -fsS http://localhost:8787/health/hub | grep '"ok":true'
     curl -fsS http://localhost:8787/ | grep 'wire-mesh console'
     curl -fsS http://localhost:8787/manifest.webmanifest | grep 'wire-mesh console'
     curl -fsS http://localhost:8787/any/other/page | grep 'wire-mesh console'
+    # Both leave the hub quiet at the same time, so that its object is evicted under both.
+    just hub-check-released ws://localhost:8787/ 40 taken &
+    released=$!
     just hub-check ws://localhost:8787/ --store
+    wait "$released"
+    kill -- "-$serving"
+    wait "$serving" || true
+    # Until the port is free the server that is going still answers.
+    for _ in $(seq 60); do curl -s -o /dev/null http://localhost:8787/health || break; sleep 1; done
+    serve yes
+    just hub-check ws://localhost:8787/ --store --proof-required --idle 0
+    just hub-check-released ws://localhost:8787/ 0 refused
 
 # Put the built hub into service in stages, restoring the previous version if anything fails.
 hub-rollout message:

@@ -1,0 +1,15 @@
+# A client built from the released crates, so that a hub is checked against what its users run. It is a workspace of its own because its dependencies are earlier releases of the main workspace's members.
+[package]
+name = "released-client"
+description = "Uses a running hub through the released wire-mesh crates"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+wire-mesh-core = { version = "=0.1.0", default-features = false, features = ["websocket"] }
+wire-mesh-wire = "=0.1.0"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
