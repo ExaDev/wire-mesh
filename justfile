@@ -82,3 +82,7 @@ hub-test:
 # Put the built hub into service in stages, restoring the previous version if anything fails.
 hub-rollout message:
     cargo run --manifest-path rust/Cargo.toml --locked -p wire-mesh-hub-deploy -- rollout --worker {{hub_worker}} --name wire-mesh-hub --host mesh.exadev.io --wrangler '{{wrangler}}' --message '{{message}}'
+
+# Replace the live hub with the built one at once. Only for a Durable Object migration, which cannot be staged or rolled back.
+hub-replace:
+    cd {{hub_worker}} && {{wrangler}} deploy --durable-objects-code-update-mode immediate
