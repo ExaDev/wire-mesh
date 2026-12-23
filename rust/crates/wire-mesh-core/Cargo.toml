@@ -59,6 +59,8 @@ name = "relay_peer"
 required-features = ["net"]
 
 [dev-dependencies]
+# "test-util" lets a test move the clock past a timeout instead of waiting for it.
+tokio = { version = "1", default-features = false, features = ["test-util"] }
 tokio-stream = { version = "0.1", default-features = false }
 
 [lints]

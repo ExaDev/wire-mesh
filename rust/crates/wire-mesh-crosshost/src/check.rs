@@ -1,6 +1,6 @@
 //! The asking role: drives a hub and two nodes through every module and reports what worked.
 //!
-//! Each check proves the module does its job between the processes, and that it refuses what it must. A module known not to work is still run, and a run fails when one starts to pass, until its entry in [`KNOWN_FAILURES`] is removed. The `streams` check cannot notice that by itself: a session offers nothing to serve a stream from, so whoever adds it registers it in `node.rs` too.
+//! Each check proves the module does its job between the processes, and that it refuses what it must. A module known not to work is still run, and a run fails when one starts to pass, until its entry in [`KNOWN_FAILURES`] is removed.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -12,6 +12,7 @@ use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::identity::HostId;
 use fabric_schema::otel::W3cTraceContext;
 use fabric_traits::{MeshTransport, QosClass, TransportEvent};
+use tokio::task::JoinHandle;
 use wire_mesh_core::adapters::tls_transport::TlsIdentity;
 use wire_mesh_core::adapters::{
     AuthenticatedStream, MemoryStorage, NodeIdentity, SystemClock, TcpTransport, TlsTransport,
@@ -33,6 +34,7 @@ use wire_mesh_core::domain::session::{
     BulkFrame, DataFrame, HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
     SessionEvent,
 };
+use wire_mesh_core::domain::stream::{ByteStream, StreamError, StreamEvent, StreamExit};
 use wire_mesh_core::ports::{Clock, CoreError, Identity, Transport};
 use wire_mesh_kernel::frame::FramePayload;
 use wire_mesh_threshold::identifiers::identifier_for_device;
@@ -45,9 +47,8 @@ use wire_mesh_threshold::signing::{aggregate, build_signing_package};
 use wire_mesh_threshold::subject::{to_be_signed, ThresholdSubject};
 use wire_mesh_tokio::{read_kernel_frame, write_kernel_frame, TokioMeshTransport, TrafficLane};
 use wire_mesh_wire::data::DataEntriesFrame;
-use wire_mesh_wire::exec::ProcSpawn;
 use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageCommand, ManageOutcome, ManageParams, ManageRequestFrame};
+use wire_mesh_wire::management::{ManageOutcome, ManageRequestFrame};
 use wire_mesh_wire::streaming::{StreamDataFrame, StreamSession};
 use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1, TokenClaims};
 use wire_mesh_wire::transport::{GossipFrame, PeerAdvert, RelayConnectFrame, RelayDataFrame};
@@ -57,7 +58,7 @@ use wire_mesh_wire::{encode_frame, Frame};
 use crate::hub::AUDIT_OFFSET;
 use crate::node::{
     deliver_keygen, RelaySender, GRANTED_ROOT, GRANTED_VERB, KERNEL_OFFSET, LOG_BATCH, REGION,
-    TLS_OFFSET, TOKEN_LIFETIME_MS,
+    STREAM_WINDOW, TLS_OFFSET, TOKEN_LIFETIME_MS,
 };
 use crate::support::{
     direct_session, drive, drive_command, eventually, hex, join_hub, node_scope, sha256, shifted,
@@ -65,13 +66,10 @@ use crate::support::{
 };
 
 /// The checks expected to fail, each with the issue that tracks making it pass.
-const KNOWN_FAILURES: [(&str, &str); 2] = [
-    ("streams", "https://github.com/ExaDev/wire-mesh/issues/371"),
-    (
-        "streams over a relay",
-        "https://github.com/ExaDev/wire-mesh/issues/340",
-    ),
-];
+const KNOWN_FAILURES: [(&str, &str); 1] = [(
+    "streams over a relay",
+    "https://github.com/ExaDev/wire-mesh/issues/340",
+)];
 
 /// The domain the kernel checks open streams in.
 const KERNEL_DOMAIN: &str = "core/data";
@@ -887,39 +885,77 @@ fn stream_frame() -> Frame {
     })
 }
 
-/// The command that opens a stream: the program's output then arrives as stream data.
-fn spawn_command() -> ManageCommand {
-    ManageCommand {
-        verb: CapabilityVerb(GRANTED_VERB.to_owned()),
-        params: ManageParams::ProcSpawn(ProcSpawn {
-            argv: vec!["echo".to_owned(), "stream".to_owned()],
-            cwd: None,
-            env: CanonicalMap::new(),
-        }),
+/// How many bytes each stream of a check carries each way: many times its window.
+const STREAM_BYTES: usize = 1024 * 1024;
+
+/// Opens a stream to the node that sends back what it is given.
+async fn echo_stream(session: &Session) -> Outcome<Arc<ByteStream>> {
+    let command = drive_command("stream-echo", vec![])?;
+    let (_, stream) = session
+        .open_stream(command, node_scope(), None, Some(STEP), STREAM_WINDOW)
+        .await?;
+    Ok(Arc::new(stream))
+}
+
+/// Reads `stream` to its end and requires it to be `sent`, finished cleanly.
+async fn expect_echo(stream: &ByteStream, sent: &[u8]) -> Outcome<()> {
+    let mut held = Vec::new();
+    loop {
+        match stream.recv().await? {
+            StreamEvent::Data { bytes, .. } => held.extend(bytes),
+            StreamEvent::ChannelEnd { .. } => {}
+            StreamEvent::End(StreamExit::Code(0)) => break,
+            StreamEvent::End(exit) => return Err(format!("the stream ended {exit:?}").into()),
+        }
     }
+    ensure(held == sent, "the stream came back changed")
+}
+
+fn send_all(stream: &Arc<ByteStream>, bytes: Vec<u8>) -> JoinHandle<Result<(), StreamError>> {
+    let stream = Arc::clone(stream);
+    tokio::spawn(async move {
+        stream.send("in", &bytes).await?;
+        stream.end_channel("in").await
+    })
+}
+
+/// Text that repeats the marker, different for each `letter`.
+fn marked_text(letter: u8, length: usize) -> Vec<u8> {
+    let line = [MARKER, b" ", &[letter], b"\n"].concat();
+    line.into_iter().cycle().take(length).collect()
+}
+
+/// Runs two streams at once, one of which is not read until the other is done, and requires both to carry everything.
+async fn two_streams(session: &Session) -> Outcome<()> {
+    let (unread, read) = (echo_stream(session).await?, echo_stream(session).await?);
+    let (first, second) = (
+        marked_text(b'a', STREAM_BYTES),
+        marked_text(b'b', STREAM_BYTES),
+    );
+    let held_back = send_all(&unread, first.clone());
+    let flowing = send_all(&read, second.clone());
+    expect_echo(&read, &second).await?;
+    flowing.await??;
+    ensure(
+        !held_back.is_finished(),
+        "a stream nobody read took more than its credit",
+    )?;
+    expect_echo(&unread, &first).await?;
+    held_back.await??;
+    Ok(())
 }
 
 async fn streams(cx: &Context) -> Outcome<String> {
     let (session, _events) =
         tls_session(&cx.identity, &cx.node, cx.node_id, HandlerRegistry::new()).await?;
-    let token = granted(&session).await?;
-    let answer = session
-        .send_manage_request(
-            spawn_command(),
-            folder(GRANTED_ROOT),
-            Some(token),
-            Some(STEP),
-        )
-        .await?;
+    two_streams(&session).await?;
+    let cut = echo_stream(&session).await?;
     session.close().await?;
-    match answer {
-        ManageOutcome::Ok(_) => Ok("a program was started on the node".to_owned()),
-        ManageOutcome::Error(error) => Err(format!(
-            "proc.spawn, which opens a stream, was refused with {}: a session has no way to serve or receive one",
-            error.code
-        )
-        .into()),
-    }
+    ensure(
+        matches!(cut.recv().await, Err(StreamError::Disconnected(_))),
+        "a stream outlived its connection",
+    )?;
+    Ok(format!("two streams carried {STREAM_BYTES} bytes each way at once, one held back by its reader without holding back the other, and one is cut off with its connection"))
 }
 
 async fn streams_over_relay(cx: &Context) -> Outcome<String> {

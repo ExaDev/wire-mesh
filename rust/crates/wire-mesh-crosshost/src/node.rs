@@ -26,6 +26,7 @@ use wire_mesh_core::domain::session::{
     BulkFrame, DataFrame, HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
     SessionEvent,
 };
+use wire_mesh_core::domain::stream::{ByteStream, StreamError, StreamEvent, StreamExit};
 use wire_mesh_core::domain::tokens::{verdict_authorises, verify_capability_token, TokenVerdict};
 use wire_mesh_core::ports::{Clock, Connection, CoreError, Identity, KeyValueStorage, Transport};
 use wire_mesh_threshold::keygen_network::{
@@ -62,6 +63,9 @@ pub const TOKEN_LIFETIME_MS: u64 = 600_000;
 
 /// How many entries of a log one answer carries.
 pub const LOG_BATCH: u64 = 64;
+
+/// The credit each end of a stream gives the other: far less than a check sends on one, so that it runs out.
+pub const STREAM_WINDOW: u64 = 32 * 1024;
 
 /// The bytes a bulk sender may have unacknowledged.
 const BULK_WINDOW: u64 = 1024 * 1024;
@@ -422,6 +426,17 @@ struct Driver {
     bulk: Option<BulkConnection>,
 }
 
+/// Sends what arrives on `in` back on `out`, and finishes once `in` ends.
+async fn echo(stream: ByteStream) -> Result<(), StreamError> {
+    loop {
+        match stream.recv().await? {
+            StreamEvent::Data { bytes, .. } => stream.send("out", &bytes).await?,
+            StreamEvent::ChannelEnd { .. } => return stream.end(StreamExit::Code(0)).await,
+            StreamEvent::End(_) => return Ok(()),
+        }
+    }
+}
+
 impl Driver {
     async fn answer(&self, request: IncomingManageRequest) -> Outcome<ManageOutcome> {
         let node = &self.node;
@@ -446,6 +461,16 @@ impl Driver {
                     ("payload", bytes(fields.bytes("payload")?)),
                     ("peer", bytes(peer.0.to_vec())),
                 ])
+            }
+            "stream-echo" => {
+                let stream = request.streams.open(STREAM_WINDOW)?;
+                let session = stream.session().0;
+                tokio::spawn(async move {
+                    if let Err(error) = echo(stream).await {
+                        eprintln!("stream: {error}");
+                    }
+                });
+                ok(vec![("session", CborValue::UInt(session))])
             }
             "counters" => {
                 let counters = lock(&node.counters);

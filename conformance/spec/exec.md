@@ -14,6 +14,8 @@ proc-signal = { verb: "proc.signal", session: stream-session, signal: int }
 proc-kill   = { verb: "proc.kill", session: stream-session }
 ```
 
+A manage-response-frame answering pty.spawn or proc.spawn carries manage-ok extended with `session: stream-session`, the stream its stdio travels on (streaming.md).
+
 Session enumeration — a first-class part of the exec capability, not an afterthought: a node tracks its own live sessions and can list them for an authorised peer, scoped the same way any other exec verb is. (A synthetic /proc-style presentation of running sessions is optional sugar on top of this; enumeration itself is not.)
 
 ```cddl
