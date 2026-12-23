@@ -17,8 +17,11 @@ use serde::{Deserialize, Serialize};
 /// The furthest one election message may move the term. A term is 64 bits, so no peer can reach the last one in fewer than 2^32 messages, and a node that starts at term 0 still catches up in one.
 pub const MAX_TERM_ADVANCE: u64 = u32::MAX as u64;
 
-/// The most streams open with one peer at once, whichever end opened them.
+/// The most streams this host may have open with one peer at once.
 pub const MAX_STREAMS_PER_PEER: usize = 128;
+
+/// The most streams one peer may have open here at once, past which its least recently used one is closed. It is not refused, since a peer that restarted no longer knows the streams it had. It is more than [`MAX_STREAMS_PER_PEER`] because a stream opened on one lane can arrive before the close, sent earlier on another, that made way for it.
+pub const MAX_STREAMS_FROM_PEER: usize = 2 * MAX_STREAMS_PER_PEER;
 
 /// The most a stream keeps for its peer to resume from, counted by [`buffered_cost`]. A single frame may exceed it when nothing else is kept.
 pub const STREAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
@@ -226,6 +229,8 @@ pub struct StreamState {
     /// The other end of the stream, the only peer whose frames may act on it.
     pub peer: [u8; 32],
     pub stream_id: [u8; 16],
+    /// Whether the other end opened it.
+    pub opened_by_peer: bool,
     pub qos_class: u8,
     pub domain_id: String,
     pub session_key: [u8; 32],
@@ -238,6 +243,8 @@ pub struct StreamState {
     held: usize,
     /// What those of its frames that are not sent count for.
     unsent: usize,
+    /// The kernel's `uses` when a frame of this stream was last handled.
+    last_used: u64,
 }
 
 impl StreamState {
@@ -301,10 +308,11 @@ pub enum KernelEvent {
     AdvanceClockMs {
         now_ms: u64,
     },
-    /// Records a stream with `peer`, before any of its frames are handled. An id already used is refused, and so is a stream past [`MAX_STREAMS_PER_PEER`].
+    /// Records a stream with `peer`, before any of its frames are handled. An id already used is refused, and so is one this host opens past [`MAX_STREAMS_PER_PEER`]. One the peer opens past [`MAX_STREAMS_FROM_PEER`] closes another.
     RegisterStreamSession {
         peer: [u8; 32],
         stream_id: [u8; 16],
+        opened_by_peer: bool,
         qos_class: u8,
         domain_id: String,
         session_key: [u8; 32],
@@ -375,7 +383,7 @@ pub enum KernelAction {
         stream_id: [u8; 16],
         reason: String,
     },
-    /// The peer closed the stream, which is forgotten.
+    /// The peer closed the stream, or it made way for a newer one, and it is forgotten.
     StreamClosed {
         stream_id: [u8; 16],
         code: u16,
@@ -409,8 +417,10 @@ pub struct MeshKernel {
     pub streams: BTreeMap<[u8; 16], StreamState>,
     /// Whose adverts, relay offers and election messages count here. It starts empty.
     trusted_peers: BTreeSet<[u8; 32]>,
-    /// How many of `streams` each peer has.
-    stream_counts: BTreeMap<[u8; 32], usize>,
+    /// How many of `streams` each peer has, and whether it opened them.
+    stream_counts: BTreeMap<([u8; 32], bool), usize>,
+    /// Counts the frames handled for any stream.
+    uses: u64,
     /// Recently closed streams and whose they were, oldest first.
     closed: VecDeque<([u8; 16], [u8; 32])>,
 }
@@ -434,6 +444,7 @@ impl MeshKernel {
             streams: BTreeMap::new(),
             trusted_peers: BTreeSet::new(),
             stream_counts: BTreeMap::new(),
+            uses: 0,
             closed: VecDeque::new(),
         }
     }
@@ -448,7 +459,9 @@ impl MeshKernel {
     }
 
     pub fn has_stream_with(&self, peer: &[u8; 32]) -> bool {
-        self.stream_counts.contains_key(peer)
+        [true, false]
+            .iter()
+            .any(|by_peer| self.stream_counts.contains_key(&(*peer, *by_peer)))
     }
 
     fn was_closed(&self, stream_id: &[u8; 16]) -> bool {
@@ -459,16 +472,33 @@ impl MeshKernel {
         let Some(stream) = self.streams.remove(&stream_id) else {
             return;
         };
-        if let Some(count) = self.stream_counts.get_mut(&stream.peer) {
+        let counted = (stream.peer, stream.opened_by_peer);
+        if let Some(count) = self.stream_counts.get_mut(&counted) {
             *count -= 1;
             if *count == 0 {
-                self.stream_counts.remove(&stream.peer);
+                self.stream_counts.remove(&counted);
             }
         }
         if self.closed.len() == MAX_CLOSED_STREAMS {
             self.closed.pop_front();
         }
         self.closed.push_back((stream_id, stream.peer));
+    }
+
+    fn used(&mut self, stream_id: &[u8; 16]) {
+        if let Some(stream) = self.streams.get_mut(stream_id) {
+            self.uses += 1;
+            stream.last_used = self.uses;
+        }
+    }
+
+    /// The stream `peer` opened that was used least recently.
+    fn least_used_from(&self, peer: &[u8; 32]) -> Option<[u8; 16]> {
+        self.streams
+            .values()
+            .filter(|stream| stream.opened_by_peer && stream.peer == *peer)
+            .min_by_key(|stream| stream.last_used)
+            .map(|stream| stream.stream_id)
     }
 
     pub fn handle_event(&mut self, event: KernelEvent) -> Vec<KernelAction> {
@@ -481,15 +511,17 @@ impl MeshKernel {
             KernelEvent::RegisterStreamSession {
                 peer,
                 stream_id,
+                opened_by_peer,
                 qos_class,
                 domain_id,
                 session_key,
             } => {
-                let count = self.stream_counts.get(&peer).copied().unwrap_or(0);
+                let counted = (peer, opened_by_peer);
+                let count = self.stream_counts.get(&counted).copied().unwrap_or(0);
                 let refused =
                     if self.streams.contains_key(&stream_id) || self.was_closed(&stream_id) {
                         Some("stream id already used")
-                    } else if count >= MAX_STREAMS_PER_PEER {
+                    } else if !opened_by_peer && count >= MAX_STREAMS_PER_PEER {
                         Some("too many streams open with this peer")
                     } else {
                         None
@@ -501,12 +533,23 @@ impl MeshKernel {
                     });
                     return actions;
                 }
-                self.stream_counts.insert(peer, count + 1);
+                if opened_by_peer && count >= MAX_STREAMS_FROM_PEER {
+                    if let Some(least_used) = self.least_used_from(&peer) {
+                        self.close(least_used);
+                        actions.push(KernelAction::StreamClosed {
+                            stream_id: least_used,
+                            code: 0,
+                        });
+                    }
+                }
+                *self.stream_counts.entry(counted).or_default() += 1;
+                self.uses += 1;
                 self.streams.insert(
                     stream_id,
                     StreamState {
                         peer,
                         stream_id,
+                        opened_by_peer,
                         qos_class,
                         domain_id,
                         session_key,
@@ -516,6 +559,7 @@ impl MeshKernel {
                         dropped_through: 0,
                         held: 0,
                         unsent: 0,
+                        last_used: self.uses,
                     },
                 );
             }
@@ -559,7 +603,12 @@ impl MeshKernel {
                 }
                 match self.refusal(&from_peer, &frame) {
                     Some(refused) => actions.push(refused),
-                    None => self.handle_frame(from_peer, frame, &mut actions),
+                    None => {
+                        if let Some(stream_id) = frame.stream_id() {
+                            self.used(stream_id);
+                        }
+                        self.handle_frame(from_peer, frame, &mut actions);
+                    }
                 }
             }
         }
@@ -814,6 +863,7 @@ mod tests {
         kernel.handle_event(KernelEvent::RegisterStreamSession {
             peer: OWNER,
             stream_id: STREAM,
+            opened_by_peer: true,
             qos_class: 1,
             domain_id: String::from("core/data"),
             session_key: KEY,
@@ -947,6 +997,7 @@ mod tests {
             let actions = kernel.handle_event(KernelEvent::RegisterStreamSession {
                 peer,
                 stream_id: STREAM,
+                opened_by_peer: true,
                 qos_class: 1,
                 domain_id: String::from("core/data"),
                 session_key: [0; 32],
@@ -1179,31 +1230,67 @@ mod tests {
         assert!(frame.encode_frame().is_ok());
     }
 
-    fn register(kernel: &mut MeshKernel, stream_id: [u8; 16]) -> bool {
-        let actions = kernel.handle_event(KernelEvent::RegisterStreamSession {
+    fn register_from(
+        kernel: &mut MeshKernel,
+        stream_id: [u8; 16],
+        opened_by_peer: bool,
+    ) -> Vec<KernelAction> {
+        kernel.handle_event(KernelEvent::RegisterStreamSession {
             peer: OWNER,
             stream_id,
+            opened_by_peer,
             qos_class: 1,
             domain_id: String::from("core/data"),
             session_key: KEY,
-        });
-        actions.is_empty()
+        })
+    }
+
+    fn register(kernel: &mut MeshKernel, stream_id: [u8; 16]) -> bool {
+        register_from(kernel, stream_id, false).is_empty()
+    }
+
+    fn numbered(number: usize) -> [u8; 16] {
+        let mut stream_id = STREAM;
+        stream_id[..8].copy_from_slice(&number.to_be_bytes());
+        stream_id
     }
 
     #[test]
-    fn a_peer_may_open_another_stream_only_once_it_has_closed_one() {
+    fn this_host_may_open_another_stream_only_once_it_has_closed_one() {
         let mut kernel = new_kernel();
-        let id = |number: usize| {
-            let mut stream_id = STREAM;
-            stream_id[..8].copy_from_slice(&number.to_be_bytes());
-            stream_id
-        };
         for number in 0..MAX_STREAMS_PER_PEER {
-            assert!(register(&mut kernel, id(number)));
+            assert!(register(&mut kernel, numbered(number)));
         }
-        assert!(!register(&mut kernel, id(MAX_STREAMS_PER_PEER)));
+        let next = numbered(MAX_STREAMS_PER_PEER);
+        assert!(!register(&mut kernel, next));
         assert_eq!(kernel.streams.len(), MAX_STREAMS_PER_PEER);
-        kernel.handle_event(KernelEvent::CloseStream { stream_id: id(0) });
-        assert!(register(&mut kernel, id(MAX_STREAMS_PER_PEER)));
+        kernel.handle_event(KernelEvent::CloseStream {
+            stream_id: numbered(0),
+        });
+        assert!(register(&mut kernel, next));
+    }
+
+    #[test]
+    fn a_stream_a_peer_opens_past_its_limit_closes_its_least_used_one() {
+        let mut kernel = new_kernel();
+        let own = numbered(usize::MAX);
+        assert!(register(&mut kernel, own));
+        for number in 0..MAX_STREAMS_FROM_PEER {
+            assert!(register_from(&mut kernel, numbered(number), true).is_empty());
+        }
+        let credit = FramePayload::StreamCredit {
+            stream_id: numbered(0),
+            ack_seq: 0,
+            credit_bytes: 0,
+        };
+        receive(&mut kernel, OWNER, credit);
+        let closed = KernelAction::StreamClosed {
+            stream_id: numbered(1),
+            code: 0,
+        };
+        let next = numbered(MAX_STREAMS_FROM_PEER);
+        assert_eq!(register_from(&mut kernel, next, true), [closed]);
+        assert_eq!(kernel.streams.len(), MAX_STREAMS_FROM_PEER + 1);
+        assert!(kernel.streams.contains_key(&next) && kernel.streams.contains_key(&own));
     }
 }

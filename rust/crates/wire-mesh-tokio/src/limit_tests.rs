@@ -19,7 +19,7 @@ use wire_mesh_domains::DOMAIN_CORE_DATA;
 use wire_mesh_kernel::frame::{
     BinaryFrameHeader, FramePayload, GossipSubFrame, Opcode, RelaySubFrame, MAX_FRAME_BODY_LEN,
 };
-use wire_mesh_kernel::state::{MAX_STREAMS_PER_PEER, STREAM_BUFFER_BYTES};
+use wire_mesh_kernel::state::{MAX_STREAMS_FROM_PEER, MAX_STREAMS_PER_PEER, STREAM_BUFFER_BYTES};
 use wire_mesh_wire::identity::DeviceId;
 
 use crate::patience::Limits;
@@ -46,7 +46,10 @@ fn issuer_key() -> SigningKey {
 }
 
 fn transport() -> TokioMeshTransport {
-    let identity = TlsIdentity::generate_p256();
+    transport_as(TlsIdentity::generate_p256())
+}
+
+fn transport_as(identity: TlsIdentity) -> TokioMeshTransport {
     let mut host = TokioMeshTransport::new(identity, REGION, [REGION.to_owned()]).unwrap();
     host.limits = SHORT;
     host
@@ -378,6 +381,61 @@ async fn closing_a_stream_frees_its_place_at_both_ends() {
     client.resume_stream(last.stream_id, &mac, 0).await.unwrap();
     assert_eq!(streams(&client), MAX_STREAMS_PER_PEER);
     assert_eq!(streams(&server), MAX_STREAMS_PER_PEER);
+}
+
+#[tokio::test]
+async fn a_peer_that_lost_track_of_its_streams_can_still_open_one() {
+    let (server, address) = serving().await;
+    let identity = TlsIdentity::generate_p256();
+    let id = server.local_host_id();
+    let mut opened = 0;
+    let mut last = None;
+    // Each round is the same host after a restart.
+    for _ in 0..=MAX_STREAMS_FROM_PEER / MAX_STREAMS_PER_PEER {
+        let client = transport_as(identity.clone());
+        client.register_peer_addr(id, address).await;
+        for _ in 0..MAX_STREAMS_PER_PEER {
+            last = Some(open(&client, id).await.unwrap().stream_id);
+            opened += 1;
+        }
+        let arrived = tokio::time::timeout(PATIENCE, async {
+            while !server.streams().unwrap().contains_key(&last.unwrap()) {
+                server.poll_events().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        arrived.await.expect("the server took no more streams");
+    }
+    assert!(opened > MAX_STREAMS_FROM_PEER);
+    assert_eq!(server.streams().unwrap().len(), MAX_STREAMS_FROM_PEER);
+    assert_eq!(
+        server.kernel().unwrap().streams.len(),
+        MAX_STREAMS_FROM_PEER
+    );
+}
+
+#[tokio::test]
+async fn closing_a_stream_the_peer_does_not_have_leaves_the_lane_open() {
+    let (server, address) = serving().await;
+    let client = transport();
+    let id = server.local_host_id();
+    client.register_peer_addr(id, address).await;
+    let kept = open(&client, id).await.unwrap().stream_id;
+    // One of the client's own ids that the server has no stream for, as when it refused to open it.
+    let mut stream_id = kept;
+    stream_id[15] ^= 1;
+    let lane = || client.get_or_connect_lane(id, crate::TrafficLane::Lane1Interactive);
+    let before = lane().await.unwrap();
+    let close = FramePayload::StreamClose { stream_id, code: 0 };
+    before.write(&close).await.unwrap();
+    client.send_stream_data(kept, vec![1], true).await.unwrap();
+    before.settle().await.unwrap();
+    assert!(std::sync::Arc::ptr_eq(&before, &lane().await.unwrap()));
+    let events = server.poll_events().await.unwrap();
+    assert!(
+        matches!(events.last(), Some(TransportEvent::StreamData { stream_id, .. }) if *stream_id == kept),
+        "{events:?}"
+    );
 }
 
 #[tokio::test]
