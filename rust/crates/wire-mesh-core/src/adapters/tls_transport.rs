@@ -5,7 +5,9 @@
 //! certificate's `SubjectPublicKeyInfo`.
 
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use p256::ecdsa::signature::Signer;
@@ -18,11 +20,12 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
     ClientConfig, DigitallySignedStruct, DistinguishedName, Error as RustlsError, ServerConfig,
-    SignatureScheme,
+    SignatureScheme, SupportedProtocolVersion,
 };
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::AbortHandle;
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use wire_mesh_wire::identity::DeviceId;
 use zeroize::Zeroize;
 
@@ -154,7 +157,7 @@ impl TlsIdentity {
 
 /// Transport adapter establishing mutually-authenticated TLS connections
 /// with 4-byte length-prefixed CBOR framing.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct TlsTransport {
     identity: TlsIdentity,
     require_client_cert: bool,
@@ -200,17 +203,21 @@ impl TlsTransport {
         self
     }
 
-    fn client_config(&self) -> Result<ClientConfig, CoreError> {
+    fn client_config(
+        &self,
+        expected_peer: Option<DeviceId>,
+        versions: &[&'static SupportedProtocolVersion],
+    ) -> Result<ClientConfig, CoreError> {
         let cert = CertificateDer::from(self.identity.cert_der.clone());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             self.identity.key_pkcs8_der.clone(),
         ));
         let verifier = Arc::new(PinningServerVerifier {
-            expected_peer: self.expected_server_peer,
+            expected_peer,
             provider: Arc::clone(&self.provider),
         });
         ClientConfig::builder_with_provider(Arc::clone(&self.provider))
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(versions)
             .map_err(|e| CoreError::Crypto(format!("tls protocol config failed: {e}")))?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
@@ -218,21 +225,152 @@ impl TlsTransport {
             .map_err(|e| CoreError::Crypto(format!("invalid client TLS identity: {e}")))
     }
 
-    fn server_config(&self) -> Result<ServerConfig, CoreError> {
+    fn server_config(
+        &self,
+        require_client_cert: bool,
+        versions: &[&'static SupportedProtocolVersion],
+    ) -> Result<ServerConfig, CoreError> {
         let cert = CertificateDer::from(self.identity.cert_der.clone());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             self.identity.key_pkcs8_der.clone(),
         ));
         let verifier = Arc::new(PeerAuthClientVerifier {
-            require_client_cert: self.require_client_cert,
+            require_client_cert,
             provider: Arc::clone(&self.provider),
         });
         ServerConfig::builder_with_provider(Arc::clone(&self.provider))
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(versions)
             .map_err(|e| CoreError::Crypto(format!("tls protocol config failed: {e}")))?
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![cert], key)
             .map_err(|e| CoreError::Crypto(format!("invalid server TLS identity: {e}")))
+    }
+
+    /// Opens a connection to `expected` at `address` for a protocol with framing of its own. Fails unless the far side proves it holds the key `expected` is the id of. TLS 1.3 only.
+    pub async fn connect_authenticated(
+        &self,
+        address: SocketAddr,
+        expected: DeviceId,
+    ) -> Result<AuthenticatedStream, CoreError> {
+        let config = self.client_config(Some(expected), AUTHENTICATED_VERSIONS)?;
+        let socket = TcpStream::connect(address)
+            .await
+            .map_err(|e| CoreError::Transport(format!("connect to {address} failed: {e}")))?;
+        let _ = socket.set_nodelay(true);
+        let name = ServerName::try_from("wire-mesh.invalid")
+            .map_err(|e| CoreError::Transport(format!("invalid TLS server name: {e}")))?;
+        let stream = TlsConnector::from(Arc::new(config))
+            .connect(name, socket)
+            .await
+            .map_err(|e| {
+                CoreError::Transport(format!("TLS handshake with {address} failed: {e}"))
+            })?;
+        AuthenticatedStream::new(stream.into())
+    }
+
+    /// The accepting side of [`TlsTransport::connect_authenticated`]. It always requires a client certificate, whatever [`TlsTransport::require_client_cert`] was given.
+    pub fn authenticated_acceptor(&self) -> Result<AuthenticatedAcceptor, CoreError> {
+        let config = self.server_config(true, AUTHENTICATED_VERSIONS)?;
+        Ok(AuthenticatedAcceptor {
+            acceptor: TlsAcceptor::from(Arc::new(config)),
+            handshake_timeout: self.accept_handshake_timeout,
+        })
+    }
+}
+
+/// The versions [`AuthenticatedStream`] uses. A key exported from TLS 1.2 is bound to its connection only with an extension the peer may leave out.
+const AUTHENTICATED_VERSIONS: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
+
+/// Accepts connections from peers that prove an identity.
+#[derive(Clone)]
+pub struct AuthenticatedAcceptor {
+    acceptor: TlsAcceptor,
+    handshake_timeout: std::time::Duration,
+}
+
+impl AuthenticatedAcceptor {
+    /// Completes the handshake on an accepted socket. Fails when the peer proves no identity, or does not finish in the time an accepted connection is given.
+    pub async fn accept(&self, socket: TcpStream) -> Result<AuthenticatedStream, CoreError> {
+        let _ = socket.set_nodelay(true);
+        let handshake = self.acceptor.accept(socket);
+        let stream = tokio::time::timeout(self.handshake_timeout, handshake)
+            .await
+            .map_err(|_| CoreError::Transport("TLS handshake timed out".to_owned()))?
+            .map_err(|e| CoreError::Transport(format!("TLS handshake failed: {e}")))?;
+        AuthenticatedStream::new(stream.into())
+    }
+}
+
+/// An encrypted byte stream between two peers that have each proved the key behind their device-id.
+#[derive(Debug)]
+pub struct AuthenticatedStream {
+    stream: TlsStream<TcpStream>,
+    peer: DeviceId,
+}
+
+impl AuthenticatedStream {
+    fn new(stream: TlsStream<TcpStream>) -> Result<Self, CoreError> {
+        let peer = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|cert| derive_peer_device_id(cert.as_ref()))
+            .ok_or_else(|| CoreError::Crypto("the peer presented no certificate".to_owned()))??;
+        Ok(Self { stream, peer })
+    }
+
+    /// The device-id the peer proved in the handshake.
+    #[must_use]
+    pub fn peer_device_id(&self) -> DeviceId {
+        self.peer
+    }
+
+    /// A key only the two ends of this connection can derive (RFC 8446, section 7.5). Both get the same one for the same `label` and `context`, and another connection gives another key.
+    pub fn export_key(&self, label: &[u8], context: &[u8]) -> Result<[u8; 32], CoreError> {
+        match &self.stream {
+            TlsStream::Client(stream) => {
+                stream
+                    .get_ref()
+                    .1
+                    .export_keying_material([0; 32], label, Some(context))
+            }
+            TlsStream::Server(stream) => {
+                stream
+                    .get_ref()
+                    .1
+                    .export_keying_material([0; 32], label, Some(context))
+            }
+        }
+        .map_err(|e| CoreError::Crypto(format!("TLS key export failed: {e}")))
+    }
+}
+
+impl AsyncRead for AuthenticatedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for AuthenticatedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
@@ -240,7 +378,8 @@ impl TlsTransport {
 impl Transport for TlsTransport {
     async fn connect(&self, address: &str) -> Result<Box<dyn Connection>, CoreError> {
         let addr = parse_host_port(address, "tls://")?;
-        let config = Arc::new(self.client_config()?);
+        let config =
+            Arc::new(self.client_config(self.expected_server_peer, rustls::DEFAULT_VERSIONS)?);
         let connector = TlsConnector::from(config);
         let stream = TcpStream::connect(addr)
             .await
@@ -273,7 +412,8 @@ impl Transport for TlsTransport {
         on_connection: OnConnection,
     ) -> Result<Box<dyn ListenGuard>, CoreError> {
         let addr = parse_host_port(address, "tls://")?;
-        let config = Arc::new(self.server_config()?);
+        let config =
+            Arc::new(self.server_config(self.require_client_cert, rustls::DEFAULT_VERSIONS)?);
         let acceptor = TlsAcceptor::from(config);
         let listener = TcpListener::bind(addr)
             .await
@@ -858,6 +998,96 @@ mod tests {
                 .await
                 .expect("the server closes the connection");
         assert!(matches!(read, Ok(0) | Err(_)));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let _silent = TcpStream::connect(listener.local_addr().expect("address"))
+            .await
+            .expect("connect");
+        let (socket, _) = listener.accept().await.expect("accept");
+        let acceptor = server.authenticated_acceptor().expect("acceptor");
+        assert!(acceptor.accept(socket).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_authenticated_stream_names_its_peer_and_exports_one_key_per_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = TlsTransport::new(TlsIdentity::generate_p256());
+        let client = TlsTransport::new(TlsIdentity::generate_p256());
+        let server_id = server.identity.device_id().expect("server id");
+        let client_id = client.identity.device_id().expect("client id");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let acceptor = server.authenticated_acceptor().expect("acceptor");
+
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            let (connected, accepted) =
+                tokio::join!(client.connect_authenticated(address, server_id), async {
+                    let (socket, _) = listener.accept().await.expect("accept");
+                    acceptor.accept(socket).await
+                });
+            let (mut connected, mut accepted) =
+                (connected.expect("connect"), accepted.expect("handshake"));
+            assert_eq!(connected.peer_device_id(), server_id);
+            assert_eq!(accepted.peer_device_id(), client_id);
+            connected.write_all(b"hello").await.expect("write");
+            connected.flush().await.expect("flush");
+            let mut read = [0; 5];
+            accepted.read_exact(&mut read).await.expect("read");
+            assert_eq!(&read, b"hello");
+
+            let key = connected.export_key(b"test", b"one").expect("key");
+            assert_eq!(key, accepted.export_key(b"test", b"one").expect("key"));
+            assert_ne!(key, connected.export_key(b"test", b"two").expect("key"));
+            keys.push(key);
+        }
+        assert_ne!(keys[0], keys[1]);
+    }
+
+    #[tokio::test]
+    async fn an_authenticated_stream_is_refused_to_a_peer_that_proves_no_identity() {
+        let server = TlsTransport::new(TlsIdentity::generate_p256());
+        let client = TlsTransport::new(TlsIdentity::generate_p256());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let acceptor = server.authenticated_acceptor().expect("acceptor");
+
+        let (connected, _) = tokio::join!(
+            client.connect_authenticated(address, DeviceId([0x99; 32])),
+            async {
+                let (socket, _) = listener.accept().await.expect("accept");
+                acceptor.accept(socket).await
+            }
+        );
+        assert!(connected.is_err(), "another key answered for the device-id");
+
+        let anonymous = ClientConfig::builder_with_provider(Arc::clone(&client.provider))
+            .with_protocol_versions(AUTHENTICATED_VERSIONS)
+            .expect("versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinningServerVerifier {
+                expected_peer: None,
+                provider: Arc::clone(&client.provider),
+            }))
+            .with_no_client_auth();
+        let name = ServerName::try_from("wire-mesh.invalid").expect("name");
+        let (_connected, accepted) = tokio::join!(
+            async {
+                let socket = TcpStream::connect(address).await.expect("connect");
+                TlsConnector::from(Arc::new(anonymous))
+                    .connect(name, socket)
+                    .await
+            },
+            async {
+                let (socket, _) = listener.accept().await.expect("accept");
+                acceptor.accept(socket).await
+            }
+        );
+        assert!(
+            accepted.is_err(),
+            "a client without a certificate was accepted"
+        );
     }
 
     #[tokio::test]

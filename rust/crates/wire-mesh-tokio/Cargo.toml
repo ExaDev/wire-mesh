@@ -11,12 +11,15 @@ publish = false
 [dependencies]
 wire-mesh-kernel = { path = "../wire-mesh-kernel" }
 wire-mesh-domains = { path = "../wire-mesh-domains" }
+wire-mesh-core = { path = "../wire-mesh-core", default-features = false, features = ["tls"] }
+wire-mesh-wire = { path = "../wire-mesh-wire" }
 fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "e88d8d3c9f95805e465064389b3cbc48cc26a348" }
 fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "e88d8d3c9f95805e465064389b3cbc48cc26a348" }
 async-trait.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
 minicbor.workspace = true
+rand.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

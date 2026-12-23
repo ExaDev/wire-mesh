@@ -4,33 +4,43 @@
 //! - Physical-underlay-only `PSK_*` guard refusing `wg-*` interfaces
 //! - UDP hole-punch loopback probe + `residency_allow` blind relay promotion
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
+use ed25519_dalek::SigningKey;
 use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::identity::HostId;
 use fabric_schema::otel::W3cTraceContext;
 use fabric_traits::{FabricError, MeshTransport, QosClass, TransportEvent};
+use wire_mesh_core::adapters::{SystemClock, TlsIdentity};
+use wire_mesh_core::ports::Clock;
 use wire_mesh_domains::{DOMAIN_CORE_DATA, DOMAIN_FABRIC_LEASE_FS};
 use wire_mesh_kernel::frame::FramePayload;
+use wire_mesh_tokio::stream_token::sign_stream_token;
 use wire_mesh_tokio::{TokioMeshTransport, TrafficLane};
 
-fn dummy_cose() -> CoseSign1Envelope {
-    CoseSign1Envelope {
-        protected_bytes: vec![0xA0],
-        unprotected: BTreeMap::new(),
-        payload: vec![0xA0],
-        signature: vec![0u8; 64],
-    }
+const ISSUER: HostId = HostId([0x77; 32]);
+
+fn issuer_key() -> SigningKey {
+    SigningKey::from_bytes(&[0x42; 32])
+}
+
+fn token(subject: HostId, domain_id: &str) -> CoseSign1Envelope {
+    let expires = SystemClock.now_unix_ms() + 3_600_000;
+    sign_stream_token(ISSUER, &issuer_key(), subject, domain_id, expires).unwrap()
+}
+
+fn transport(region: &str) -> TokioMeshTransport {
+    TokioMeshTransport::new(TlsIdentity::generate_p256(), region, [region.into()]).unwrap()
 }
 
 #[tokio::test]
 async fn real_tcp_3lane_open_opaque_domain_and_nat_drop_stream_resume() {
-    let server_id = HostId([0x02; 32]);
-    let client_id = HostId([0x01; 32]);
-
-    let server = TokioMeshTransport::new(server_id, "eu-west", ["eu-west".into()]);
-    let client = TokioMeshTransport::new(client_id, "eu-west", ["eu-west".into()]);
+    let server = transport("eu-west");
+    let client = transport("eu-west");
+    let (server_id, client_id) = (server.local_host_id(), client.local_host_id());
+    server
+        .trust_issuer(ISSUER, issuer_key().verifying_key())
+        .unwrap();
 
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let server_addr = server.bind_and_serve(addr).await.unwrap();
@@ -42,7 +52,7 @@ async fn real_tcp_3lane_open_opaque_domain_and_nat_drop_stream_resume() {
             server_id,
             DOMAIN_FABRIC_LEASE_FS,
             QosClass::P3Replication,
-            &dummy_cose(),
+            &token(client_id, DOMAIN_FABRIC_LEASE_FS),
             W3cTraceContext {
                 trace_id: [1u8; 16],
                 span_id: [1u8; 8],
@@ -76,7 +86,7 @@ async fn real_tcp_3lane_open_opaque_domain_and_nat_drop_stream_resume() {
             server_id,
             DOMAIN_CORE_DATA,
             QosClass::P1InteractiveRpc,
-            &dummy_cose(),
+            &token(client_id, DOMAIN_CORE_DATA),
             W3cTraceContext {
                 trace_id: [1u8; 16],
                 span_id: [1u8; 8],
@@ -131,7 +141,7 @@ async fn real_tcp_3lane_open_opaque_domain_and_nat_drop_stream_resume() {
         .simulate_nat_drop_lane(server_id, TrafficLane::Lane2Bulk)
         .await;
 
-    let mac = client.resume_mac_for(server_id, handle.stream_id, 0);
+    let mac = client.resume_mac_for(handle.stream_id, 0).unwrap();
     client
         .resume_stream(handle.stream_id, &mac, 0)
         .await
@@ -148,8 +158,8 @@ async fn real_tcp_3lane_open_opaque_domain_and_nat_drop_stream_resume() {
 
 #[tokio::test]
 async fn udp_hole_punch_and_residency_relay_promotion() {
-    let a = TokioMeshTransport::new(HostId([1u8; 32]), "uk-lon", ["uk-lon".into()]);
-    let b = TokioMeshTransport::new(HostId([2u8; 32]), "uk-lon", ["uk-lon".into()]);
+    let a = transport("uk-lon");
+    let b = transport("uk-lon");
 
     let _addr_a = a
         .bind_udp_punch_socket("127.0.0.1:0".parse().unwrap())

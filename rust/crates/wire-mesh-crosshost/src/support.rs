@@ -1,10 +1,13 @@
 //! What the three roles share: the commands a check sends to drive the far side, and how a session is opened.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use wire_mesh_core::adapters::{MonotonicClock, NodeIdentity, SystemClock, TcpTransport};
 use wire_mesh_core::domain::relay_channels::{RelayChannels, RelayOptions};
 use wire_mesh_core::domain::relay_client::{HubLink, RelayClient};
@@ -245,4 +248,38 @@ pub fn shifted(address: &str, offset: u16) -> Outcome<String> {
         "{host}:{}",
         port.checked_add(offset).ok_or("port out of range")?
     ))
+}
+
+/// Forwards connections to `target`, and records every byte that crosses in either direction.
+pub async fn tap(target: SocketAddr) -> Outcome<(SocketAddr, Arc<Mutex<Vec<u8>>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&recorded);
+    tokio::spawn(async move {
+        while let Ok((near, _)) = listener.accept().await {
+            // Dropping the near side tells the caller that the target did not answer.
+            let Ok(far) = TcpStream::connect(target).await else {
+                continue;
+            };
+            let (near_read, near_write) = near.into_split();
+            let (far_read, far_write) = far.into_split();
+            for (mut from, mut to) in [(near_read, far_write), (far_read, near_write)] {
+                let record = Arc::clone(&record);
+                tokio::spawn(async move {
+                    let mut buffer = [0; 4096];
+                    while let Ok(count @ 1..) = from.read(&mut buffer).await {
+                        record
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend_from_slice(&buffer[..count]);
+                        if to.write_all(&buffer[..count]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    Ok((address, recorded))
 }

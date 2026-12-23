@@ -1,9 +1,10 @@
-//! The answering role: a peer that serves every module over TLS, over a relay pairing and, for the kernel transport, over plain TCP, and answers the check's questions about what reached it.
+//! The answering role: a peer that serves every module over TLS, over a relay pairing and over the kernel transport, and answers the check's questions about what reached it.
 
 use std::collections::HashMap;
 use std::net::ToSocketAddrs;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+use ed25519_dalek::SigningKey;
 use fabric_schema::identity::HostId;
 use fabric_traits::{MeshTransport, TransportEvent};
 use frost_ed25519::keys::KeyPackage;
@@ -36,6 +37,7 @@ use wire_mesh_threshold::network::{
     THRESHOLD_KEYGEN_VERB, THRESHOLD_SIGN_VERB,
 };
 use wire_mesh_threshold::nonce_store::InMemoryNonceStore;
+use wire_mesh_tokio::stream_token::sign_stream_token;
 use wire_mesh_tokio::TokioMeshTransport;
 use wire_mesh_wire::data::DataRequestFrame;
 use wire_mesh_wire::identity::DeviceId;
@@ -101,6 +103,8 @@ struct Node {
     participants: Mutex<HashMap<u64, Result<Arc<Participant>, String>>>,
     kernel: TokioMeshTransport,
     kernel_events: Mutex<Vec<TransportEvent>>,
+    /// Signs the tokens that open kernel streams here, under this node's own id.
+    kernel_issuer: SigningKey,
 }
 
 /// Sends threshold requests to each participant through the relay.
@@ -167,6 +171,14 @@ impl Node {
                 )))
             })
             .clone())
+    }
+
+    /// Everything the kernel transport has reported since the node started.
+    async fn kernel_events(&self) -> Outcome<Vec<TransportEvent>> {
+        let new = self.kernel.poll_events().await?;
+        let mut held = lock(&self.kernel_events);
+        held.extend(new);
+        Ok(held.clone())
     }
 
     fn collectors(&self, session_id: u64) -> Arc<KeygenRoundCollectors> {
@@ -556,27 +568,51 @@ impl Driver {
                     Some(Err(error)) => Err(error.into()),
                 }
             }
-            // Whether the kernel transport delivered `payload` on a stream it opened for `host`.
-            "kernel-received" => {
-                let mut events = lock(&node.kernel_events).clone();
-                events.extend(node.kernel.poll_events().await?);
-                lock(&node.kernel_events).clone_from(&events);
-                let host = HostId(fields.bytes("host")?.as_slice().try_into()?);
-                let payload = fields.bytes("payload")?;
-                let opened: Vec<_> = events
-                    .iter()
-                    .filter_map(|event| match event {
-                        TransportEvent::StreamOpened { stream, .. } if stream.peer_id == host => {
-                            Some(stream.stream_id)
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                let delivered = events.iter().any(|event| {
-                    matches!(event, TransportEvent::StreamData { stream_id, payload: held, .. }
-                        if opened.contains(stream_id) && *held == payload)
+            // A token that lets `host` open one kernel stream here.
+            "kernel-grant" => {
+                let token = sign_stream_token(
+                    node.kernel.local_host_id(),
+                    &node.kernel_issuer,
+                    HostId(fields.device("host")?.0),
+                    &fields.text("domain")?,
+                    SystemClock.now_unix_ms() + TOKEN_LIFETIME_MS,
+                )?;
+                ok(vec![("token", bytes(minicbor::to_vec(&token)?))])
+            }
+            "kernel-opened" => {
+                let wanted = fields.bytes("stream")?;
+                let held = node.kernel_events().await?;
+                let opened = held.iter().any(|event| {
+                    matches!(event, TransportEvent::StreamOpened { stream, .. }
+                        if stream.stream_id[..] == wanted[..])
                 });
-                ok(vec![("delivered", CborValue::UInt(u64::from(delivered)))])
+                ok(vec![("opened", CborValue::UInt(u64::from(opened)))])
+            }
+            // The host whose kernel stream delivered `payload`, whoever that is.
+            "kernel-received" => {
+                let events = node.kernel_events().await?;
+                let payload = fields.bytes("payload")?;
+                let Some(stream) = events.iter().find_map(|event| match event {
+                    TransportEvent::StreamData {
+                        stream_id,
+                        payload: held,
+                        ..
+                    } if *held == payload => Some(*stream_id),
+                    _ => None,
+                }) else {
+                    return ok(vec![("delivered", CborValue::UInt(0))]);
+                };
+                let host = events.iter().find_map(|event| match event {
+                    TransportEvent::StreamOpened { stream: opened, .. }
+                        if opened.stream_id == stream =>
+                    {
+                        Some(opened.peer_id)
+                    }
+                    _ => None,
+                });
+                let mut answer = vec![("delivered", CborValue::UInt(1))];
+                answer.extend(host.map(|host| ("host", bytes(host.0.to_vec()))));
+                ok(answer)
             }
             "kernel-queue" => {
                 node.kernel.queue_kernel_outbound(
@@ -683,8 +719,9 @@ pub async fn run(listen: &str, hub: &str) -> Outcome<()> {
     let identity = Arc::new(NodeIdentity::generate_es256());
     let tls = TlsIdentity::from_p256_secret(identity.export_secret().as_slice())?;
     let bulk_storage = Arc::new(MemoryStorage::new());
-    let kernel =
-        TokioMeshTransport::new(HostId(identity.device_id().0), REGION, [REGION.to_owned()]);
+    let kernel = TokioMeshTransport::new(tls.clone(), REGION, [REGION.to_owned()])?;
+    let kernel_issuer = SigningKey::from_bytes(&NodeIdentity::generate_ed25519().export_secret());
+    kernel.trust_issuer(kernel.local_host_id(), kernel_issuer.verifying_key())?;
     let node = Arc::new(Node {
         hub: hub.to_owned(),
         logs: MemoryStorage::new(),
@@ -699,6 +736,7 @@ pub async fn run(listen: &str, hub: &str) -> Outcome<()> {
         participants: Mutex::default(),
         kernel: kernel.clone(),
         kernel_events: Mutex::default(),
+        kernel_issuer,
         identity: Arc::clone(&identity),
     });
 
