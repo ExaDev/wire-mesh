@@ -13,7 +13,7 @@ use wire_mesh_wire::transport::PeerAdvert;
 use wire_mesh_wire::value::CborValue;
 
 use crate::domain::gossip_extensions::{CORE_VERSION_GOSSIP_KEY, RESERVED_PEER_ADVERT_KEYS};
-use crate::domain::topology::TOPOLOGY_PEERS_GOSSIP_KEY;
+use crate::domain::topology::{topology_peers_from, TOPOLOGY_PEERS_GOSSIP_KEY};
 
 /// Checks whether one extension entry's value is one the hub will carry.
 /// Must be strict: a value with a field the validator did not expect should be
@@ -24,8 +24,9 @@ pub type ExtensionValidator = Arc<dyn Fn(&CborValue) -> bool + Send + Sync>;
 ///
 /// An advert holding any extension key not listed here, or a listed key whose
 /// value fails its validator, is refused whole. `wire-mesh-core`'s own
-/// extensions (`topology/peers` and `wire-mesh/version`) are always carried
-/// and need no entry.
+/// extensions (`topology/peers` and `wire-mesh/version`) need no entry: each is
+/// carried in the shape core gives it, a `topology-peers` map and a text, and
+/// refused in any other.
 #[derive(Clone, Default)]
 pub struct AdvertExtensionPolicy {
     pub allowed: HashMap<String, ExtensionValidator>,
@@ -72,16 +73,15 @@ pub fn check_advert_extensions(
 ) -> AdvertExtensionVerdict {
     for (key, value) in advert.extra.iter() {
         let key_str = key.as_str();
-        if RESERVED_PEER_ADVERT_KEYS.contains(&key_str)
-            || key_str == TOPOLOGY_PEERS_GOSSIP_KEY
-            || key_str == CORE_VERSION_GOSSIP_KEY
-        {
-            continue;
-        }
-        let permitted = policy
-            .allowed
-            .get(key_str)
-            .is_some_and(|validator| validator(value));
+        let permitted = match key_str {
+            TOPOLOGY_PEERS_GOSSIP_KEY => topology_peers_from(value).is_some(),
+            CORE_VERSION_GOSSIP_KEY => matches!(value, CborValue::Text(_)),
+            _ if RESERVED_PEER_ADVERT_KEYS.contains(&key_str) => true,
+            _ => policy
+                .allowed
+                .get(key_str)
+                .is_some_and(|validator| validator(value)),
+        };
         if !permitted {
             return AdvertExtensionVerdict::Refused { key: key.clone() };
         }
@@ -120,7 +120,15 @@ mod tests {
         extra
             .insert(
                 TOPOLOGY_PEERS_GOSSIP_KEY.to_owned(),
-                CborValue::Array(Vec::new()),
+                CborValue::Map(
+                    [("direct", Vec::new()), ("relayed", Vec::new())]
+                        .into_iter()
+                        .fold(CanonicalMap::new(), |mut map, (key, devices)| {
+                            map.insert(CborValue::Text(key.to_owned()), CborValue::Array(devices))
+                                .expect("unique keys");
+                            map
+                        }),
+                ),
             )
             .expect("insert topology");
         let advert = sample_advert(extra);
@@ -169,5 +177,48 @@ mod tests {
             check_advert_extensions(&advert, &permissive_policy),
             AdvertExtensionVerdict::Ok
         );
+    }
+
+    #[test]
+    fn a_core_extension_is_carried_only_in_its_own_shape() {
+        let map = |entries: Vec<(&str, CborValue)>| {
+            CborValue::Map(entries.into_iter().fold(
+                CanonicalMap::new(),
+                |mut map, (key, value)| {
+                    map.insert(CborValue::Text(key.to_owned()), value)
+                        .expect("unique keys");
+                    map
+                },
+            ))
+        };
+        let list = || CborValue::Array(Vec::new());
+        for (key, value) in [
+            (
+                CORE_VERSION_GOSSIP_KEY,
+                map(vec![("note", CborValue::UInt(1))]),
+            ),
+            (CORE_VERSION_GOSSIP_KEY, CborValue::UInt(1)),
+            (TOPOLOGY_PEERS_GOSSIP_KEY, list()),
+            (
+                TOPOLOGY_PEERS_GOSSIP_KEY,
+                map(vec![
+                    ("direct", list()),
+                    ("relayed", list()),
+                    ("another", list()),
+                ]),
+            ),
+        ] {
+            let mut extra = CanonicalMap::new();
+            extra
+                .insert(key.to_owned(), value.clone())
+                .expect("one key");
+            assert_eq!(
+                check_advert_extensions(&sample_advert(extra), &AdvertExtensionPolicy::new()),
+                AdvertExtensionVerdict::Refused {
+                    key: key.to_owned()
+                },
+                "{value:?}"
+            );
+        }
     }
 }

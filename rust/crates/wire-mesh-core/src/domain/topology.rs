@@ -10,6 +10,7 @@ use wire_mesh_wire::management::{ManageCommand, ManageOutcome, ManageParams};
 use wire_mesh_wire::minicbor;
 use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
 use wire_mesh_wire::transport::PeerAdvert;
+use wire_mesh_wire::value::CborValue;
 
 use crate::domain::path_trace::ManageRequestSender;
 use crate::ports::CoreError;
@@ -40,8 +41,12 @@ pub fn build_topology_get_command() -> ManageCommand {
 /// A peer-advert's own `topology/peers` extension, or `None` for anything absent or malformed: an older peer's advert carries no topology yet, and a malformed one is no different from an absent one to a consumer building a best-effort graph.
 #[must_use]
 pub fn read_topology_peers(advert: &PeerAdvert) -> Option<TopologyPeers> {
-    let raw = advert.extra.get(&TOPOLOGY_PEERS_GOSSIP_KEY.to_owned())?;
-    let bytes = minicbor::to_vec(raw).ok()?;
+    topology_peers_from(advert.extra.get(&TOPOLOGY_PEERS_GOSSIP_KEY.to_owned())?)
+}
+
+/// The topology `value` spells, or `None` when it has another shape.
+pub(crate) fn topology_peers_from(value: &CborValue) -> Option<TopologyPeers> {
+    let bytes = minicbor::to_vec(value).ok()?;
     minicbor::decode::<TopologyPeers>(&bytes).ok()
 }
 
