@@ -318,6 +318,7 @@ allow = [
     { crate = "wire-mesh-hub-deploy", reason = "workspace crate" },
     { crate = "wire-mesh-hub-worker", reason = "workspace crate" },
     { crate = "wire-mesh-kernel", reason = "workspace crate" },
+    { crate = "wire-mesh-relay", reason = "workspace crate" },
     { crate = "wire-mesh-threshold", reason = "workspace crate" },
     { crate = "wire-mesh-threshold-wasm", reason = "workspace crate" },
     { crate = "wire-mesh-tokio", reason = "workspace crate" },

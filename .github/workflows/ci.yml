@@ -48,6 +48,10 @@ jobs:
         working-directory: rust
         run: cargo test -- --test-threads=2
 
+      # The tests above run every process on one address; this puts the relay's peers where only the relay can join them.
+      - name: Relay between two networks
+        run: just -f rust/crates/wire-mesh-relay/justfile networks
+
       - name: Check the specification and every golden vector against it
         working-directory: rust
         run: cargo run --bin conformance-check

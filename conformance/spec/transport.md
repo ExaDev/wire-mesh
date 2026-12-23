@@ -52,6 +52,22 @@ Relay: when two peers cannot connect directly, a relay carries their traffic as 
 relay-offer-frame   = { type: "relay-offer", addresses: [* tstr] }
 ```
 
+A relay that is gated this way is asked with `relay-use`, carried by a manage-request-frame whose command verb is `relay:use` (registry/core-capabilities.md), whose scope is `{ kind: "node" }` and whose `token` field holds the capability-token being presented. The relay's obligations:
+
+1. The connection MUST authenticate the device at its far end, as mutual TLS does, and the token's bearer MUST be that device. An advert authenticates nobody: it is signed by the device it names, but anyone who has seen it can send it.
+2. The token MUST pass every ordinary verifier obligation of tokens.md, its capability MUST be `relay:use`, its scope MUST cover the scope asked for, and its chain MUST start at the relay's own device, as tokens.md requires of a `node` scope. A token the relay issued itself is a grant, and one delegated from a grant is a ticket. A stranger can sign a well-formed `relay:use` token for itself, and only this last check refuses it.
+3. Until it has admitted a connection, a relay MUST NOT act on a relay frame from it, register its adverts, send it another device's advert or let another device pair with it.
+4. A connection is admitted for as long as its token stays valid. When the token expires or is revoked the relay ends the connection, and with it every pairing it held. A newer token presented on the same connection takes the place of the earlier one.
+5. A connection admitted for one device speaks for that device alone, so a relay registers no advert from it that names another. A gateway that fronts devices has a token for none of them.
+
+The answer to a token that is accepted gives, in Unix milliseconds, the earliest expiry along its chain. A refusal is a manage-error, after which the relay closes a connection it had not admitted.
+
+```cddl
+$manage-command-params /= relay-use
+relay-use = { verb: "relay.use" }
+relay-use-ok = { result: "ok", expires: uint, * tstr => any }
+```
+
 Fronting: a connection may speak for more than one device (a gateway carrying the clients behind it over one uplink to an upstream hub, whose adverts it forwarded so the upstream hub registered each to that connection). `source-device` on a relay-connect names which of those devices is the initiator; absent, the initiator is the device the hub attributes to the connection itself, which is what every non-gateway peer sends. A hub honours it only when the device it names is registered to the sending connection, and ignores the frame otherwise, so a connection can never initiate on behalf of a device it does not front.
 
 ```cddl

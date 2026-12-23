@@ -1,0 +1,24 @@
+[package]
+name = "wire-mesh-relay"
+description = "A relay any peer can switch on, serving only the devices it granted relay:use and those they gave an expiring ticket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+
+[dependencies]
+wire-mesh-wire = { path = "../wire-mesh-wire" }
+wire-mesh-core = { path = "../wire-mesh-core" }
+async-trait = { workspace = true }
+clap = { workspace = true }
+futures-core = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+zeroize = { workspace = true }
+
+[lints]
+workspace = true
