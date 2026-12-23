@@ -20,8 +20,8 @@ use crate::bulk::{
     bulk_ack_from, bulk_data_from, bulk_end_from, BulkAckFrame, BulkDataFrame, BulkEndFrame,
 };
 use crate::data::{
-    data_entries_from, data_have_from, data_request_from, DataEntriesFrame, DataHaveFrame,
-    DataRequestFrame,
+    data_entries_from, data_have_from, data_request_from, data_reset_from, DataEntriesFrame,
+    DataHaveFrame, DataRequestFrame, DataResetFrame,
 };
 use crate::error::DecodeError;
 use crate::handshake::{handshake_from, HandshakeFrame};
@@ -83,6 +83,7 @@ pub enum Frame {
     SecureData(SecureDataFrame),
     DeviceChallenge(DeviceChallengeFrame),
     DeviceProof(DeviceProofFrame),
+    DataReset(DataResetFrame),
 }
 
 impl Frame {
@@ -118,6 +119,7 @@ impl Frame {
             Frame::SecureData(_) => SecureDataFrame::TYPE,
             Frame::DeviceChallenge(_) => DeviceChallengeFrame::TYPE,
             Frame::DeviceProof(_) => DeviceProofFrame::TYPE,
+            Frame::DataReset(_) => DataResetFrame::TYPE,
         }
     }
 
@@ -215,6 +217,7 @@ impl Encode<()> for Frame {
             Frame::SecureData(f) => f.encode(e, &mut ()),
             Frame::DeviceChallenge(f) => f.encode(e, &mut ()),
             Frame::DeviceProof(f) => f.encode(e, &mut ()),
+            Frame::DataReset(f) => f.encode(e, &mut ()),
         }
     }
 }
@@ -275,6 +278,7 @@ pub(crate) fn frame_from(d: &mut Decoder<'_>) -> Result<Frame, DecodeError> {
         SecureDataFrame::TYPE => Ok(Frame::SecureData(secure_data_from(d)?)),
         DeviceChallengeFrame::TYPE => Ok(Frame::DeviceChallenge(device_challenge_from(d)?)),
         DeviceProofFrame::TYPE => Ok(Frame::DeviceProof(device_proof_from(d)?)),
+        DataResetFrame::TYPE => Ok(Frame::DataReset(data_reset_from(d)?)),
         other => Err(DecodeError::BadLiteral {
             expected: "a known frame type",
             found: other.to_owned(),
@@ -342,6 +346,7 @@ mod tests {
                 identity_key: crate::identity::IdentityKey { alg: -8, public_key: vec![1; 32] },
                 signature: vec![],
             }),
+            Frame::DataReset(DataResetFrame { peer: crate::identity::DeviceId([1; 32]) }),
         ];
         let expected_kinds = [
             "handshake",
@@ -373,6 +378,7 @@ mod tests {
             "secure-data",
             "device-challenge",
             "device-proof",
+            "data-reset",
         ];
         assert_eq!(frames.len(), expected_kinds.len());
         for (frame, kind) in frames.iter().zip(expected_kinds) {

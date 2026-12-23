@@ -16,3 +16,17 @@ The i-th entry (zero-based) carries sequence (from-seq + 1 + i); a receiver reje
 ```cddl
 data-entries-frame = { type: "data-entries", peer: device-id, from-seq: uint, entries: [* bstr] }
 ```
+
+Starting over: a hub that holds a device's log MAY have taken entries for it from another party before the device first proved itself (transport.md). The device has the hub remove them with a `data-reset`, and then sends its log anew.
+
+```cddl
+data-reset-frame = { type: "data-reset", peer: device-id }
+```
+
+1. A hub MUST NOT act on one unless the connection it arrived on has proven that it speaks for `peer`, whatever the hub asks of other writes. It MAY hold one until the proof has come, as it does other frames.
+2. It removes every entry it holds for `peer` and answers with a `data-have` whose `head-seq` is 0. From then on it takes entries from sequence 1.
+3. A hub MUST NOT remove a log because its device proves itself. The entries are most often the device's own.
+
+Any other receiver ignores the frame. A replica elsewhere keeps what it holds, so an application that lets others replicate its log from a hub tells them itself when it has started over.
+
+A hub that bounds how many logs it holds MAY remove one to make room for another when its device has not been heard from for a long time. It MUST NOT do so to a device that has proven itself. A device whose log was removed learns it as it would of any replica that is behind, from the `data-request` that answers its `data-have`.

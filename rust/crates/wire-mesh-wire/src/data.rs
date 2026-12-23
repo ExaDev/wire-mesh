@@ -183,6 +183,51 @@ pub(crate) fn data_entries_from(d: &mut Decoder<'_>) -> Result<DataEntriesFrame,
     })
 }
 
+/// `data-reset-frame = { type, peer }`: a device asks a hub to remove what it holds of the device's own log. CDE key order: `peer` (5), `type` (5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataResetFrame {
+    /// The device whose log it is, which the sender must have proven it speaks for.
+    pub peer: DeviceId,
+}
+
+impl DataResetFrame {
+    pub const TYPE: &'static str = "data-reset";
+}
+
+impl Encode<()> for DataResetFrame {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _ctx: &mut (),
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        e.map(2)?;
+        e.str("peer")?.encode(self.peer)?;
+        e.str("type")?.str(Self::TYPE)?;
+        e.ok()
+    }
+}
+
+impl Decode<'_, ()> for DataResetFrame {
+    fn decode(d: &mut Decoder<'_>, _ctx: &mut ()) -> Result<Self, minicbor::decode::Error> {
+        data_reset_from(d).map_err(minicbor::decode::Error::custom)
+    }
+}
+
+pub(crate) fn data_reset_from(d: &mut Decoder<'_>) -> Result<DataResetFrame, DecodeError> {
+    let mut map = strict::MapDecoder::new(d)?;
+    let mut peer: Option<DeviceId> = None;
+    while let Some(key) = map.next_key(d)? {
+        match key {
+            "type" => strict::literal(d, DataResetFrame::TYPE)?,
+            "peer" => strict::set_once(&mut peer, device_id_from(d)?)?,
+            other => return Err(DecodeError::UnknownKey(other.to_owned())),
+        }
+    }
+    Ok(DataResetFrame {
+        peer: peer.ok_or(DecodeError::MissingField("peer"))?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
