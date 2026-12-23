@@ -17,6 +17,9 @@ use wire_mesh_wire::value::{CanonicalMap, CborValue};
 
 use crate::mailbox_limits::MAILBOX_LIMITS;
 
+/// The most the runtime keeps on a socket (<https://developers.cloudflare.com/durable-objects/api/websockets/>).
+const MAX_ATTACHMENT_BYTES: usize = 16 * 1024;
+
 #[derive(Default)]
 struct Wire {
     sent: Vec<Vec<u8>>,
@@ -55,7 +58,8 @@ impl HubSocket for FakeSocket {
 
     fn keep(&self, state: Option<&CborValue>) -> Result<(), CoreError> {
         let mut wire = self.wire();
-        if wire.refuses_state {
+        let size = state.map_or(0, |state| wire_mesh_wire::to_vec(state).len());
+        if wire.refuses_state || size > MAX_ATTACHMENT_BYTES {
             return Err(CoreError::Transport("too large".to_owned()));
         }
         wire.kept = state.cloned().map(Kept::Value);
@@ -106,8 +110,33 @@ impl Peer {
 
 type Lines = Arc<Mutex<Vec<String>>>;
 
+/// States stored in memory.
+#[derive(Default)]
+struct States(Mutex<HashMap<StateId, Vec<u8>>>);
+
+impl StateStore for States {
+    fn put(&self, id: StateId, state: &[u8]) -> Result<(), CoreError> {
+        self.0.lock().expect("states").insert(id, state.to_vec());
+        Ok(())
+    }
+
+    fn get(&self, id: StateId) -> Result<Option<Vec<u8>>, CoreError> {
+        Ok(self.0.lock().expect("states").get(&id).cloned())
+    }
+
+    fn remove(&self, id: StateId) -> Result<(), CoreError> {
+        self.0.lock().expect("states").remove(&id);
+        Ok(())
+    }
+
+    fn ids(&self) -> Result<Vec<StateId>, CoreError> {
+        Ok(self.0.lock().expect("states").keys().copied().collect())
+    }
+}
+
 struct Host {
     storage: Arc<dyn KeyValueStorage>,
+    states: Arc<States>,
     lines: Lines,
 }
 
@@ -115,6 +144,7 @@ impl Host {
     fn new() -> Self {
         Self {
             storage: Arc::new(MemoryStorage::new()),
+            states: Arc::default(),
             lines: Lines::default(),
         }
     }
@@ -127,9 +157,14 @@ impl Host {
                 .iter()
                 .map(|peer| (peer.id, peer.socket.clone()))
                 .collect(),
-            HubMailbox::new(Arc::clone(&self.storage), MAILBOX_LIMITS),
-            Arc::new(SystemClock),
-            Arc::new(move |line: &str| lines.lock().expect("lines").push(line.to_owned())),
+            Surroundings {
+                mailbox: HubMailbox::new(Arc::clone(&self.storage), MAILBOX_LIMITS),
+                states: self.states.clone(),
+                clock: Arc::new(SystemClock),
+                report: Arc::new(move |line: &str| {
+                    lines.lock().expect("lines").push(line.to_owned());
+                }),
+            },
         )
     }
 
@@ -456,6 +491,7 @@ async fn overlapping(meanwhile: impl FnOnce(&HibernatingHub<FakeSocket>, &Peer))
             inner: MemoryStorage::new(),
             gate: Arc::clone(&gate),
         }),
+        states: Arc::default(),
         lines: Lines::default(),
     };
     let a = Peer::new(0);
@@ -495,4 +531,65 @@ async fn frames_of_one_socket_are_handled_in_order() {
 async fn frames_still_waiting_when_their_socket_closes_are_dropped() {
     let frames = overlapping(|hub, a| hub.forget(a.id)).await;
     assert!(!frames.iter().any(|frame| matches!(frame, Frame::Pong(_))));
+}
+
+/// A gateway in front of so many devices that what the hub knows of it does not fit on its socket.
+async fn gateway(id: SocketId) -> (Peer, Vec<Peer>, Frame) {
+    let fronted: Vec<Peer> = (0..100).map(|_| Peer::new(id)).collect();
+    let mut peers = Vec::new();
+    for device in &fronted {
+        let Frame::Gossip(gossip) = device.advert(CanonicalMap::new()).await else {
+            unreachable!("an advert is gossip");
+        };
+        peers.extend(gossip.peers);
+    }
+    let frame = Frame::Gossip(GossipFrame { peers });
+    assert!(encode_frame(&frame).len() > MAX_ATTACHMENT_BYTES);
+    (Peer::new(id), fronted, frame)
+}
+
+#[tokio::test]
+async fn the_pairings_of_a_connection_with_many_devices_outlive_the_object() {
+    let host = Host::new();
+    let a = Peer::new(0);
+    let (gateway, fronted, adverts) = gateway(1).await;
+    let hub = host.wake(&[&a, &gateway]);
+    gossip(&hub, &[&a]).await;
+    deliver(&hub, &gateway, &adverts).await;
+    let last = &fronted[fronted.len() - 1];
+    deliver(&hub, &a, &connect(last)).await;
+    quiet(&[&a, &gateway]);
+    let woken = host.wake(&[&a, &gateway]);
+    deliver(&woken, &a, &data(Some(last), None)).await;
+    assert_eq!(gateway.socket.frames(), [data(Some(last), Some(&a))]);
+    deliver(&woken, &gateway, &data(Some(&a), Some(last))).await;
+    assert_eq!(a.socket.frames(), [data(Some(&a), Some(last))]);
+
+    // Its state goes with it, whether or not a hub is there to see it leave.
+    assert_eq!(host.states.ids().expect("ids").len(), 1);
+    host.wake(&[&a]);
+    assert!(host.states.ids().expect("ids").is_empty());
+    let gone = host.wake(&[&a, &gateway]);
+    assert_eq!(gateway.socket.wire().closed, Some(CLOSE_SERVICE_RESTART));
+    deliver(&gone, &a, &Frame::Ping(PingFrame)).await;
+    assert_eq!(a.socket.frames(), [Frame::Pong(PongFrame)]);
+}
+
+#[tokio::test]
+async fn each_connection_with_much_state_has_its_own() {
+    let host = Host::new();
+    let (first, _, adverts) = gateway(0).await;
+    let hub = host.wake(&[&first]);
+    deliver(&hub, &first, &adverts).await;
+    let (second, _, adverts) = gateway(1).await;
+    // A number is not given out again while a socket may refer to it, by this hub or the next.
+    let hub = host.wake(&[&first]);
+    hub.accept(second.id, second.socket.clone());
+    deliver(&hub, &second, &adverts).await;
+    let mut ids = host.states.ids().expect("ids");
+    ids.sort_unstable();
+    assert_eq!(ids, [0, 1]);
+    assert_eq!(second.socket.kept(), Kept::Value(stored_to_value(1)));
+    hub.forget(first.id);
+    assert_eq!(host.states.ids().expect("ids"), [1]);
 }

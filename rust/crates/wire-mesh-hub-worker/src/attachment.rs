@@ -1,8 +1,8 @@
-//! The relay state a socket carries for its connection, in the layout it has always been kept in.
+//! What a socket carries for its connection: the relay state in the layout it has always been kept in or, when that is more than a socket holds, the number it is stored under.
 //!
-//! It is kept on the socket rather than in storage because the runtime discards it with its socket, which is exactly when the state stops meaning anything: nothing has to be swept, and a client that leaves while no object is running leaves nothing behind.
+//! It is kept on the socket rather than in storage because the runtime discards it with its socket, which is exactly when the state stops meaning anything: nothing has to be swept, and a client that leaves while no object is running leaves nothing behind. The runtime keeps no more than 16 KiB on a socket, which a gateway with many devices needs more than. The state of such a connection goes to storage ([`crate::state_store`]), where each new hub sweeps what no socket refers to.
 //!
-//! A version of the Worker reads what another wrote. An object that has hibernated keeps its sockets through a deployment and wakes on the new version, and neither client is told, so a state that could not be read would leave a pairing broken with both ends still connected. The layout is therefore a contract with every version that has run, the TypeScript one included: an object with the connection's `device`, its `adverts` as they are on the wire, its `pairedDevices`, and the `mostRecentDevice` when there is one.
+//! A version of the Worker reads what another wrote. An object that has hibernated keeps its sockets through a deployment and wakes on the new version, and neither client is told, so a state that could not be read would leave a pairing broken with both ends still connected. The layout is therefore a contract with every version that has run, the TypeScript one included: an object with the connection's `device`, its `adverts` as they are on the wire, its `pairedDevices`, and the `mostRecentDevice` when there is one. A version that does not know a stored state's number finds no state it can read and closes the socket, so its client connects again.
 
 use wire_mesh_core::domain::RelayConnectionState;
 use wire_mesh_wire::identity::DeviceId;
@@ -10,10 +10,13 @@ use wire_mesh_wire::minicbor::{Decode, Decoder, Encode};
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
 use wire_mesh_wire::{decode_exact, to_vec};
 
+use crate::state_store::StateId;
+
 const DEVICE: &str = "device";
 const ADVERTS: &str = "adverts";
 const PAIRED_DEVICES: &str = "pairedDevices";
 const MOST_RECENT_DEVICE: &str = "mostRecentDevice";
+const STORED_STATE: &str = "storedState";
 
 /// `wire` as the value its canonical encoding spells.
 fn value_of<T: Encode<()>>(wire: &T) -> CborValue {
@@ -72,6 +75,30 @@ pub fn state_from_value(value: &CborValue) -> Option<RelayConnectionState> {
             None => None,
         },
     })
+}
+
+/// What a socket carries in place of a state stored under `id`.
+#[must_use]
+pub fn stored_to_value(id: StateId) -> CborValue {
+    let mut map = CanonicalMap::new();
+    map.insert(
+        CborValue::Text(STORED_STATE.to_owned()),
+        CborValue::UInt(id.into()),
+    )
+    .unwrap_or_else(|_| unreachable!("the map has one key"));
+    CborValue::Map(map)
+}
+
+/// The number `value` gives of a stored state, or `None` when it gives none.
+#[must_use]
+pub fn stored_from_value(value: &CborValue) -> Option<StateId> {
+    let CborValue::Map(map) = value else {
+        return None;
+    };
+    match map.get(&CborValue::Text(STORED_STATE.to_owned()))? {
+        CborValue::UInt(id) => StateId::try_from(*id).ok(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -160,6 +187,22 @@ mod tests {
         assert_eq!(state_to_value(&state), map(fields.clone()));
         fields.push(("fromALaterVersion", CborValue::Bool(true)));
         assert_eq!(state_from_value(&map(fields)), Some(state));
+    }
+
+    #[test]
+    fn a_stored_states_number_is_told_from_a_state() {
+        let value = stored_to_value(7);
+        assert_eq!(value, map(vec![("storedState", CborValue::UInt(7))]));
+        assert_eq!(stored_from_value(&value), Some(7));
+        assert_eq!(state_from_value(&value), None);
+        for other in [
+            CborValue::Null,
+            map(vec![]),
+            map(vec![("storedState", text("7"))]),
+            map(vec![("storedState", CborValue::UInt(u64::MAX))]),
+        ] {
+            assert_eq!(stored_from_value(&other), None, "{other:?}");
+        }
     }
 
     #[test]

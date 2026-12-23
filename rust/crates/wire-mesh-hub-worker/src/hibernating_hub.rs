@@ -1,24 +1,25 @@
 //! Core's [`RelayHub`] over sockets that outlive the object serving them.
 //!
-//! The runtime discards an idle Durable Object while its sockets stay open, and builds a new one when the next message arrives. Neither client sees that happen, so neither would know to pair again. Each connection's relay state is therefore kept on its own socket as it changes, and a new hub is built from the sockets it inherits before it handles anything.
+//! The runtime discards an idle Durable Object while its sockets stay open, and builds a new one when the next message arrives. Neither client sees that happen, so neither would know to pair again. Each connection's relay state is therefore kept on its own socket as it changes, or in storage when it is more than a socket holds, and a new hub is built from the sockets it inherits before it handles anything.
 //!
 //! Everything is written against [`HubSocket`], the few things the hub does to a socket, so the tests drive the same code with sockets of their own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use futures_core::Stream;
 use wire_mesh_core::domain::{
-    AdvertRefusalReason, HubConnection, HubMailbox, RelayConnectionRestore, RelayHub,
-    RelayHubOptions,
+    AdvertRefusalReason, HubConnection, HubMailbox, RelayConnectionRestore, RelayConnectionState,
+    RelayHub, RelayHubOptions,
 };
 use wire_mesh_core::ports::{Clock, Connection, CoreError};
 use wire_mesh_wire::value::CborValue;
-use wire_mesh_wire::{decode_message, encode_frame, Frame, MessageFault};
+use wire_mesh_wire::{decode_exact, decode_message, encode_frame, to_vec, Frame, MessageFault};
 
 use crate::advert_policy::public_hub_advert_policy;
-use crate::attachment::{state_from_value, state_to_value};
+use crate::attachment::{state_from_value, state_to_value, stored_from_value, stored_to_value};
+use crate::state_store::{StateId, StateStore};
 use crate::verifier::Verifier;
 
 /// RFC 6455 close codes.
@@ -118,6 +119,22 @@ impl<S> Clone for Held<S> {
 struct Sockets<S> {
     held: HashMap<SocketId, Held<S>>,
     by_connection: HashMap<u64, Arc<S>>,
+    /// Where the states too large for their sockets are stored, by connection.
+    stored: HashMap<u64, StateId>,
+    /// Above every number in use.
+    next_stored: StateId,
+}
+
+/// What a hub needs of the object it runs in.
+pub struct Surroundings {
+    /// The store of other devices' logs.
+    pub mailbox: HubMailbox,
+    /// Where the state of a connection goes that its socket cannot hold.
+    pub states: Arc<dyn StateStore>,
+    /// The time.
+    pub clock: Arc<dyn Clock>,
+    /// The log.
+    pub report: Report,
 }
 
 type Shared<S> = Arc<Mutex<Sockets<S>>>;
@@ -130,23 +147,27 @@ fn lock<S>(sockets: &Mutex<Sockets<S>>) -> MutexGuard<'_, Sockets<S>> {
 pub struct HibernatingHub<S> {
     hub: Arc<RelayHub>,
     sockets: Shared<S>,
+    states: Arc<dyn StateStore>,
     report: Report,
 }
 
 impl<S: HubSocket> HibernatingHub<S> {
-    /// Builds the hub over `survivors`, every socket the runtime still holds, with `mailbox` as the store of other devices' logs and `clock` as the time.
+    /// Builds the hub over `survivors`, every socket the runtime still holds.
     ///
     /// All the survivors are registered before any pairing is restored, because a pairing names its peer by device, and the peer is another survivor. A survivor whose state cannot be read is closed: its client believes itself paired and would wait for ever, where a closed one connects again.
     #[must_use]
-    pub fn new(
-        survivors: Vec<(SocketId, S)>,
-        mailbox: HubMailbox,
-        clock: Arc<dyn Clock>,
-        report: Report,
-    ) -> Self {
+    pub fn new(survivors: Vec<(SocketId, S)>, surroundings: Surroundings) -> Self {
+        let Surroundings {
+            mailbox,
+            states,
+            clock,
+            report,
+        } = surroundings;
         let sockets: Shared<S> = Arc::new(Mutex::new(Sockets {
             held: HashMap::new(),
             by_connection: HashMap::new(),
+            stored: HashMap::new(),
+            next_stored: 0,
         }));
         let hub = Arc::new_cyclic(|hub: &Weak<RelayHub>| {
             let mut options = RelayHubOptions::new(Arc::new(Verifier::new()), clock);
@@ -171,11 +192,15 @@ impl<S: HubSocket> HibernatingHub<S> {
                     refusal.reason.as_str()
                 ));
             }));
-            let (hub, held, refused) =
-                (Weak::clone(hub), Arc::clone(&sockets), Arc::clone(&report));
+            let (hub, held, states, refused) = (
+                Weak::clone(hub),
+                Arc::clone(&sockets),
+                Arc::clone(&states),
+                Arc::clone(&report),
+            );
             options.on_connection_state_changed = Some(Arc::new(move |connection| {
                 if let Some(hub) = hub.upgrade() {
-                    keep_state(&hub, &held, &refused, connection);
+                    keep_state(&hub, &held, &*states, &refused, connection);
                 }
             }));
             RelayHub::new(options)
@@ -183,23 +208,36 @@ impl<S: HubSocket> HibernatingHub<S> {
         let this = Self {
             hub,
             sockets,
+            states,
             report,
         };
         let mut restored = Vec::new();
+        let mut referred = HashSet::new();
         for (id, socket) in survivors {
+            let mut stored = None;
             let state = match socket.kept() {
                 Kept::Nothing => None,
-                Kept::Value(value) => Some(state_from_value(&value)),
+                Kept::Value(value) => {
+                    stored = stored_from_value(&value);
+                    Some(match stored {
+                        Some(stored) => this.stored_state(stored),
+                        None => state_from_value(&value),
+                    })
+                }
                 Kept::Unreadable => Some(None),
             };
             match state {
                 None => {
                     this.accept(id, socket);
                 }
-                Some(Some(state)) => restored.push(RelayConnectionRestore {
-                    connection: this.accept(id, socket),
-                    state,
-                }),
+                Some(Some(state)) => {
+                    let connection = this.accept(id, socket);
+                    if let Some(stored) = stored {
+                        referred.insert(stored);
+                        lock(&this.sockets).stored.insert(connection.id(), stored);
+                    }
+                    restored.push(RelayConnectionRestore { connection, state });
+                }
                 Some(None) => {
                     (this.report)("closed a connection whose state could not be read");
                     if let Err(error) = socket.close(CLOSE_SERVICE_RESTART, "hub restarted") {
@@ -208,8 +246,39 @@ impl<S: HubSocket> HibernatingHub<S> {
                 }
             }
         }
+        this.sweep(&referred);
         this.hub.restore_connections(&restored);
         this
+    }
+
+    /// The state stored under `id`, or `None` when there is none that can be read.
+    fn stored_state(&self, id: StateId) -> Option<RelayConnectionState> {
+        match self.states.get(id) {
+            Ok(bytes) => state_from_value(&decode_exact(&bytes?).ok()?),
+            Err(error) => {
+                (self.report)(&error.to_string());
+                None
+            }
+        }
+    }
+
+    /// Removes every stored state but those `referred` to, which are of clients that left while no hub ran, and numbers new ones above what is left.
+    fn sweep(&self, referred: &HashSet<StateId>) {
+        let ids = self.states.ids().unwrap_or_else(|error| {
+            (self.report)(&error.to_string());
+            Vec::new()
+        });
+        for id in ids.iter().filter(|id| !referred.contains(id)) {
+            self.remove_stored(*id);
+        }
+        let highest = ids.iter().chain(referred).max();
+        lock(&self.sockets).next_stored = highest.map_or(0, |id| id.saturating_add(1));
+    }
+
+    fn remove_stored(&self, id: StateId) {
+        if let Err(error) = self.states.remove(id) {
+            (self.report)(&error.to_string());
+        }
     }
 
     /// Takes on a socket the runtime has just accepted, under a number no other socket of this hub has had.
@@ -268,24 +337,29 @@ impl<S: HubSocket> HibernatingHub<S> {
 
     /// Drops everything about a socket that has closed or failed.
     pub fn forget(&self, id: SocketId) {
-        let forgotten = {
+        let (forgotten, stored) = {
             let mut sockets = lock(&self.sockets);
             let forgotten = sockets.held.remove(&id);
-            if let Some(held) = &forgotten {
+            let stored = forgotten.as_ref().and_then(|held| {
                 sockets.by_connection.remove(&held.connection.id());
-            }
-            forgotten
+                sockets.stored.remove(&held.connection.id())
+            });
+            (forgotten, stored)
         };
+        if let Some(stored) = stored {
+            self.remove_stored(stored);
+        }
         if let Some(held) = forgotten {
             self.hub.on_disconnect(&held.connection);
         }
     }
 }
 
-/// Keeps on its socket what the hub now knows about `connection`. A connection whose socket has closed has nowhere to keep it and no need to.
+/// Keeps what the hub now knows about `connection` on its socket or, when the socket refuses it, in `states` with its number on the socket. A connection whose socket has closed has nowhere to keep it and no need to.
 fn keep_state<S: HubSocket>(
     hub: &RelayHub,
     sockets: &Mutex<Sockets<S>>,
+    states: &dyn StateStore,
     report: &Report,
     connection: &HubConnection,
 ) {
@@ -297,9 +371,40 @@ fn keep_state<S: HubSocket>(
         .as_ref()
         .map(state_to_value);
     // The connection works until the object is evicted, after which its device has to gossip again, so it is served and the loss is reported.
-    if let Err(error) = socket.keep(state.as_ref()) {
+    if let Err(error) = keep_value(&*socket, sockets, states, connection.id(), state.as_ref()) {
         report(&format!("a connection's state was not kept: {error}"));
     }
+}
+
+fn keep_value<S: HubSocket>(
+    socket: &S,
+    sockets: &Mutex<Sockets<S>>,
+    states: &dyn StateStore,
+    connection: u64,
+    state: Option<&CborValue>,
+) -> Result<(), CoreError> {
+    let fits = socket.keep(state);
+    let (Err(_), Some(state)) = (&fits, state) else {
+        // The socket no longer refers to what was stored, so that can go.
+        let stored = lock(sockets).stored.remove(&connection);
+        return fits.and(stored.map_or(Ok(()), |id| states.remove(id)));
+    };
+    let id = {
+        let mut sockets = lock(sockets);
+        match sockets.stored.get(&connection) {
+            Some(id) => *id,
+            None => {
+                let id = sockets.next_stored;
+                sockets.next_stored = id.checked_add(1).ok_or_else(|| {
+                    CoreError::Storage("no number is left to store it under".to_owned())
+                })?;
+                sockets.stored.insert(connection, id);
+                id
+            }
+        }
+    };
+    states.put(id, &to_vec(state))?;
+    socket.keep(Some(&stored_to_value(id)))
 }
 
 #[cfg(test)]
