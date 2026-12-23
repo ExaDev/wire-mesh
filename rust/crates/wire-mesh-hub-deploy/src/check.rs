@@ -29,7 +29,7 @@ const REFUSED: &str = "hub-check/refused";
 pub enum Mailbox {
     /// Reads storage and writes nothing. A hub never evicts a log and holds a bounded number of them, so a check that stored one each time would in the end fill it.
     ReadOnly,
-    /// Also stores a log and reads it back, for a hub whose storage is thrown away.
+    /// Also stores a log and reads it back, and announces a gateway's many devices, for a hub of its own whose storage is thrown away.
     Store,
 }
 
@@ -105,21 +105,7 @@ impl Client {
     }
 
     async fn gossip(&self, extension: &str, snapshot_seconds: i64) -> Result<(), String> {
-        let mut extra = CanonicalMap::new();
-        extra
-            .insert(extension.to_owned(), CborValue::Text("idle".to_owned()))
-            .map_err(|e| e.to_string())?;
-        let mut advert = PeerAdvert {
-            device: self.device(),
-            addresses: Vec::new(),
-            snapshot_seconds,
-            identity_key: self.identity.identity_key().clone(),
-            signature: Vec::new(),
-            extra,
-        };
-        sign_peer_advert(&self.identity, &mut advert)
-            .await
-            .map_err(|e| e.to_string())?;
+        let advert = advert_of(&self.identity, extension, snapshot_seconds).await?;
         self.send(Frame::Gossip(GossipFrame {
             peers: vec![advert],
         }))
@@ -138,6 +124,76 @@ impl Client {
     async fn settle(&mut self) -> Result<(), String> {
         self.send(Frame::Ping(PingFrame)).await?;
         self.expect("a pong", |frame| matches!(frame, Frame::Pong(_)))
+            .await
+            .map(|_| ())
+    }
+}
+
+async fn advert_of(
+    identity: &NodeIdentity,
+    extension: &str,
+    snapshot_seconds: i64,
+) -> Result<PeerAdvert, String> {
+    let mut extra = CanonicalMap::new();
+    extra
+        .insert(extension.to_owned(), CborValue::Text("idle".to_owned()))
+        .map_err(|e| e.to_string())?;
+    let mut advert = PeerAdvert {
+        device: *identity.device_id(),
+        addresses: Vec::new(),
+        snapshot_seconds,
+        identity_key: identity.identity_key().clone(),
+        signature: Vec::new(),
+        extra,
+    };
+    sign_peer_advert(identity, &mut advert)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(advert)
+}
+
+/// How many devices the gateway of the check stands in front of: enough that what a hub knows of its connection is more than a socket keeps.
+const FRONTED_DEVICES: usize = 100;
+
+/// A connection in front of many devices, one of which is paired with another client.
+struct Gateway {
+    client: Client,
+    paired: DeviceId,
+}
+
+impl Gateway {
+    async fn pair_with(peer: &Client, url: &str, now: i64) -> Result<Self, String> {
+        let mut client = Client::connect("gateway", NodeIdentity::generate_es256(), url).await?;
+        let mut peers = Vec::new();
+        for _ in 0..FRONTED_DEVICES {
+            peers.push(advert_of(&NodeIdentity::generate_es256(), CARRIED, now).await?);
+        }
+        let paired = peers[FRONTED_DEVICES - 1].device;
+        client.send(Frame::Gossip(GossipFrame { peers })).await?;
+        client.settle().await?;
+        peer.send(Frame::RelayConnect(RelayConnectFrame {
+            target_device: paired,
+            source_device: None,
+        }))
+        .await?;
+        let mut gateway = Self { client, paired };
+        gateway.relay_with(peer, b"to a fronted device").await?;
+        Ok(gateway)
+    }
+
+    /// Relays `payload` from `peer` to the device paired with it.
+    async fn relay_with(&mut self, peer: &Client, payload: &[u8]) -> Result<(), String> {
+        let data = |from_device| {
+            Frame::RelayData(RelayDataFrame {
+                payload: payload.to_vec(),
+                to_device: Some(self.paired),
+                from_device,
+            })
+        };
+        let expected = data(Some(peer.device()));
+        peer.send(data(None)).await?;
+        self.client
+            .expect("data for a fronted device", |frame| *frame == expected)
             .await
             .map(|_| ())
     }
@@ -223,6 +279,15 @@ pub async fn run(url: &str, idle: Duration, mailbox: Mailbox) -> Result<(), Stri
     println!("ok: they paired and relayed in both directions");
 
     check_mailbox(&mut a, &mut b, mailbox).await?;
+    // Only where nobody else is told of its many devices.
+    let mut gateway = match mailbox {
+        Mailbox::ReadOnly => None,
+        Mailbox::Store => {
+            let gateway = Gateway::pair_with(&a, url, now).await?;
+            println!("ok: a device behind a gateway was paired with");
+            Some(gateway)
+        }
+    };
 
     if !idle.is_zero() {
         tokio::time::sleep(idle).await;
@@ -232,12 +297,17 @@ pub async fn run(url: &str, idle: Duration, mailbox: Mailbox) -> Result<(), Stri
             "ok: the pairing still relays after {}s of quiet",
             idle.as_secs()
         );
+        if let Some(gateway) = &mut gateway {
+            gateway.relay_with(&a, b"late, to a fronted device").await?;
+            println!("ok: so does the pairing with a device behind the gateway");
+        }
     }
     if mailbox == Mailbox::Store {
         read_log(&a, &mut b).await?;
         println!("ok: the log is still served");
     }
-    for client in [&mut a, &mut b] {
+    let gateway = gateway.as_mut().map(|gateway| &mut gateway.client);
+    for client in [&mut a, &mut b].into_iter().chain(gateway) {
         client.connection.close().await.map_err(|e| e.to_string())?;
     }
     Ok(())

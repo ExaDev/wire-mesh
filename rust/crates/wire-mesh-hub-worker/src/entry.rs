@@ -19,9 +19,10 @@ use worker::{
 };
 
 use crate::durable_storage::DurableStorage;
-use crate::hibernating_hub::{HibernatingHub, HubSocket, Kept, Message, SocketId};
+use crate::hibernating_hub::{HibernatingHub, HubSocket, Kept, Message, SocketId, Surroundings};
 use crate::js_value::{from_js, to_js};
 use crate::mailbox_limits::MAILBOX_LIMITS;
+use crate::state_store::SqlStateStore;
 
 /// The binding of the hub's Durable Object, and the name of the one object behind it. Its stored logs are found by this name.
 const HUB_BINDING: &str = "HUB";
@@ -181,9 +182,12 @@ impl DurableObject for RelayHubDurableObject {
         );
         let hub = HibernatingHub::new(
             survivors,
-            mailbox,
-            Arc::new(RuntimeClock),
-            Arc::new(|line: &str| console_warn!("{line}")),
+            Surroundings {
+                mailbox,
+                states: Arc::new(SqlStateStore::new(state.storage().sql())),
+                clock: Arc::new(RuntimeClock),
+                report: Arc::new(|line: &str| console_warn!("{line}")),
+            },
         );
         Self {
             state,
