@@ -1,4 +1,4 @@
-//! `identity.cddl` — a node's identity is the hash of its raw public key,
+//! `identity.md` — a node's identity is the hash of its raw public key,
 //! never the certificate DER that might carry it.
 //!
 //! `device-id` is SHA-256 of `identity-key.public-key` and is modelled as a

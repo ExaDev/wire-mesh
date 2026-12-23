@@ -1,6 +1,6 @@
 # rust/
 
-The Rust implementation of wire-mesh: a Cargo workspace whose core crate mirrors the TypeScript core's generated/ports/adapters/domain split.
+The Rust implementation of wire-mesh. Its core crate mirrors the generated/ports/adapters/domain split of the TypeScript core, whose source is kept at [`wire-mesh@3.6.37`](https://github.com/ExaDev/wire-mesh/tree/wire-mesh%403.6.37/ts) and which is what comments here mean by "the TypeScript core".
 
 ```
 crates/
@@ -28,8 +28,15 @@ crates/
   wire-mesh-threshold-wasm/    WebAssembly bindings for wire-mesh-threshold, so the TypeScript core
                                holds a real FROST key share without reimplementing the
                                cryptography. Byte-oriented wrappers only; no domain logic.
-  wire-mesh-conformance/       The conformance-check binary gating the frozen vectors in
-                               ../../conformance/*.v1.json.
+  wire-mesh-conformance/       The conformance-check binary gating the specification in
+                               conformance/spec and the frozen vectors in conformance/*.v1.json.
+  wire-mesh-kernel/            A separate, fixed-binary wire format: frames, COSE envelopes and a
+                               state machine with no I/O, pinned by conformance/kernel-vectors.json.
+                               Not interoperable with the CBOR protocol above.
+  wire-mesh-domains/           Domain multiplexing for kernel streams.
+  wire-mesh-tokio/             The kernel format over Tokio TCP, with cluster RPC.
+  wire-mesh-bindings/          The C ABI of the kernel's frame header.
+  xtask/                       Repository tasks: kernel vectors, SDK emission and the source guards.
 ```
 
 ## Codec guarantees
@@ -49,7 +56,7 @@ cargo fmt --check
 cargo run --bin conformance-check
 ```
 
-The root `justfile` already dispatches the workspace checks (`just build`, `just test`, `just lint`, `just conformance`); `just conformance` runs this binary alongside the vector-generation gate in `conformance/`.
+The root `justfile` already dispatches the workspace checks (`just build`, `just test`, `just lint`, `just conformance`); `just conformance` runs this binary.
 
 ## Publishing
 
@@ -57,7 +64,7 @@ Four workspace crates are publishable to crates.io in dependency order (`wire-me
 
 CI verifies packaging on every run in the `crates` job of `.github/workflows/ci.yml` using `cargo metadata --locked --no-deps --format-version 1` and `jq` (checking that all publishable crates share `[workspace.package].version` and matching sibling path dependency constraints, and ordering them topologically), followed by `cargo package --locked --list` and `cargo publish --locked --dry-run`. Actual uploads run in `publish-crates` on `refs/tags/v*` pushes and manual `workflow_dispatch` runs using OIDC trusted publishing (`rust-lang/crates-io-auth-action`), querying `https://index.crates.io` with `curl` and `jq` so only versions not yet on crates.io are published in dependency order with `cargo publish --locked`. Because crates.io trusted publishing configures crates that already exist (or pending publishers), perform a one-time initial crates.io registration and first publish with an API token (or register a pending publisher) and configure each crate's trusted publisher for `ExaDev/wire-mesh` and `ci.yml` before `publish-crates` can upload releases automatically.
 
-`conformance-check` proves every frozen vector in all 14 `conformance/*.v1.json` files two ways per vector: a typed decode, validate, re-encode and byte-compare loop (with a first-divergence hex diff on mismatch), and a reverse message-JSON to `CborValue` DOM to CDE encode to byte-compare loop that pins the `{"hex": ...}` byte-string convention and rejects non-integral JSON numbers rather than truncating them. For the three COSE vectors it additionally round-trips the nested protected headers and claims through the on-demand accessors, proving those re-encode identically too. Section checkers verify `bulk`, `secure_channel` (recomputing key schedules, sealing, hello verdicts, establish verdicts and open sequences) and `handshake_scenarios`, `mint`, `coordinator_election`, `data_sync`, `file_storage` (against `FsStorage`), `room_params`, `gossip_directory` and `introspection`, failing on any unread field or unaccounted vector file.
+`conformance-check` proves every frozen vector in `conformance/*.v1.json` three ways per vector: a match of its bytes against the grammar in `conformance/spec`, a typed decode, validate, re-encode and byte-compare loop (with a first-divergence hex diff on mismatch), and a reverse message-JSON to `CborValue` DOM to CDE encode to byte-compare loop that pins the `{"hex": ...}` byte-string convention and rejects non-integral JSON numbers rather than truncating them. For the three COSE vectors it additionally round-trips the nested protected headers and claims through the on-demand accessors, proving those re-encode identically too. Section checkers verify `bulk`, `secure_channel` (recomputing key schedules, sealing, hello verdicts, establish verdicts and open sequences) and `handshake_scenarios`, `mint`, `coordinator_election`, `data_sync`, `file_storage` (against `FsStorage`), `room_params`, `gossip_directory` and `introspection`, failing on any unread field or unaccounted vector file.
 
 ## Known upstream quirk (flagged, worked around)
 
@@ -67,6 +74,6 @@ The frozen `tokens.v1.json` protected headers encode the RFC 9052 `alg`/`kid` la
 
 `wire-mesh-core` now has full protocol and adapter parity with the TypeScript core across transport adapters (Tokio `TcpTransport`, mutual-TLS `TlsTransport` with pure-Rust P-256 X.509/PKCS#8 identities and `DeviceId` pinning, `WsTransport` for RFC 6455 `ws://` and `wss://`, and feature-gated UDP IPv4 multicast `LanDiscovery`), storage (in-memory `MemoryStorage` and atomic durable `FsStorage` with temp-file staging, `sync_all`, rename and parent directory sync), handshake negotiation (version min plus order-independent domain intersection, retired `core/federation` rejected distinctly), capability tokens (COSE_Sign1 per RFC 9052 `Sig_structure`, self-certifying `sha256(device-id)` check, minting with narrowing/expiry-clamping, `predicates` evaluation, `RevocationView` and `KeyValueStorage`-backed `RevocationStore` persistence, plus `capability.request` and `capability.grant` primitives), gossiped peer-advert verification and `GossipDirectory`, `RelayHub` (with `AdvertExtensionPolicy` filtering, `HubMailbox` store-and-forward, uplink chaining and connection state export/restore), `RelayClient` and end-to-end `secure_channel`, `core/bulk` resumable SHA-256-verified transfers (`BulkSender`/`BulkReceiver`/`SliceBulkSource`/`FileBulkSource`/`StoredTransferSource`/`SessionBulkLink`), `core/data` sync, `CoordinatorElection` (term and lowest-device-id tiebreak), rooms (`room_path`, `room_token_verification`, `room` notices, `group_key` rekeying), erasure coding and shard manifests byte-identical with TypeScript, threshold signing (`wire-mesh-threshold` and `wire-mesh-threshold-wasm`), and the `Session` runtime (`HandlerRegistry`, semaphore-bounded manage dispatch, `path.trace`, `topology.get`, `version.get`, `ReconnectPolicy` and `dial_with_reconnect`). What remains schema-only or deferred:
 
-- **Exec and streaming engines**: `core/exec` (process spawning and PTY handling) and `core/streaming` (`ack-seq + window` credit-window enforcement) decode, encode and validate in `wire-mesh-wire`, with no runtime engine in either Rust or TypeScript.
+- **Exec and streaming engines**: `core/exec` (process spawning and PTY handling) and `core/streaming` (`ack-seq + window` credit-window enforcement) decode, encode and validate in `wire-mesh-wire`, with no runtime engine.
 - **DNS handle fetching and NAT hole-punching**: `handle-record` verification and wire shapes exist (`HandleClaims`, `HandleRecord`), while live HTTPS fetching of `/.well-known/wire-mesh/<local-part>` and direct-path UDP/ICE hole-punching remain unimplemented (connections traverse `RelayHub` when not direct or discovered locally via `LanDiscovery`).
-- **CDDL-to-Rust drift mitigation**: there is no CDDL-to-Rust generator (`cddl.js` emits TypeScript/Zod only), so beyond the frozen vectors, drift is caught by the per-family unit tests derived from the CDDL text (key order, regex tiers over the registry's examples, arity, and unknown-key rejection). Vectors should be regenerated and this gate re-run whenever `spec/*.cddl` changes.
+- **CDDL-to-Rust drift mitigation**: there is no CDDL-to-Rust generator (`cddl.js` emits TypeScript/Zod only), so beyond the frozen vectors, drift is caught by the per-family unit tests derived from the CDDL text (key order, regex tiers over the registry's examples, arity, and unknown-key rejection). `conformance-check` matches the same vectors against the grammar in `conformance/spec`, so a rule changed on one side only fails it.

@@ -92,7 +92,7 @@ impl CdeKey for minicbor::data::Int {
     }
 }
 
-/// A COSE header map label: `int / tstr` per `tokens.cddl`'s
+/// A COSE header map label: `int / tstr` per `tokens.md`'s
 /// `cose-header-label`. Integer labels 1 and 4 are the RFC 9052 `alg` and
 /// `kid` labels; a *text* "1"/"4" is a distinct key from integer 1/4 (they
 /// encode differently), and both forms are accepted on decode.

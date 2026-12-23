@@ -244,7 +244,7 @@ pub fn combine_commitment_parts(
 /// commitment, followed by the derived group verifying key -- the reshare
 /// analogue of [`crate::dkg::transcript_digest`], structurally distinct
 /// because a reshare's own survivor commitment carries no
-/// proof-of-knowledge component to fold in (see `spec/threshold.cddl`'s own
+/// proof-of-knowledge component to fold in (see `conformance/spec/threshold.md`'s own
 /// comment on why one isn't needed here). `BTreeMap`'s own iteration order
 /// is already sorted by key (`Identifier`'s `Ord` impl), so this is
 /// deterministic across participants with no separate sort step.

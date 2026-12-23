@@ -1,4 +1,4 @@
-//! UDP IPv4 multicast peer discovery on the local network segment (`spec/discovery.cddl`).
+//! UDP IPv4 multicast peer discovery on the local network segment (`conformance/spec/discovery.md`).
 //!
 //! Broadcasts signed self-adverts inside `gossip` CBOR frames over IPv4 multicast (`239.255.77.77` by default) and verifies every inbound `PeerAdvert` with [`verify_peer_advert`](crate::domain::peer_advert::verify_peer_advert) via [`GossipDirectory`], dropping malformed packets, invalid signatures, self-adverts, and stale replays.
 

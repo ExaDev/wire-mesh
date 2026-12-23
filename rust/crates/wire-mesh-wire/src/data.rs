@@ -1,4 +1,4 @@
-//! `data-domain.cddl` — the single-writer append-only oplog replication
+//! `data-domain.md` — the single-writer append-only oplog replication
 //! envelope. Entries are opaque bytes to this layer, exactly as to the
 //! wire: a domain implementing core/data defines its own entry schema in
 //! its own application-level spec, never here.

@@ -1,4 +1,4 @@
-//! Room paths: the naming and parsing convention core/room's device-keyed membership uses, mirroring `room.cddl`'s `owner-named-room-path` and `dm-room-path` grammar exactly. An owner-named room is `<owner-hex>/<local-name>`, trust rooted at the owner named in the path. A DM is the bytewise-ascending sorted pair `<lower-hex>+<higher-hex>`, trust rooted at the verifier itself rather than either named party. Ported from `room-path.ts`, with the hex codec the paths are built from.
+//! Room paths: the naming and parsing convention core/room's device-keyed membership uses, mirroring `room.md`'s `owner-named-room-path` and `dm-room-path` grammar exactly. An owner-named room is `<owner-hex>/<local-name>`, trust rooted at the owner named in the path. A DM is the bytewise-ascending sorted pair `<lower-hex>+<higher-hex>`, trust rooted at the verifier itself rather than either named party. Ported from `room-path.ts`, with the hex codec the paths are built from.
 
 use wire_mesh_wire::identity::DeviceId;
 
@@ -30,7 +30,7 @@ pub fn bytes_from_hex(hex: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Lowercase, byte-exact hex: the same encoding `room.cddl`'s `device-id-hex` regex and the conformance vectors' synthetic device-ids already use.
+/// Lowercase, byte-exact hex: the same encoding `room.md`'s `device-id-hex` regex and the conformance vectors' synthetic device-ids already use.
 #[must_use]
 pub fn device_id_to_hex(device: &DeviceId) -> String {
     bytes_to_hex(&device.0)

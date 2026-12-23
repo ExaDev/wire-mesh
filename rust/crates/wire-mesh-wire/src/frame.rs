@@ -1,5 +1,5 @@
-// ! `frame.cddl` — the top-level `$frame-variant` socket as one Rust enum. ! ! Exactly 25 variants, no federation frames: the federation link protocol
-//! is retired (`spec/federation.cddl` defines no rules) and `core/federation`
+// ! `frame.md` — the top-level `$frame-variant` socket as one Rust enum. ! ! Exactly 25 variants, no federation frames: the federation link protocol
+//! is retired (`conformance/spec/federation.md` defines no rules) and `core/federation`
 //! is a reserved domain name that must never be advertised or negotiated —
 //! enforced at handshake validation, not here, because no federation frame
 //! exists to reject.

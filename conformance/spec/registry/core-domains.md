@@ -1,16 +1,16 @@
 # Core domain registry
 
-Append-only. A `core/*` domain name is spec-owned and defined in `handshake.cddl`'s `core-domain-name` rule. An entry is never renumbered or reused; a domain no longer in active use is marked retired here, not removed.
+Append-only. A `core/*` domain name is spec-owned and defined in `handshake.md`'s `core-domain-name` rule. An entry is never renumbered or reused; a domain no longer in active use is marked retired here, not removed.
 
 | Domain | Defined in | Status |
 |---|---|---|
-| `core/management` | `management.cddl` | active |
-| `core/exec` | `exec.cddl` | active |
-| `core/data` | `data-domain.cddl` | active |
-| `core/federation` | `federation.cddl` | retired — no frames defined; cross-scope sharing now uses ordinary capability tokens (`tokens.cddl`) and discovery (`discovery.cddl`) instead |
-| `core/webrtc` | `webrtc.cddl` | active |
-| `core/room` | `room.cddl` | active |
-| `core/bulk` | `bulk.cddl` | active |
-| `core/version` | `version.cddl` | active |
+| `core/management` | `management.md` | active |
+| `core/exec` | `exec.md` | active |
+| `core/data` | `data-domain.md` | active |
+| `core/federation` | `federation.md` | retired — no frames defined; cross-scope sharing now uses ordinary capability tokens (`tokens.md`) and discovery (`discovery.md`) instead |
+| `core/webrtc` | `webrtc.md` | active |
+| `core/room` | `room.md` | active |
+| `core/bulk` | `bulk.md` | active |
+| `core/version` | `version.md` | active |
 
-Third parties do not add entries here — see `namespaced-domain-id` in `handshake.cddl` for the registrant-owned namespace anyone else uses instead.
+Third parties do not add entries here — see `namespaced-domain-id` in `handshake.md` for the registrant-owned namespace anyone else uses instead.

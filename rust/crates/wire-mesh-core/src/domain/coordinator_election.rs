@@ -1,4 +1,4 @@
-//! The gossiped, term-based coordinator election over `coordinator-frame` (`spec/transport.cddl`), ported from `coordinator-election.ts`: pure state with no session or transport dependency.
+//! The gossiped, term-based coordinator election over `coordinator-frame` (`conformance/spec/transport.md`), ported from `coordinator-election.ts`: pure state with no session or transport dependency.
 //!
 //! `term` is a monotonically increasing epoch a peer raises when claiming the role. A higher term always supersedes a lower one, and two claims at equal terms are broken by the lowest device-id, a verifier-side obligation the CDDL cannot enforce.
 //!

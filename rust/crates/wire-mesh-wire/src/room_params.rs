@@ -1,4 +1,4 @@
-//! The typed core/room and capability verbs: the `$manage-command-params` members `room.send`, `room.read`, `room.leave`, `room.invite` and `capability.request` (`spec/room.cddl`, `spec/management.cddl`) and the typed `manage-ok` shapes `room-join-ok`, `room-members-ok` and `capability-grant-ok`.
+//! The typed core/room and capability verbs: the `$manage-command-params` members `room.send`, `room.read`, `room.leave`, `room.invite` and `capability.request` (`conformance/spec/room.md`, `conformance/spec/management.md`) and the typed `manage-ok` shapes `room-join-ok`, `room-members-ok` and `capability-grant-ok`.
 //!
 //! Every one of these CDDL rules ends in the open tail `* tstr => any`, so each type carries an `extra` map holding the keys it does not name, in the order the encoder merges them, and a decode followed by an encode reproduces the bytes exactly. A key the rule names is checked against its type and is never carried in `extra`.
 

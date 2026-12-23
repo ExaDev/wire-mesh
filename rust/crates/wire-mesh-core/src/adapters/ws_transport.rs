@@ -1,6 +1,6 @@
 //! RFC 6455 WebSocket transport adapter (wire-mesh#388, wire-mesh#435):
 //! carries one canonical CBOR `Frame` per binary WebSocket message, matching
-//! `ts/packages/node` and `ts/packages/cloudflare-hub` (`ws://` and `wss://`).
+//! the TypeScript `wire-mesh` node and the hosted hub (`ws://` and `wss://`).
 
 use std::future::Future;
 use std::net::SocketAddr;

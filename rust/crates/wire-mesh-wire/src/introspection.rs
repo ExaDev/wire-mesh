@@ -1,4 +1,4 @@
-//! The typed core/management introspection verbs (`spec/management.cddl`): `path.trace` and `topology.get` as `$manage-command-params` members, `path-trace-ok` and the `topology.get` answer as typed views of a `manage-ok`, and `topology-peers`, the value both the answer and the gossiped `topology/peers` extension of a peer-advert carry.
+//! The typed core/management introspection verbs (`conformance/spec/management.md`): `path.trace` and `topology.get` as `$manage-command-params` members, `path-trace-ok` and the `topology.get` answer as typed views of a `manage-ok`, and `topology-peers`, the value both the answer and the gossiped `topology/peers` extension of a peer-advert carry.
 //!
 //! `path-trace` and `topology-get` are closed maps of the `verb` alone. `path-trace-ok` and the topology answer end in the open tail `* tstr => any`, so each carries an `extra` map and re-encodes to the bytes it was read from. `topology-peers` is a closed map.
 

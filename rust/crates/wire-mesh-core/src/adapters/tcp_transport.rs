@@ -3,7 +3,7 @@
 //! shape; TLS is a separate adapter behind the same port.
 //!
 //! The receive-side frame cap is this adapter's own policy, not part of
-//! the wire contract (`handshake.cddl` explicitly leaves any domain-count
+//! the wire contract (`handshake.md` explicitly leaves any domain-count
 //! or size cap to implementations).
 
 use std::net::SocketAddr;

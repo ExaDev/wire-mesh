@@ -1,6 +1,6 @@
 # WebTransport binding
 
-How a client reaches a node over [WebTransport](https://www.w3.org/TR/webtransport/) without a certificate authority, and how frames travel once it has. The frames themselves are the ones defined in the CDDL files here; this file specifies only what a WebTransport transport adds around them.
+How a client reaches a node over [WebTransport](https://www.w3.org/TR/webtransport/) without a certificate authority, and how frames travel once it has. The frames themselves are the ones defined in the CDDL grammar here; this file specifies only what a WebTransport transport adds around them.
 
 ## Address
 

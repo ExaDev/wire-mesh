@@ -1,5 +1,5 @@
 //! What a hub is willing to hold and forward of a peer-advert's open extension
-//! tail, mirrored from `ts/packages/core/src/domain/advert-extension-policy.ts`.
+//! tail, mirrored from the TypeScript core's `domain/advert-extension-policy.ts`.
 //!
 //! A peer-advert's signature covers every entry, so a hub cannot strip a field
 //! from an advert on the way through without invalidating it for every

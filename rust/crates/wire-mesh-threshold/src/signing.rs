@@ -81,7 +81,7 @@ impl From<ShareEnvelopeError> for SigningError {
 
 /// Round 1: generates this participant's hiding/binding nonce pair and
 /// commitments for `session_id`, durably persisting the nonce pair via
-/// `store` BEFORE returning -- `spec/threshold.cddl`'s own verifier
+/// `store` BEFORE returning -- `conformance/spec/threshold.md`'s own verifier
 /// obligation, enforced structurally here rather than left to caller
 /// discipline. Returning the commitments IS this participant's act of
 /// authorisation, per `threshold-subject`'s own comment: callers MUST have
@@ -124,7 +124,7 @@ pub fn round2_sign(
 /// (`crate::share_envelope`) signed under `personal_identity` -- never the
 /// group's own key -- so misbehaviour is publicly provable, not merely
 /// locally identifiable to the coordinator. This is what actually answers
-/// `spec/threshold.cddl`'s own `threshold-sign` response shape
+/// `conformance/spec/threshold.md`'s own `threshold-sign` response shape
 /// (`share: bstr .cbor threshold-share-envelope`); [`round2_sign`] alone
 /// only produces the raw share the envelope wraps.
 pub async fn round2_respond(

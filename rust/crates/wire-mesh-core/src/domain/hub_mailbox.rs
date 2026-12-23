@@ -1,6 +1,6 @@
-//! The announcer role of a relay hub (`spec/discovery.cddl` mailboxes,
-//! `spec/data-domain.cddl`), mirrored from
-//! `ts/packages/core/src/domain/hub-mailbox.ts`.
+//! The announcer role of a relay hub (`conformance/spec/discovery.md` mailboxes,
+//! `conformance/spec/data-domain.md`), mirrored from
+//! the TypeScript core's `domain/hub-mailbox.ts`.
 //!
 //! A `HubMailbox` holds other devices' `core/data` logs while those devices
 //! are offline so peers reconnecting later can catch up from the hub. Only the

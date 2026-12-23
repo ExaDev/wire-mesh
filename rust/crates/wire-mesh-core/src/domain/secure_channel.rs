@@ -1,4 +1,4 @@
-//! The end-to-end channel two devices open between themselves inside a relay pairing (`spec/secure-channel.cddl`), the Rust port of `ts/packages/core/src/domain/secure-channel.ts`. A relay only forwards the bytes of a `relay-data` frame; here the two devices authenticate each other's identity keys over a fresh ECDH exchange, derive one AES-256-GCM key per direction and seal every frame they exchange, so the relay sees ciphertext and a receiver learns the sender from the handshake and from nothing a relay asserts.
+//! The end-to-end channel two devices open between themselves inside a relay pairing (`conformance/spec/secure-channel.md`), the Rust port of the TypeScript core's `domain/secure-channel.ts`. A relay only forwards the bytes of a `relay-data` frame; here the two devices authenticate each other's identity keys over a fresh ECDH exchange, derive one AES-256-GCM key per direction and seal every frame they exchange, so the relay sees ciphertext and a receiver learns the sender from the handshake and from nothing a relay asserts.
 //!
 //! Pure crypto and framing, with no connection or session in it. The handshake is three steps: [`begin_handshake`] makes this side's hello, [`verify_hello`] checks a received one, and [`establish_channel`] derives the keys from this side's pending handshake and the verified hello. A [`SecureChannel`] then seals and opens frames. A transport decides when to run each step and carries the hellos and sealed frames as the payload of `relay-data`.
 //!
@@ -356,7 +356,7 @@ async fn begin_with(
     })
 }
 
-/// Whether `key` is a usable key for its algorithm, as far as importing it can tell: the rules are those of `domain::identity_key` (the spec's usable keys, `spec/identity.cddl`), shared with every other verifier, so no key has a second device-id and no platform decides a key's fate.
+/// Whether `key` is a usable key for its algorithm, as far as importing it can tell: the rules are those of `domain::identity_key` (the spec's usable keys, `conformance/spec/identity.md`), shared with every other verifier, so no key has a second device-id and no platform decides a key's fate.
 fn check_identity_key(key: &IdentityKey) -> Result<(), HelloRefusal> {
     match key.alg {
         IdentityKey::ALG_ED25519 => ed25519_public_key(&key.public_key)

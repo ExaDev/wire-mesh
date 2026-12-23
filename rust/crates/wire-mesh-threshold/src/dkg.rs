@@ -89,7 +89,7 @@ pub fn round2(
 /// participant's own long-term [`KeyPackage`], and computes the group's
 /// [`PublicKeyPackage`] (whose `verifying_key` -- the group's own Ed25519
 /// public key -- becomes `group-device-id = SHA-256(verifying_key)`,
-/// exactly `identity.cddl`'s ordinary device-id rule applied to the group).
+/// exactly `identity.md`'s ordinary device-id rule applied to the group).
 pub fn round3(
     own_secret_package: &round2::SecretPackage,
     round1_packages: &BTreeMap<Identifier, round1::Package>,
@@ -158,7 +158,7 @@ pub fn transcript_digest(
 
 /// Verifies this participant's own computed transcript digest and derived
 /// group key against what a peer reported on `threshold-keygen-confirm`. A
-/// verifier obligation per `spec/threshold.cddl`: any mismatch aborts the
+/// verifier obligation per `conformance/spec/threshold.md`: any mismatch aborts the
 /// whole ceremony outright.
 pub fn confirm_matches(
     own_digest: &[u8; 32],

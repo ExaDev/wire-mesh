@@ -1,4 +1,4 @@
-//! Verification for `peer-advert` (`spec/transport.cddl`), the one gossiped
+//! Verification for `peer-advert` (`conformance/spec/transport.md`), the one gossiped
 //! structure that legitimately travels beyond the connection it was sent on:
 //! a hub re-broadcasts what it receives, and a gateway forwards the adverts
 //! of the local peers it fronts. Binding an advert to its arriving connection
@@ -8,7 +8,7 @@
 //! with no prior contact with that device and no directory to consult can
 //! still check one.
 //!
-//! The mirror of `ts/packages/core/src/domain/peer-advert.ts`. The signing
+//! The mirror of the TypeScript core's `domain/peer-advert.ts`. The signing
 //! input itself lives in `wire_mesh_wire::transport`, next to the encoder
 //! whose canonical bytes it depends on, so the two languages agree on what is
 //! signed rather than each deriving it separately.
@@ -39,7 +39,7 @@ pub enum PeerAdvertVerdict {
     Invalid(PeerAdvertRejection),
 }
 
-/// Both validity checks `spec/transport.cddl` states for a gossiped advert,
+/// Both validity checks `conformance/spec/transport.md` states for a gossiped advert,
 /// in the order a verifier must apply them: the embedded identity-key
 /// self-certifies against the advert's own `device`, and the signature
 /// verifies under that same key over [`peer_advert_signing_input`]'s bytes.

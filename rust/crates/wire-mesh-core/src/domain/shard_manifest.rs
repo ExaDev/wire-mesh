@@ -1,5 +1,5 @@
 //! The shard manifest entry codec (wire-mesh#36) -- the Rust half of the
-//! byte-identical pair with `ts/packages/core/src/domain/shard-manifest.ts`.
+//! byte-identical pair with the TypeScript core's `domain/shard-manifest.ts`.
 //! A manifest (`{total-shards, threshold, content-type, original-length,
 //! shards: [{device, transfer-id}]}`) is published as an ordinary opaque
 //! core/data entry, so a Rust reader must consume TS-written entry bytes

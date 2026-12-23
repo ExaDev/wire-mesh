@@ -1,4 +1,4 @@
-//! `transport.cddl` — domain-independent frames every peer speaks
+//! `transport.md` — domain-independent frames every peer speaks
 //! regardless of the negotiated capability set: liveness, peer discovery,
 //! NAT traversal, relay, and the redesigned gossiped coordinator-election
 //! claim.
@@ -137,10 +137,10 @@ pub(crate) fn close_from(d: &mut Decoder<'_>) -> Result<CloseFrame, DecodeError>
 }
 
 /// The domain-separation prefix a `peer-advert` signature is computed over,
-/// per `spec/transport.cddl`: the ASCII string `wire-mesh/peer-advert/v1`
+/// per `conformance/spec/transport.md`: the ASCII string `wire-mesh/peer-advert/v1`
 /// followed by one zero byte.
 ///
-/// Deliberately not `tokens.cddl`'s COSE `Sig_structure`, which every other
+/// Deliberately not `tokens.md`'s COSE `Sig_structure`, which every other
 /// signature in this protocol reuses. An advert's extension tail is an open
 /// `* tstr => any` map, so an attacker can craft an advert whose canonical
 /// encoding also satisfies `token-claims`, and a `Sig_structure` over that
@@ -155,7 +155,7 @@ pub const PEER_ADVERT_SIGNING_CONTEXT: &[u8] = b"wire-mesh/peer-advert/v1\0";
 ///
 /// CDE key order: `device` (7 encoded bytes), `addresses` (10), `signature`
 /// (10), `identity-key` (13), `snapshot-seconds` (17), with any extension
-/// key interleaved by its own encoded-key order (see `spec/CONVENTIONS.md`'s
+/// key interleaved by its own encoded-key order (see `conformance/spec/CONVENTIONS.md`'s
 /// gossip-extension-namespacing convention for the `<domain>/<field>` key
 /// shape a well-behaved extension key must use).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,7 +177,7 @@ pub struct PeerAdvert {
     /// Forward-compatible extension bag (presence status, an accept/refuse
     /// policy, or any future gossiped fact). Covered by the signature like
     /// every other entry, so a key here is authentic but still self-asserted:
-    /// per the verifier obligation `spec/transport.cddl` states directly, an
+    /// per the verifier obligation `conformance/spec/transport.md` states directly, an
     /// unrecognised key is ignored, never acted on without understanding it,
     /// and never an error.
     pub extra: CanonicalMap<String, CborValue>,

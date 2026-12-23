@@ -34,7 +34,7 @@ impl core::fmt::Display for IdentifierError {
 impl std::error::Error for IdentifierError {}
 
 /// Derives this device's FROST participant identifier from its wire-mesh
-/// device-id (`identity.cddl`'s `SHA-256(identity-key.public-key)`).
+/// device-id (`identity.md`'s `SHA-256(identity-key.public-key)`).
 /// Deterministic and collision-resistant: `Identifier::derive` hashes the
 /// input to a uniformly random scalar (RFC 9591's `H1`-style domain
 /// separation, internal to frost-core), so two distinct device-ids collide

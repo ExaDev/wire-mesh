@@ -1,4 +1,4 @@
-//! `tokens.cddl` — capability verbs, scopes, and signed capability tokens.
+//! `tokens.md` — capability verbs, scopes, and signed capability tokens.
 //!
 //! [`CoseSign1`] is the literal RFC 9052 §4.2 four-element array, not a
 //! bespoke struct, so signing and verification can use off-the-shelf COSE
@@ -46,7 +46,7 @@ impl std::error::Error for VerbError {}
 pub struct CapabilityVerb(pub String);
 
 impl CapabilityVerb {
-    /// Validate against the three tiers from `tokens.cddl`.
+    /// Validate against the three tiers from `tokens.md`.
     ///
     /// - core: `[a-z][a-z0-9-]*:[a-z][a-z0-9-]*`
     /// - namespaced: `[a-z0-9.-]+/[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+`
@@ -390,7 +390,7 @@ impl CoseSign1 {
         TokenClaims::decode_bytes(payload)
     }
 
-    /// Parse the payload as `handle-claims` (discovery.cddl) on demand.
+    /// Parse the payload as `handle-claims` (discovery.md) on demand.
     pub fn decode_handle_claims(&self) -> Result<crate::discovery::HandleClaims, DecodeError> {
         let payload = self
             .payload
@@ -399,7 +399,7 @@ impl CoseSign1 {
         crate::discovery::HandleClaims::decode_bytes(payload)
     }
 
-    /// Parse the payload as `room-notice-claims` (room.cddl) on demand.
+    /// Parse the payload as `room-notice-claims` (room.md) on demand.
     pub fn decode_room_notice_claims(&self) -> Result<crate::room::RoomNoticeClaims, DecodeError> {
         let payload = self
             .payload
@@ -492,7 +492,7 @@ pub struct TokenClaims {
     /// to present the token). Absent means unbounded.
     pub valid_until: Option<u64>,
     /// `bstr .cbor` of a trilean predicate-node array, opaque at this
-    /// layer -- see tokens.cddl's own comment on the field. This
+    /// layer -- see tokens.md's own comment on the field. This
     /// implementation has no predicate evaluator: `verify_capability_token`
     /// (wire-mesh-core) refuses any token where this is `Some`, rather than
     /// silently accepting a token whose issuer intended further

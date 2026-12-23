@@ -1,4 +1,4 @@
-//! `room.cddl`: core/room's noticeboard entries on core/data. `room-notice-claims` is the signed payload of a `room-notice` (`cose-sign1`, the identical self-certifying envelope `capability-token` and `handle-claims` already use). The manage-command verbs of this domain have typed forms in [`crate::room_params`]. Noticeboard entries need a real decoder here the same way `TokenClaims` and `HandleClaims` do, because the conformance harness typed-decodes every `tokens.v1.json` payload.
+//! `room.md`: core/room's noticeboard entries on core/data. `room-notice-claims` is the signed payload of a `room-notice` (`cose-sign1`, the identical self-certifying envelope `capability-token` and `handle-claims` already use). The manage-command verbs of this domain have typed forms in [`crate::room_params`]. Noticeboard entries need a real decoder here the same way `TokenClaims` and `HandleClaims` do, because the conformance harness typed-decodes every `tokens.v1.json` payload.
 
 use minicbor::{Decode, Decoder, Encode, Encoder};
 
@@ -54,7 +54,7 @@ fn message_ref_from(d: &mut Decoder<'_>) -> Result<MessageRef, DecodeError> {
     })
 }
 
-/// `room-notice-claims` — see room.cddl for the five verifier obligations
+/// `room-notice-claims` — see room.md for the five verifier obligations
 /// (self-certification, `token.bearer == poster`, `token.scope` matching
 /// this notice's own `room`, the `(posted-at, poster, notice-id)`
 /// cross-author tiebreak, and posting-time-valid-not-retroactive
@@ -73,7 +73,7 @@ pub struct RoomNoticeClaims {
     pub poster_key: IdentityKey,
     pub token: CoseSign1,
     pub notice_id: Vec<u8>,
-    /// Unix ms, self-asserted — see room.cddl obligation 4.
+    /// Unix ms, self-asserted — see room.md obligation 4.
     pub posted_at: u64,
     pub content_type: String,
     pub content: Vec<u8>,
@@ -87,7 +87,7 @@ pub struct RoomNoticeClaims {
     /// own `valid-until` once did before that gap was found and fixed.
     pub valid_until: Option<u64>,
     /// Which room.rekey epoch `content` is encrypted under (wire-mesh#141),
-    /// present iff `content-type` carries the `+aes256gcm` suffix -- room.cddl
+    /// present iff `content-type` carries the `+aes256gcm` suffix -- room.md
     /// obligation 7. Typed for the same reason `valid_until` above is: so the
     /// domain verifier can enforce that pairing instead of the field silently
     /// landing in `extra` unchecked.

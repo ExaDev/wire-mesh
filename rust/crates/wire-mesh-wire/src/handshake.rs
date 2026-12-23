@@ -1,4 +1,4 @@
-//! `handshake.cddl` — the first frame on a connection and the domain
+//! `handshake.md` — the first frame on a connection and the domain
 //! registry.
 //!
 //! A domain is a capability a node advertises at connect time; `DomainId`
@@ -16,7 +16,7 @@ use crate::strict;
 use crate::value::{CanonicalMap, CborValue};
 
 /// The four spec-owned core domain names, append-only per
-/// `spec/registry/core-domains.md`. `core/federation` is retired: no
+/// `conformance/spec/registry/core-domains.md`. `core/federation` is retired: no
 /// frames are defined for it and a peer must never advertise or negotiate
 /// it, but the string stays reserved rather than becoming available for
 /// reuse.
