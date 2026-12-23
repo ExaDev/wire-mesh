@@ -277,8 +277,14 @@ mod tests {
         let t_a = TokioMeshTransport::new(id_a, "uk-lon", vec!["uk-lon".into()]);
         let t_b = TokioMeshTransport::new(id_b, "uk-lon", vec!["uk-lon".into()]);
 
-        let addr_a = t_a.bind_and_serve("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let addr_b = t_b.bind_and_serve("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr_a = t_a
+            .bind_and_serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let addr_b = t_b
+            .bind_and_serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
         t_a.register_peer_addr(id_b, addr_b).await;
         t_b.register_peer_addr(id_a, addr_a).await;
 
@@ -286,24 +292,41 @@ mod tests {
         let mut drv_b = PskOobDriver::new(t_b.clone());
 
         // Refuses OOB PSK over wg-* tunnels.
-        assert!(
-            drv_a
-                .propose_psk("wg-0", id_b, [0xaa; 16], 1, [0x99; 32], BootTime::from_millis(100))
-                .await
-                .is_err()
-        );
+        assert!(drv_a
+            .propose_psk(
+                "wg-0",
+                id_b,
+                [0xaa; 16],
+                1,
+                [0x99; 32],
+                BootTime::from_millis(100)
+            )
+            .await
+            .is_err());
 
         // Refuses reverse tie-break (larger node_id -> smaller).
-        assert!(
-            drv_b
-                .propose_psk("eth0", id_a, [0xbb; 16], 1, [0x99; 32], BootTime::from_millis(100))
-                .await
-                .is_err()
-        );
+        assert!(drv_b
+            .propose_psk(
+                "eth0",
+                id_a,
+                [0xbb; 16],
+                1,
+                [0x99; 32],
+                BootTime::from_millis(100)
+            )
+            .await
+            .is_err());
 
         // Live TCP OOB PSK_PROPOSE on physical underlay eth0 -> B receives & responds with PSK_ACK.
         drv_a
-            .propose_psk("eth0", id_b, [0xaa; 16], 7, [0x77; 32], BootTime::from_millis(1_000))
+            .propose_psk(
+                "eth0",
+                id_b,
+                [0xaa; 16],
+                7,
+                [0x77; 32],
+                BootTime::from_millis(1_000),
+            )
             .await
             .unwrap();
 
@@ -327,7 +350,13 @@ mod tests {
         };
         let cap = dummy_cap_token();
         let stream = t_a
-            .open_stream(id_b, DOMAIN_CORE_DATA, QosClass::P1InteractiveRpc, &cap, trace)
+            .open_stream(
+                id_b,
+                DOMAIN_CORE_DATA,
+                QosClass::P1InteractiveRpc,
+                &cap,
+                trace,
+            )
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(30)).await;
