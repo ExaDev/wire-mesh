@@ -274,6 +274,7 @@ allow = [
     { crate = "wire-mesh-bindings", reason = "workspace crate" },
     { crate = "wire-mesh-conformance", reason = "workspace crate" },
     { crate = "wire-mesh-core", reason = "workspace crate" },
+    { crate = "wire-mesh-crosshost", reason = "workspace crate" },
     { crate = "wire-mesh-domains", reason = "workspace crate" },
     { crate = "wire-mesh-kernel", reason = "workspace crate" },
     { crate = "wire-mesh-threshold", reason = "workspace crate" },
