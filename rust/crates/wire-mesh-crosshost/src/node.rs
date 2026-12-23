@@ -776,8 +776,8 @@ pub async fn run(listen: &str, hub: &str) -> Outcome<()> {
             });
         })
     };
-    let _plain = TcpTransport::new().listen(listen, serve(&node)).await?;
-    let _tls = TlsTransport::new(tls)
+    let plain = TcpTransport::new().listen(listen, serve(&node)).await?;
+    let tls_listening = TlsTransport::new(tls)
         .require_client_cert(true)
         .listen(&shifted(listen, TLS_OFFSET)?, serve(&node))
         .await?;
@@ -815,6 +815,11 @@ pub async fn run(listen: &str, hub: &str) -> Outcome<()> {
     let hub = join_hub(hub, &identity, registry).await?;
     let _ = node.hub_session.set(Arc::clone(&hub.session));
     println!("READY node {listen}");
-    let reason = pump(node, hub.session, None, hub.events).await;
-    Err(format!("the hub connection ended: {reason}").into())
+    let kernel_stopped = kernel.stopped();
+    tokio::select! {
+        reason = pump(node, hub.session, None, hub.events) => Err(format!("the hub connection ended: {reason}").into()),
+        reason = plain.stopped() => Err(reason.into()),
+        reason = tls_listening.stopped() => Err(reason.into()),
+        reason = kernel_stopped => Err(reason.into()),
+    }
 }
