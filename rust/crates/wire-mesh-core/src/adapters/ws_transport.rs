@@ -3,7 +3,7 @@
 //! the TypeScript `wire-mesh` node and the hosted hub (`ws://` and `wss://`).
 
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,7 +22,7 @@ use wire_mesh_wire::{decode_frame, encode_frame, Frame};
 use crate::adapters::framing::MAX_FRAME_BYTES;
 use crate::adapters::listener::{accept_until_fatal, ListenerStatus};
 use crate::adapters::tcp_transport::parse_host_port;
-use crate::ports::{Connection, CoreError, ListenGuard, OnConnection, Transport};
+use crate::ports::{Connection, CoreError, ListenGuard, OnConnection, SourceTag, Transport};
 
 #[cfg(feature = "tls")]
 use crate::adapters::node_identity::derive_device_id_from_public_key;
@@ -203,7 +203,7 @@ impl Transport for WsTransport {
             accept_until_fatal(
                 "ws",
                 || listener.accept(),
-                move |(stream, _peer)| {
+                move |(stream, peer)| {
                     let on_connection = Arc::clone(&on_connection);
                     #[cfg(feature = "tls")]
                     let tls_acceptor = tls_acceptor.clone();
@@ -217,18 +217,20 @@ impl Transport for WsTransport {
                             if server_handshake(&mut reader, &mut writer).await.is_err() {
                                 return;
                             }
-                            on_connection(Box::new(WsConnection::from_split(
-                                reader, writer, false, None,
-                            )));
+                            on_connection(Box::new(
+                                WsConnection::from_split(reader, writer, false, None)
+                                    .accepted_from(peer.ip()),
+                            ));
                             return;
                         }
                         let (mut reader, mut writer) = stream.into_split();
                         if server_handshake(&mut reader, &mut writer).await.is_err() {
                             return;
                         }
-                        on_connection(Box::new(WsConnection::from_split(
-                            reader, writer, false, None,
-                        )));
+                        on_connection(Box::new(
+                            WsConnection::from_split(reader, writer, false, None)
+                                .accepted_from(peer.ip()),
+                        ));
                     });
                 },
             )
@@ -528,12 +530,19 @@ struct WsConnection {
     reader_abort: AbortHandle,
     peer_device_id: Option<DeviceId>,
     dialled_address: Option<String>,
+    source: Option<SourceTag>,
 }
 
 impl WsConnection {
     /// Says that this connection was made to `address`.
     fn dialled(mut self, address: &str) -> Self {
         self.dialled_address = Some(address.to_owned());
+        self
+    }
+
+    /// Says that this connection was accepted from `address`.
+    fn accepted_from(mut self, address: IpAddr) -> Self {
+        self.source = Some(SourceTag::of(address));
         self
     }
 
@@ -687,6 +696,7 @@ impl WsConnection {
             reader_abort: reader_task.abort_handle(),
             peer_device_id,
             dialled_address: None,
+            source: None,
         }
     }
 }
@@ -750,6 +760,10 @@ impl Connection for WsConnection {
 
     fn dialled_address(&self) -> Option<&str> {
         self.dialled_address.as_deref()
+    }
+
+    fn source(&self) -> Option<SourceTag> {
+        self.source
     }
 }
 

@@ -2,6 +2,7 @@
 //! TCP and mutual-TLS transport adapters.
 
 use std::future::Future;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use tokio::task::AbortHandle;
 use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::{decode_frame, encode_frame, Frame};
 
-use crate::ports::{Connection, CoreError};
+use crate::ports::{Connection, CoreError, SourceTag};
 
 /// Receive-side and send-side frame-size cap: 16 MiB. The wire contract sets no
 /// bound; a deployment wanting a different cap swaps adapters or layers its
@@ -29,12 +30,19 @@ pub(crate) struct FramedConnection {
     reader_abort: AbortHandle,
     peer_device_id: Option<DeviceId>,
     dialled_address: Option<String>,
+    source: Option<SourceTag>,
 }
 
 impl FramedConnection {
     /// Says that this connection was made to `address`.
     pub(crate) fn dialled(mut self, address: &str) -> Self {
         self.dialled_address = Some(address.to_owned());
+        self
+    }
+
+    /// Says that this connection was accepted from `address`.
+    pub(crate) fn accepted_from(mut self, address: IpAddr) -> Self {
+        self.source = Some(SourceTag::of(address));
         self
     }
 
@@ -105,6 +113,7 @@ impl FramedConnection {
             reader_abort: reader_task.abort_handle(),
             peer_device_id,
             dialled_address: None,
+            source: None,
         }
     }
 }
@@ -157,6 +166,10 @@ impl Connection for FramedConnection {
 
     fn dialled_address(&self) -> Option<&str> {
         self.dialled_address.as_deref()
+    }
+
+    fn source(&self) -> Option<SourceTag> {
+        self.source
     }
 }
 
