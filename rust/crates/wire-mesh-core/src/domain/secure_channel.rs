@@ -90,7 +90,7 @@ pub fn data_associated_data(sender: &DeviceId, recipient: &DeviceId, counter: u6
     aad
 }
 
-/// Whether obligation 5 of the spec lets a frame travel inside a `secure-data-frame`: only a manage-request, manage-response, data-have, data-request or data-entries frame may. A receiver drops every other frame it opens: [`SecureChannel::open`] still returns it, and the caller applies this check to what comes out. The spec states no rule for a sender, so [`SecureChannel::seal`] does not apply it.
+/// Whether obligation 5 of the spec lets a frame travel inside a `secure-data-frame`: only a manage-request, a manage-response, and the frames of core/data, core/bulk and a stream may. A receiver drops every other frame it opens: [`SecureChannel::open`] still returns it, and the caller applies this check to what comes out. The spec states no rule for a sender, so [`SecureChannel::seal`] does not apply it.
 pub fn is_sealable(frame: &Frame) -> bool {
     matches!(
         frame,
@@ -99,6 +99,12 @@ pub fn is_sealable(frame: &Frame) -> bool {
             | Frame::DataHave(_)
             | Frame::DataRequest(_)
             | Frame::DataEntries(_)
+            | Frame::BulkData(_)
+            | Frame::BulkAck(_)
+            | Frame::BulkEnd(_)
+            | Frame::StreamData(_)
+            | Frame::StreamAck(_)
+            | Frame::StreamEnd(_)
     )
 }
 

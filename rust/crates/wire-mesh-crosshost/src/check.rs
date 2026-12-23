@@ -28,8 +28,6 @@ use wire_mesh_core::domain::mint::{
     mint_capability_token, mint_revocation_entry, MintCapabilityToken,
 };
 use wire_mesh_core::domain::peer_advert::sign_peer_advert;
-use wire_mesh_core::domain::relay_channels::SealPurpose;
-use wire_mesh_core::domain::secure_channel::is_sealable;
 use wire_mesh_core::domain::session::{
     BulkFrame, DataFrame, HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
     SessionEvent,
@@ -49,7 +47,6 @@ use wire_mesh_tokio::{read_kernel_frame, write_kernel_frame, TokioMeshTransport,
 use wire_mesh_wire::data::DataEntriesFrame;
 use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::management::{ManageOutcome, ManageRequestFrame};
-use wire_mesh_wire::streaming::{StreamDataFrame, StreamSession};
 use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1, TokenClaims};
 use wire_mesh_wire::transport::{GossipFrame, PeerAdvert, RelayConnectFrame, RelayDataFrame};
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
@@ -66,10 +63,7 @@ use crate::support::{
 };
 
 /// The checks expected to fail, each with the issue that tracks making it pass.
-const KNOWN_FAILURES: [(&str, &str); 1] = [(
-    "streams over a relay",
-    "https://github.com/ExaDev/wire-mesh/issues/340",
-)];
+const KNOWN_FAILURES: [(&str, &str); 0] = [];
 
 /// The domain the kernel checks open streams in.
 const KERNEL_DOMAIN: &str = "core/data";
@@ -825,29 +819,26 @@ async fn bulk(cx: &Context) -> Outcome<String> {
     Ok(format!("a transfer of {BULK_CHUNKS} chunks cut after {held} resumed on a new connection and matches its digest"))
 }
 
-async fn bulk_over_relay(cx: &Context) -> Outcome<String> {
+/// Sends a whole transfer to `target` through the hub, and requires the node to hold all of it.
+async fn relayed_transfer(session: &Arc<Session>, events: Events, target: DeviceId) -> Outcome<()> {
     let source = bulk_source()?;
     let sender = BulkSender::new(BulkSenderOptions::new(
         Arc::clone(&source) as Arc<dyn BulkSource>
     ));
-    let before = hub_saw(cx, MARKER).await?.0;
-    let HubSession {
-        session, events, ..
-    } = join_hub(&cx.hub, &cx.identity, HandlerRegistry::new()).await?;
     let connection = BulkConnection::from_link(Arc::new(SessionBulkLink::with_session(
-        Arc::clone(&session),
-        Some(cx.second_id),
+        Arc::clone(session),
+        Some(target),
     )));
     feed_acks(sender.clone(), connection.clone(), events);
     let transfer = random_transfer_id();
     let outcome = sender
         .open(
             &connection,
-            &RelayedManageSender::new(Arc::clone(&session), cx.second_id),
+            &RelayedManageSender::new(Arc::clone(session), target),
             node_scope(),
             BulkOpenOptions {
                 transfer_id: Some(transfer),
-                target_device: Some(cx.second_id),
+                target_device: Some(target),
                 ..BulkOpenOptions::default()
             },
         )
@@ -859,13 +850,21 @@ async fn bulk_over_relay(cx: &Context) -> Outcome<String> {
     // The end of a transfer is not acknowledged, so the last chunk may still be on its way when the sender finishes.
     eventually("the whole transfer at the node", || async {
         Ok(
-            bulk_state(&session, Some(cx.second_id), &transfer, source.as_ref())
+            bulk_state(session, Some(target), &transfer, source.as_ref())
                 .await?
                 .1
                 .then_some(()),
         )
     })
-    .await?;
+    .await
+}
+
+async fn bulk_over_relay(cx: &Context) -> Outcome<String> {
+    let before = hub_saw(cx, MARKER).await?.0;
+    let HubSession {
+        session, events, ..
+    } = join_hub(&cx.hub, &cx.identity, HandlerRegistry::new()).await?;
+    relayed_transfer(&session, events, cx.second_id).await?;
     session.close().await?;
     ensure(
         hub_saw(cx, MARKER).await?.0 == before,
@@ -876,25 +875,26 @@ async fn bulk_over_relay(cx: &Context) -> Outcome<String> {
     ))
 }
 
-fn stream_frame() -> Frame {
-    Frame::StreamData(StreamDataFrame {
-        session: StreamSession(1),
-        seq: 0,
-        channel: "stdout".to_owned(),
-        bytes: b"stream".to_vec(),
-    })
-}
-
 /// How many bytes each stream of a check carries each way: many times its window.
 const STREAM_BYTES: usize = 1024 * 1024;
 
-/// Opens a stream to the node that sends back what it is given.
-async fn echo_stream(session: &Session) -> Outcome<Arc<ByteStream>> {
+/// Opens a stream that sends back what it is given, to the session's own peer or through a relay pairing with `via`.
+async fn echo_stream(session: &Session, via: Option<DeviceId>) -> Outcome<Arc<ByteStream>> {
     let command = drive_command("stream-echo", vec![])?;
-    let (_, stream) = session
-        .open_stream(command, node_scope(), None, Some(STEP), STREAM_WINDOW)
-        .await?;
-    Ok(Arc::new(stream))
+    let (scope, wait) = (node_scope(), Some(STEP));
+    let opened = match via {
+        Some(target) => {
+            session
+                .open_stream_via(target, command, scope, None, wait, STREAM_WINDOW)
+                .await
+        }
+        None => {
+            session
+                .open_stream(command, scope, None, wait, STREAM_WINDOW)
+                .await
+        }
+    };
+    Ok(Arc::new(opened?.1))
 }
 
 /// Reads `stream` to its end and requires it to be `sent`, finished cleanly.
@@ -926,8 +926,9 @@ fn marked_text(letter: u8, length: usize) -> Vec<u8> {
 }
 
 /// Runs two streams at once, one of which is not read until the other is done, and requires both to carry everything.
-async fn two_streams(session: &Session) -> Outcome<()> {
-    let (unread, read) = (echo_stream(session).await?, echo_stream(session).await?);
+async fn two_streams(session: &Session, via: Option<DeviceId>) -> Outcome<()> {
+    let unread = echo_stream(session, via).await?;
+    let read = echo_stream(session, via).await?;
     let (first, second) = (
         marked_text(b'a', STREAM_BYTES),
         marked_text(b'b', STREAM_BYTES),
@@ -948,8 +949,8 @@ async fn two_streams(session: &Session) -> Outcome<()> {
 async fn streams(cx: &Context) -> Outcome<String> {
     let (session, _events) =
         tls_session(&cx.identity, &cx.node, cx.node_id, HandlerRegistry::new()).await?;
-    two_streams(&session).await?;
-    let cut = echo_stream(&session).await?;
+    two_streams(&session, None).await?;
+    let cut = echo_stream(&session, None).await?;
     session.close().await?;
     ensure(
         matches!(cut.recv().await, Err(StreamError::Disconnected(_))),
@@ -959,33 +960,29 @@ async fn streams(cx: &Context) -> Outcome<String> {
 }
 
 async fn streams_over_relay(cx: &Context) -> Outcome<String> {
-    let mut hub = join_hub(&cx.hub, &cx.identity, HandlerRegistry::new()).await?;
-    // The pairing and its channel are made by an ordinary request first, so a silence below is not one of those failing.
-    drive(&hub.session, Some(cx.node_id), "whoami", vec![], None).await?;
-    hub.relay
-        .send_to(cx.node_id, &stream_frame(), SealPurpose::Request)
-        .await?;
-    let answered = tokio::time::timeout(QUIET, async {
-        while let Some(event) = hub.events.recv().await {
-            if !matches!(
-                event,
-                SessionEvent::DirectoryChanged { .. }
-                    | SessionEvent::HandshakeUnanswered
-                    | SessionEvent::AdvertsRefused { .. }
-            ) {
-                return true;
-            }
-        }
-        false
-    })
-    .await
-    .unwrap_or(false);
-    hub.session.close().await?;
+    let before = hub_saw(cx, MARKER).await?;
+    let HubSession {
+        session, events, ..
+    } = join_hub(&cx.hub, &cx.identity, HandlerRegistry::new()).await?;
+    let (streamed, transferred) = tokio::join!(
+        two_streams(&session, Some(cx.node_id)),
+        relayed_transfer(&session, events, cx.node_id)
+    );
+    streamed?;
+    transferred?;
+    session.close().await?;
+
+    let after = hub_saw(cx, MARKER).await?;
+    let crossed = after.1 - before.1;
     ensure(
-        answered || is_sealable(&stream_frame()),
-        "a stream-data frame sealed to the node got no answer, and the channel's own rule is to drop one",
+        crossed > (4 * STREAM_BYTES + BULK_CHUNK * BULK_CHUNKS) as u64,
+        format!("the hub recorded {crossed} bytes, fewer than were sent"),
     )?;
-    Ok("a secure channel carries stream data".to_owned())
+    ensure(
+        after.0 == before.0,
+        "the hub saw a stream or the transfer in the clear",
+    )?;
+    Ok(format!("two streams and a transfer of {BULK_CHUNKS} chunks crossed the hub to one node at once and arrived whole, and the hub recorded {crossed} bytes and none of their text"))
 }
 
 fn trace() -> W3cTraceContext {

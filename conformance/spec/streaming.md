@@ -44,4 +44,4 @@ Obligations, none of which the grammar can express:
 6. A `channel` is at most 64 bytes of UTF-8. Credit does not count it.
 7. Nothing is sent twice. A consumer that receives a `seq` other than the next, a frame beyond the credit it gave, or a `channel` that is too long MUST give the stream up, and so MUST a producer told of an `ack-seq` it never sent.
 8. An owner MUST NOT send the stream-end that says how the session ended until every stream-data frame it sent has been acknowledged. A stream-end has no sequence number, so a consumer could not otherwise tell a complete stream from one whose last frames were lost.
-9. A stream does not outlive the connection it was opened on. A domain whose sessions do offers a command of its own to attach to them again.
+9. A stream does not outlive the connection it was opened on, nor, through a relay, the pairing. A domain whose sessions do offers a command of its own to attach to them again.

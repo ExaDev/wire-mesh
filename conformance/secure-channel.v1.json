@@ -7628,6 +7628,69 @@
         "receiver_drops_after_open": true
       },
       {
+        "name": "stream_and_bulk_kinds_ed25519_a_to_b",
+        "handshake": "ed25519",
+        "sender": "a",
+        "receiver": "b",
+        "steps": [
+          {
+            "counter": "0",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572006a63697068657274657874584c8e688e22a4644d5914f1ffc2abaead44fa3d32e4d1be7d7d72692866d747b4ef0ba193d07a2ae693e2e16f4210eb902396e4567af7db89983b50d328c2c60f04232e67f7af256fa4c4ec3094",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a5637365710364747970656b73747265616d2d646174616562797465734668656c6c6f0a676368616e6e656c667374646f75746773657373696f6e07"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "1",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572016a63697068657274657874583f2eec004cb01d947502d9d8c562ea24e96fdcb5fd9d879747350af0b1b0b2e485ee75bbdb576577ba2523fc0befa3098ae6e4d1f85fa542706bd4bbdf2daf0f",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a464747970656a73747265616d2d61636b6677696e646f771a000100006761636b2d736571036773657373696f6e07"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "2",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572026a6369706865727465787458353dc82125f6211634c1eadfb964e42f464f5d241708b8759a37a46bfc882ba835f6a6eb3e4cdb84919eb63b970b7f519e81dc07a311",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a364747970656a73747265616d2d656e646773657373696f6e0769657869742d636f646500"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "3",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572036a63697068657274657874584f589df957b83eae990abbd583fbb4e679b2a9cf6fc74f8a877650788ac38e347dce2ef55189149cfce40b6e9a5d497c7f5f197d4b4ee71ce4c6d6deb59f834c93c2a7a49e2b48235b6c5d0024298fc9",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a4637365710364747970656962756c6b2d646174616562797465734668656c6c6f0a6b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "4",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572046a63697068657274657874585116fa35e37eb52b4e1cfccf549ff8018b479bc31af6468ce8c8d3683f8c050c26fb2e6891851f55efb514dcd0517fd4e4bb451a9e01abc3b0aae69095befd2749b5d9c483351bff02225a728ced09fd9fcc",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a464747970656862756c6b2d61636b6677696e646f771a000100006761636b2d736571036b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "5",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572056a636970686572746578745865355b0c7c5cc5cb5651001a353365df953fe5d5b482090ce2af80ad39c1f6d514872417c87ac4daaa517f5e2e1cf5b3d1b9ceeefa62faaed0ef9da66e118b0f6fdb7d70afb5d7ec6354838e53a77c81b227ed351df84d2c3ab980d11c802185306b2756b3a7",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a364747970656862756c6b2d656e64666469676573745820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd6b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "full_width_only": false
+          }
+        ],
+        "receiver_drops_after_open": false
+      },
+      {
         "name": "wrong_channel_ed25519_a_to_b",
         "handshake": "ed25519",
         "sender": "a",
@@ -8453,6 +8516,69 @@
           }
         ],
         "receiver_drops_after_open": true
+      },
+      {
+        "name": "stream_and_bulk_kinds_ed25519_b_to_a",
+        "handshake": "ed25519",
+        "sender": "b",
+        "receiver": "a",
+        "steps": [
+          {
+            "counter": "0",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572006a63697068657274657874584cf2931a75f19e4e385ddeb26f794a3d4cf49b285592b7840e6fdf380829860d818e463d841d480275252783b30bef485f918dc157f23c534fe0cc7580aaf2266d71b53646ad4217234055858a",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a5637365710364747970656b73747265616d2d646174616562797465734668656c6c6f0a676368616e6e656c667374646f75746773657373696f6e07"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "1",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572016a63697068657274657874583fc92a8ff3741b10f370dc82034330a561cc1b90c34b8ecb6a7729288e081bf3e0ef83579c53ca4349d78c522a481774251c85131550fe15e5da5f46f1e39357",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a464747970656a73747265616d2d61636b6677696e646f771a000100006761636b2d736571036773657373696f6e07"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "2",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572026a6369706865727465787458356531841d46cfa0e8120f57878774815e1d812c0ae94edeb43456e60ea59a2baf8198f0e8b83470c3785645b431e6523b6a804fd9c7",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a364747970656a73747265616d2d656e646773657373696f6e0769657869742d636f646500"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "3",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572036a63697068657274657874584f8aa27d99c814e88152587b26669497d4f53ec87007c6339ca0bf504f69ce2ac572898762c7e127f8f7f84568183315293fbe1c741e7e7414924a1a787edf2c41b410b9c9bd58ab4a13893290e4bf1d",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a4637365710364747970656962756c6b2d646174616562797465734668656c6c6f0a6b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "4",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572046a6369706865727465787458514265e29d4891b89253ab814f82738474df40add4651831a37907823486fa5a144c6631752425850aeafdb64eeca71c6443c9eaab2b7c15d6cbfd0db221e52a61101b4e9e380ea37724a20855ea6beb849c",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a464747970656862756c6b2d61636b6677696e646f771a000100006761636b2d736571036b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "5",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572056a6369706865727465787458654a1470361b7dff90c47079f87d29c1037d64ea10a61b8e0a2df99382a10c28748a65a755969ee86b066d4cf57da884e65bdfb4e1b5cf28f59ad0f5e66ff0b1cd82f6cfa21b02ad8f9cf597cc25000d7428c4fd5ab3fa7973eb6d38ae359f128d3b5829848b",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a364747970656862756c6b2d656e64666469676573745820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd6b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "full_width_only": false
+          }
+        ],
+        "receiver_drops_after_open": false
       },
       {
         "name": "wrong_channel_ed25519_b_to_a",
@@ -9282,6 +9408,69 @@
         "receiver_drops_after_open": true
       },
       {
+        "name": "stream_and_bulk_kinds_es256_e_to_a",
+        "handshake": "es256",
+        "sender": "e",
+        "receiver": "a",
+        "steps": [
+          {
+            "counter": "0",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572006a63697068657274657874584c522e56e2152bfe344a9baf7316949f0515d214780e9e967fd99b62505010edc6c503e21edc306010507f1b8421f3996632d9277dafb47bbc2b4cb45832b89c03836b10fc9bff63a948b00232",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a5637365710364747970656b73747265616d2d646174616562797465734668656c6c6f0a676368616e6e656c667374646f75746773657373696f6e07"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "1",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572016a63697068657274657874583f2051e9d7a498bfd016c8092bd31d2b2f973e69ddb31c7c09bce4282001e0f6146105a5ebb7d4d46464ed8be2cb527a3052bb8738de16da7241f6f3ffa9a4d4",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a464747970656a73747265616d2d61636b6677696e646f771a000100006761636b2d736571036773657373696f6e07"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "2",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572026a6369706865727465787458354b2ccb1429393886197a68c047efca78620aa434d823e7dc99355b1fa430e1c5e4847d9e991c56fdff8d58d8274a1907355012b9b3",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a364747970656a73747265616d2d656e646773657373696f6e0769657869742d636f646500"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "3",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572036a63697068657274657874584f361f79100277a3973b299a566bcc4f43f0067113fa7939171523446576cdc88c140110fbe749039b6d54d4d562accf027f3b4a9b3f3b33a7ba3e6aa98ab118054ac969077aebab5f0cb6b2e262a2d1",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a4637365710364747970656962756c6b2d646174616562797465734668656c6c6f0a6b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "4",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572046a63697068657274657874585155b8b71c04262ea78cdd3f2e59f41f37a14602503f1fe6f33450b5b4389432114e7c2f8c93e34d29820c0431684d06577ecf1f7bd90a79e47c62bee647e0d95b5caa04ebc3df7fb0643b5d8852676aa01f",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a464747970656862756c6b2d61636b6677696e646f771a000100006761636b2d736571036b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "5",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572056a63697068657274657874586528c594828a09c05482ff51e14cd705f7ef81daab37e1302c4b90517751a1ed86e264a18c847e12654b0357f4bfb0383136e4dd1f9d4f96d2be43c5b9e9cd0009f7a3697e31fb8a1581ebb873b08f57563f7a5ef0f60ee0bc304ff54ac03394ee6d80c12e1c",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a364747970656862756c6b2d656e64666469676573745820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd6b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "full_width_only": false
+          }
+        ],
+        "receiver_drops_after_open": false
+      },
+      {
         "name": "tampered_ciphertext_byte_es256_a_to_e",
         "handshake": "es256",
         "sender": "a",
@@ -10081,6 +10270,69 @@
           }
         ],
         "receiver_drops_after_open": true
+      },
+      {
+        "name": "stream_and_bulk_kinds_es256_a_to_e",
+        "handshake": "es256",
+        "sender": "a",
+        "receiver": "e",
+        "steps": [
+          {
+            "counter": "0",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572006a63697068657274657874584cebdb2e4da1546aa3572c462bd6c513c3cc8f98f1fe04820bfa0277560ae327457e0e04e877eaffa02ed7538d1aa8d7f3f725ef215072643cbe9d635147287de0cabda756964796cd08d6c729",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a5637365710364747970656b73747265616d2d646174616562797465734668656c6c6f0a676368616e6e656c667374646f75746773657373696f6e07"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "1",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572016a63697068657274657874583fe53b9464672621c957a7cdd81f7e09d165cef29aa24a35cf368f6597694085ed9e553f5762873ddd9426dacf9b327d641f883532a24a5b88b330fbf057bca6",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a464747970656a73747265616d2d61636b6677696e646f771a000100006761636b2d736571036773657373696f6e07"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "2",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572026a63697068657274657874583531c59262cea28a6978762c05dc3d8f05e8b66ad4191c800b8c8143829c2e5ad25090fd23b6375cf8d9b97710e932473139b55030ab",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a364747970656a73747265616d2d656e646773657373696f6e0769657869742d636f646500"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "3",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572036a63697068657274657874584f11b5d52251ef9ed93df4cd62929d49953f4f2f961b676a68f489f3e0aac54c32783fc636f3b6b2c4c0f1a464ae01006d9ff617e0b290945a1755d96e268611aa7249b3325847b64284a44924c65ee5",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a4637365710364747970656962756c6b2d646174616562797465734668656c6c6f0a6b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "4",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572046a636970686572746578745851c3f8c3420b0903c00947ab2dd5ecbf9af4e0048151b05df178539e5142e43d057709190b2e1859367c00fdfc9ca3481e64def24e84e5f0250e290dfacf2a0802c0116534a540d224cfb67a3007ff2de194",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a464747970656862756c6b2d61636b6677696e646f771a000100006761636b2d736571036b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "full_width_only": false
+          },
+          {
+            "counter": "5",
+            "secure_data_wire_hex": "a364747970656b7365637572652d6461746167636f756e746572056a6369706865727465787458655b96211f260564f9d8b94f3500f5d094bd8a7911d7d5356641c5a04952ed6de5a34f45f7a0d076253e6f23be1955a14ed3d183925089edf6afab6aa805e98eaac450a96d7d8be7f452a30cb90796376615de0dbe00c21a103fc32ef1614975ee69500fb9e0",
+            "expected": {
+              "result": "opened",
+              "frame_wire_hex": "a364747970656862756c6b2d656e64666469676573745820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd6b7472616e736665722d696450aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "full_width_only": false
+          }
+        ],
+        "receiver_drops_after_open": false
       }
     ]
   }

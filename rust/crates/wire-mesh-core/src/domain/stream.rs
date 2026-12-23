@@ -29,6 +29,9 @@ pub const MAX_CHANNEL_LENGTH: usize = 64;
 /// How long a served stream waits for the side that asked for it to attach. That side does so as soon as it has the answer, so one that has not by now gave up on the request.
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long to spend telling a peer that a stream was given up.
+const GIVE_UP_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How a stream's owner says it finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamExit {
@@ -288,15 +291,13 @@ impl Shared {
             match self.next_step() {
                 Step::Done => return,
                 Step::GiveUp => {
-                    // A connection that cannot carry it has ended the stream for the peer too.
-                    let _ = self
-                        .route
-                        .send(Frame::StreamEnd(StreamEndFrame {
-                            session: self.session,
-                            exit_code: None,
-                            exit_signal: None,
-                        }))
-                        .await;
+                    let end = self.route.send(Frame::StreamEnd(StreamEndFrame {
+                        session: self.session,
+                        exit_code: None,
+                        exit_signal: None,
+                    }));
+                    // A connection that cannot carry it has ended the stream for the peer too, and a relayed peer that has gone never answers the handshake this may start.
+                    let _ = tokio::time::timeout(GIVE_UP_TIMEOUT, end).await;
                     return;
                 }
                 Step::Acknowledge(frame) => {
@@ -631,6 +632,25 @@ impl StreamTable {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Ends the streams with one relayed peer, because its secure channel was forgotten: what it sealed under that channel no longer opens, so frames are missing.
+    pub(crate) fn cut_off(&self, peer: DeviceId, why: &str) {
+        let streams: Vec<_> = locked(&self.live)
+            .streams
+            .iter()
+            .filter(|((with, _), _)| *with == Some(peer))
+            .map(|(_, stream)| Arc::clone(stream))
+            .collect();
+        for stream in streams {
+            stream.update(|state| {
+                if state.closing == Closing::Open && state.outcome.is_none() {
+                    // The peer may still be there, and is told on whatever channel comes next.
+                    state.closing = Closing::GivingUp;
+                    state.outcome = Some(Err(StreamError::Disconnected(why.to_owned())));
+                }
+            });
         }
     }
 

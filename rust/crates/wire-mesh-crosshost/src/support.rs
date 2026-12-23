@@ -158,11 +158,10 @@ pub async fn drive(
     }
 }
 
-/// A session with a relay hub and the relay client it drives, for the frames the session has no call for.
+/// A session with a relay hub.
 pub struct HubSession {
     pub session: Arc<Session>,
     pub events: Events,
-    pub relay: Arc<RelayClient>,
 }
 
 /// Connects to a hub as `identity` and announces it, so the hub can route to it.
@@ -172,7 +171,6 @@ pub async fn join_hub(
     registry: HandlerRegistry,
 ) -> Outcome<HubSession> {
     let connection = TcpTransport::new().connect(hub).await?;
-    let (sender, receiver) = tokio::sync::oneshot::channel();
     let signer = Arc::clone(identity) as Arc<dyn Identity>;
     let options =
         gossiping(identity, false)
@@ -184,10 +182,7 @@ pub async fn join_hub(
                     Arc::new(MonotonicClock::new()),
                     RelayOptions::default(),
                 ));
-                let relay = Arc::new(RelayClient::new(link, channels));
-                // The receiver outlives this call: it is awaited below, in the same function.
-                let _ = sender.send(Arc::clone(&relay));
-                relay
+                Arc::new(RelayClient::new(link, channels))
             });
     let (session, events) = Session::accept_with(
         connection,
@@ -199,7 +194,6 @@ pub async fn join_hub(
     Ok(HubSession {
         session: Arc::new(session),
         events,
-        relay: receiver.await?,
     })
 }
 

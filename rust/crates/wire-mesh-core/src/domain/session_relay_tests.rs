@@ -19,6 +19,7 @@ use super::*;
 use crate::adapters::NodeIdentity;
 use crate::domain::relay_channels::{RelayChannels, RelayOptions};
 use crate::domain::relay_client::{HubLink, RelayClient};
+use crate::domain::stream::{StreamEvent, StreamExit};
 use crate::ports::{Clock, Identity};
 
 /// What the hub does with the frames its nodes send.
@@ -181,6 +182,7 @@ async fn node(hub: &Arc<Hub>, answered: &Arc<Mutex<usize>>) -> Node {
     });
     let registry = HandlerRegistry::new()
         .register("relay:echo", Arc::new(Counting(Arc::clone(answered))))
+        .register("relay:stream", Arc::new(EchoStream))
         .register("relay:hang", Arc::new(Hanging));
     let (session, events) = Session::accept_relayed(
         connection,
@@ -644,4 +646,122 @@ async fn a_cancelled_relayed_request_leaves_no_entry_behind() {
     asking.abort();
     let _ = asking.await;
     assert!(a.session.pending.lock().expect("lock").is_empty());
+}
+
+const STREAM_MARKER: &[u8] = b"relayed-stream-marker";
+
+/// Sends back on `out` what comes on `in`, and finishes when `in` ends.
+struct EchoStream;
+
+#[async_trait::async_trait]
+impl ManageRequestHandler for EchoStream {
+    async fn handle(&self, request: IncomingManageRequest) -> ManageOutcome {
+        let stream = request.streams.open(1_000).expect("open");
+        let mut extra = CanonicalMap::new();
+        extra
+            .insert("session".to_owned(), CborValue::UInt(stream.session().0))
+            .expect("one key");
+        tokio::spawn(async move {
+            while let Ok(event) = stream.recv().await {
+                match event {
+                    StreamEvent::Data { bytes, .. } => {
+                        if stream.send("out", &bytes).await.is_err() {
+                            return;
+                        }
+                    }
+                    StreamEvent::ChannelEnd { .. } => {
+                        let _ = stream.end(StreamExit::Code(0)).await;
+                        return;
+                    }
+                    StreamEvent::End(_) => return,
+                }
+            }
+        });
+        ManageOutcome::Ok(ManageOk { extra })
+    }
+}
+
+async fn open_echo(from: &Node, to: DeviceId) -> ByteStream {
+    let mut command = echo();
+    command.verb = CapabilityVerb("relay:stream".to_owned());
+    let wait = Some(Duration::from_secs(5));
+    within(
+        from.session
+            .open_stream_via(to, command, scope(), None, wait, 1_000),
+    )
+    .await
+    .expect("open")
+    .1
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streams_through_the_hub_arrive_whole_at_once_and_the_hub_reads_none_of_them() {
+    let hub = Hub::new();
+    let a = Arc::new(node(&hub, &Arc::default()).await);
+    let b = Arc::new(node(&hub, &Arc::default()).await);
+    let mut running = Vec::new();
+    // Both sides ask for streams, so each side's frames to the other are requests and replies at once.
+    for (letter, (from, to)) in (b'a'..).zip([(&a, &b), (&a, &b), (&b, &a)]) {
+        let stream = Arc::new(open_echo(from, to.id).await);
+        running.push(tokio::spawn(async move {
+            let line = [STREAM_MARKER, &[letter]].concat();
+            let sent: Vec<u8> = line.into_iter().cycle().take(20_000).collect();
+            let (sender, bytes) = (Arc::clone(&stream), sent.clone());
+            let sending = tokio::spawn(async move {
+                sender.send("in", &bytes).await?;
+                sender.end_channel("in").await
+            });
+            let mut held = Vec::new();
+            loop {
+                match stream.recv().await.expect("the stream goes on") {
+                    StreamEvent::Data { bytes, .. } => held.extend(bytes),
+                    StreamEvent::ChannelEnd { .. } => {}
+                    StreamEvent::End(exit) => {
+                        assert_eq!(exit, StreamExit::Code(0));
+                        break;
+                    }
+                }
+            }
+            sending.await.expect("task").expect("send");
+            assert!(held == sent, "the stream came back changed");
+        }));
+    }
+    for stream in running {
+        within(stream).await.expect("stream");
+    }
+    let seen = hub.seen.lock().expect("lock");
+    for (_, frame) in seen.iter() {
+        assert!(
+            !encode_frame(frame)
+                .windows(STREAM_MARKER.len())
+                .any(|window| window == STREAM_MARKER),
+            "the hub read a stream"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stream_is_cut_off_when_the_channel_to_its_peer_is_forgotten() {
+    let hub = Hub::new();
+    let a = node(&hub, &Arc::default()).await;
+    let b = node(&hub, &Arc::default()).await;
+    let c = node(&hub, &Arc::default()).await;
+    let (cut, kept) = (open_echo(&a, b.id).await, open_echo(&a, c.id).await);
+    let mut hang = echo();
+    hang.verb = CapabilityVerb("relay:hang".to_owned());
+    let timed_out = a
+        .session
+        .send_manage_request_via(b.id, hang, scope(), None, Some(Duration::from_millis(50)))
+        .await
+        .expect("an outcome");
+    assert!(matches!(timed_out, ManageOutcome::Error(error) if error.code == "timeout"));
+    assert!(matches!(
+        within(cut.recv()).await,
+        Err(StreamError::Disconnected(_))
+    ));
+    within(kept.send("in", b"still here")).await.expect("send");
+    assert!(matches!(
+        within(kept.recv()).await,
+        Ok(StreamEvent::Data { bytes, .. }) if bytes == b"still here"
+    ));
 }
