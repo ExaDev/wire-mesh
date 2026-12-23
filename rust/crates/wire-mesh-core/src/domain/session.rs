@@ -122,6 +122,7 @@ pub trait ManageRequestHandler: Send + Sync {
 #[derive(Default)]
 pub struct HandlerRegistry {
     handlers: HashMap<String, Arc<dyn ManageRequestHandler>>,
+    registered_only: bool,
 }
 
 impl HandlerRegistry {
@@ -142,6 +143,15 @@ impl HandlerRegistry {
         self
     }
 
+    /// Answers only the registered verbs, and every other request with `unknown-verb`, `version.get`, `path.trace` and `topology.get` included.
+    ///
+    /// Without it a session answers those three to whoever asks, and `topology.get` names every device it is paired with through a relay. Anyone who can reach the relay can ask, so a node that tells strangers nothing sets this.
+    #[must_use]
+    pub fn registered_only(mut self) -> Self {
+        self.registered_only = true;
+        self
+    }
+
     fn get(&self, verb: &str) -> Option<Arc<dyn ManageRequestHandler>> {
         self.handlers.get(verb).cloned()
     }
@@ -149,7 +159,7 @@ impl HandlerRegistry {
 
 /// The core/version domain's version-get verb (issue #179), answered with this crate's actual, currently-compiled version: `CARGO_PKG_VERSION` is resolved from `Cargo.toml`'s own `version.workspace = true` at compile time, so there is no build-versus-publish staleness risk, unlike the TypeScript core, which has to read its `package.json` at run time.
 ///
-/// Every session answers a manage-request whose params carry the verb `version.get` itself, bypassing the registry, as the TypeScript `applyManageRequest` does. This handler is for a consumer that registers the version under a capability verb of its own (`HandlerRegistry::new().register("core:version", Arc::new(VersionHandler))`); it answers every request it is given with the same version.
+/// Every session whose registry is not [`HandlerRegistry::registered_only`] answers a manage-request whose params carry the verb `version.get` itself, bypassing the registry's handlers, as the TypeScript `applyManageRequest` does. This handler is for a consumer that registers the version under a capability verb of its own (`HandlerRegistry::new().register("core:version", Arc::new(VersionHandler))`); it answers every request it is given with the same version.
 pub struct VersionHandler;
 
 #[async_trait::async_trait]
@@ -493,7 +503,7 @@ where
 /// The params verb of the core/version domain's version-get command.
 const VERSION_GET_VERB: &str = "version.get";
 
-/// Answers one incoming manage-request with built-in protocol queries (`version.get`, `path.trace`, `topology.get`) or the handler registered for its verb, or `unknown-verb`.
+/// Answers one incoming manage-request with built-in protocol queries (`version.get`, `path.trace`, `topology.get`), unless the registry is [`HandlerRegistry::registered_only`], or the handler registered for its verb, or `unknown-verb`.
 #[allow(clippy::too_many_arguments)]
 async fn answer(
     registry: &HandlerRegistry,
@@ -509,9 +519,12 @@ async fn answer(
     gossip: Option<&Arc<GossipState>>,
     streams: StreamHost,
 ) -> ManageOutcome {
-    // The core/version domain's version-get is answered by every session and bypasses the registry, as in the TypeScript: it is deliberately unauthenticated and carries nothing but this crate's own version.
+    let built_in = !registry.registered_only;
+    // The core/version domain's version-get is answered by every session that answers the built-in queries, and bypasses the registry's handlers, as in the TypeScript: it is deliberately unauthenticated and carries nothing but this crate's own version.
     if let ManageParams::Json(params) = &command.params {
-        if params.get(&"verb".to_owned()) == Some(&CborValue::Text(VERSION_GET_VERB.to_owned())) {
+        if built_in
+            && params.get(&"verb".to_owned()) == Some(&CborValue::Text(VERSION_GET_VERB.to_owned()))
+        {
             let mut extra = CanonicalMap::new();
             let _ = extra.insert(
                 "version".to_owned(),
@@ -520,7 +533,7 @@ async fn answer(
             return ManageOutcome::Ok(ManageOk { extra });
         }
     }
-    if is_path_trace(&command.params) {
+    if built_in && is_path_trace(&command.params) {
         return build_path_trace_response(from_device.is_some(), hub_address);
     }
     let verb = command.verb.0.clone();
@@ -538,7 +551,7 @@ async fn answer(
                 })
                 .await
         }
-        None if matches!(command.params, ManageParams::TopologyGet(_)) => {
+        None if built_in && matches!(command.params, ManageParams::TopologyGet(_)) => {
             let peers = match gossip {
                 Some(gossip) => gossip.topology_peers(authenticated_peer, relay),
                 None => compute_topology_peers(&TopologyInputs {
@@ -1578,6 +1591,60 @@ mod tests {
         CapabilityScope {
             kind: "folder".to_owned(),
             path: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_registered_only_session_answers_its_own_verbs_and_no_built_in_query() {
+        let named = |verb: &str| {
+            let mut params = CanonicalMap::new();
+            params
+                .insert(
+                    "verb".to_owned(),
+                    wire_mesh_wire::value::CborValue::Text(verb.to_owned()),
+                )
+                .expect("one key");
+            ManageParams::Json(params)
+        };
+        for registered_only in [false, true] {
+            let (dialled, accepted) = tcp_pair().await;
+            let mut registry = HandlerRegistry::new().register("echo", Arc::new(EchoHandler));
+            if registered_only {
+                registry = registry.registered_only();
+            }
+            let domains = || ["core/management".to_owned()];
+            let (_answering, _events) = Session::accept(accepted, domains(), registry)
+                .await
+                .expect("answering session");
+            let (asking, _asking_events) =
+                Session::accept(dialled, domains(), HandlerRegistry::new())
+                    .await
+                    .expect("asking session");
+            for (verb, params, built_in) in [
+                ("echo", named("anything"), false),
+                ("x", named(VERSION_GET_VERB), true),
+                ("x", ManageParams::PathTrace(Default::default()), true),
+                ("x", ManageParams::TopologyGet(Default::default()), true),
+            ] {
+                let outcome = asking
+                    .send_manage_request(
+                        ManageCommand {
+                            verb: CapabilityVerb(verb.to_owned()),
+                            params: params.clone(),
+                        },
+                        scope(),
+                        None,
+                        Some(Duration::from_secs(5)),
+                    )
+                    .await
+                    .expect("an answer");
+                let answered = matches!(outcome, ManageOutcome::Ok(_));
+                assert_eq!(
+                    answered,
+                    !(built_in && registered_only),
+                    "{params:?}: {outcome:?}"
+                );
+            }
         }
     }
 
