@@ -1582,19 +1582,19 @@ impl BulkReceiver {
                 DeviceId(bytes)
             }
         };
-        let acked_count = read_ack_seq(self.storage.as_ref(), &transfer_id).await?;
-        let command = build_bulk_resume_command(&transfer_id, acked_count);
+        let requested_from = read_ack_seq(self.storage.as_ref(), &transfer_id).await?;
+        let command = build_bulk_resume_command(&transfer_id, requested_from);
         let outcome = manage_sender
             .send_manage_request(command, scope, token, timeout)
             .await?;
         if let ManageOutcome::Error(err) = outcome {
             return Ok(BulkResumeOutcome::Rejected { code: err.code });
         }
+        let lock = existing
+            .as_ref()
+            .map_or_else(|| Arc::new(AsyncMutex::new(())), |r| Arc::clone(&r.lock));
         {
             let mut regs = self.lock_registrations();
-            let lock = existing
-                .as_ref()
-                .map_or_else(|| Arc::new(AsyncMutex::new(())), |r| Arc::clone(&r.lock));
             let on_complete = existing.and_then(|r| r.on_complete);
             regs.insert(
                 id_hex,
@@ -1602,10 +1602,13 @@ impl BulkReceiver {
                     opener_device,
                     connection: connection.clone(),
                     on_complete,
-                    lock,
+                    lock: Arc::clone(&lock),
                 },
             );
         }
+        // Read again, now that no frame of the earlier connection can add to it: one still being handled holds this lock, and any after it finds the transfer on the new connection. Frames of the earlier connection may have been handled while the sender was answering, and the sender streams from the count this ack gives, so an older count would have it send chunks that are ignored unanswered.
+        let _guard = lock.lock().await;
+        let acked_count = read_ack_seq(self.storage.as_ref(), &transfer_id).await?;
         let window = read_uint(self.storage.as_ref(), &bulk_window_key(&transfer_id))
             .await?
             .unwrap_or(0);
@@ -2095,6 +2098,91 @@ mod tests {
             }
             Ok(outcome)
         }
+    }
+
+    /// Agrees to a resume, but only after the frames still queued from the connection that was cut have been handled.
+    struct LateFrames {
+        receiver: BulkReceiver,
+        old_connection: BulkConnection,
+        frames: Vec<Frame>,
+    }
+
+    #[async_trait::async_trait]
+    impl ManageRequestSender for LateFrames {
+        async fn send_manage_request(
+            &self,
+            _command: ManageCommand,
+            _scope: CapabilityScope,
+            _token: Option<CoseSign1>,
+            _timeout: Option<Duration>,
+        ) -> Result<ManageOutcome, CoreError> {
+            for frame in &self.frames {
+                self.receiver.on_frame(&self.old_connection, frame).await?;
+            }
+            Ok(ManageOutcome::Ok(ManageOk::default()))
+        }
+    }
+
+    /// A sender streams from the count the resume's ack gives, and the receiver ignores any chunk that is not the next one, without an ack. An ack below what is held would so make it send chunks nobody answers, and a window's worth of those stops the transfer.
+    #[tokio::test]
+    async fn a_resume_acknowledges_chunks_that_arrived_while_it_was_being_agreed() {
+        let storage: Arc<dyn KeyValueStorage> = Arc::new(MemoryStorage::new());
+        let receiver = BulkReceiver::new(Arc::clone(&storage));
+        let transfer_id = tid(0x71);
+        let opener = DeviceId([0x01; 32]);
+        let (_old_peer, old, _, _) = InMemConnection::pair(None, None);
+        let old = BulkConnection::new(old);
+        let opened = receiver
+            .handle_open(
+                opener,
+                &old,
+                &build_bulk_open_command(&transfer_id, BulkOpenParams::default()),
+                |offer| {
+                    offer.decide(BulkOfferDecision::Accept {
+                        window: DEFAULT_WINDOW,
+                        on_complete: None,
+                    });
+                },
+            )
+            .await
+            .expect("open");
+        assert!(matches!(opened, ManageOutcome::Ok(_)));
+
+        let frames = (0..3)
+            .map(|seq| {
+                Frame::BulkData(BulkDataFrame {
+                    transfer_id: transfer_id.to_vec(),
+                    seq,
+                    bytes: vec![0x5a; 8],
+                })
+            })
+            .collect();
+        let (mut new_peer, new, _, _) = InMemConnection::pair(None, None);
+        let resumed = receiver
+            .request_resume(
+                &BulkConnection::new(new),
+                &LateFrames {
+                    receiver: receiver.clone(),
+                    old_connection: old,
+                    frames,
+                },
+                transfer_id,
+                test_scope(),
+                None,
+                None,
+            )
+            .await
+            .expect("resume");
+        assert_eq!(resumed, BulkResumeOutcome::Ok);
+
+        let mut acks = Arc::get_mut(&mut new_peer)
+            .expect("sole owner")
+            .receive()
+            .expect("receive");
+        let Some(Frame::BulkAck(ack)) = next_frame(&mut acks).await else {
+            panic!("the resume sent no ack");
+        };
+        assert_eq!(ack.ack_seq, 3);
     }
 
     struct FailingStorage {
