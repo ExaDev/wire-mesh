@@ -1334,6 +1334,7 @@ impl RelayHub {
             self.state_changed(&other);
         }
 
+        let announced: Vec<DeviceId> = accepted.iter().map(|advert| advert.device).collect();
         let forwarded = gossip_frames(accepted, MAX_DIRECTORY_DEVICES);
         for target in forward_targets {
             for frame in &forwarded {
@@ -1343,6 +1344,9 @@ impl RelayHub {
         // No more in a frame than a session's directory holds, or a hub reads of its uplink's.
         for frame in gossip_frames(catch_up, MAX_DIRECTORY_DEVICES) {
             let _ = conn.send(frame).await;
+        }
+        if let Some(mailbox) = &self.options.mailbox {
+            mailbox.heard_from(&announced, now_ms).await?;
         }
         Ok(())
     }
@@ -2801,6 +2805,43 @@ mod tests {
             *sent.0.lock().expect("frames"),
             [entries(&device, 0, b"kept")]
         );
+    }
+
+    #[tokio::test]
+    async fn a_device_that_only_announces_itself_keeps_its_log() {
+        const IDLE_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+        for announces in [false, true] {
+            let clock = Arc::new(Stopped::default());
+            let mailbox = HubMailbox::new(
+                Arc::new(MemoryStorage::new()),
+                MailboxLimits {
+                    max_logs: 1,
+                    idle_ms: IDLE_MS,
+                    ..MailboxLimits::default()
+                },
+            );
+            let identity = Arc::new(NodeIdentity::generate_ed25519());
+            let mut options = RelayHubOptions::new(identity, clock.clone());
+            options.mailbox = Some(mailbox.clone());
+            let hub = RelayHub::new(options);
+            let [first, second] = [(); 2].map(|()| NodeIdentity::generate_ed25519());
+            let [a, b] = [(); 2].map(|()| hub.register_connection(Arc::new(Recorded::default())));
+            gossip(&hub, &a, vec![make_advert(&first, 10, None).await]).await;
+            hub.on_frame(&a, &entries(&first, 0, b"kept"))
+                .await
+                .expect("entries");
+            if announces {
+                clock.0.store(IDLE_MS - 1, Ordering::SeqCst);
+                gossip(&hub, &a, vec![make_advert(&first, 11, None).await]).await;
+            }
+            clock.0.store(IDLE_MS, Ordering::SeqCst);
+            gossip(&hub, &b, vec![make_advert(&second, 10, None).await]).await;
+            hub.on_frame(&b, &entries(&second, 0, b"new"))
+                .await
+                .expect("entries");
+            let kept = mailbox.holds_log_of(first.device_id()).await;
+            assert_eq!(kept, Ok(announces));
+        }
     }
 
     #[tokio::test]

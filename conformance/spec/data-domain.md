@@ -29,4 +29,4 @@ data-reset-frame = { type: "data-reset", peer: device-id }
 
 Any other receiver ignores the frame. A replica elsewhere keeps what it holds, so an application that lets others replicate its log from a hub tells them itself when it has started over.
 
-A hub that bounds how many logs it holds MAY remove one to make room for another when its device has not been heard from for a long time. It MUST NOT do so to a device that has proven itself. A device whose log was removed learns it as it would of any replica that is behind, from the `data-request` that answers its `data-have`.
+A hub that bounds how many logs it holds MAY remove one to make room for another when its device has not been heard from for a long time, neither by an advert nor about its log. It MUST NOT do so to a device that has proven itself. A device whose log was removed learns it as it would of any replica that is behind, from the `data-request` that answers its `data-have`.
