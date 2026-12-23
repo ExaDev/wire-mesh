@@ -217,3 +217,24 @@ async fn a_node_calls_only_the_holder_of_the_key_it_registered() {
     assert_eq!(other.served.count(), 0);
     assert!(client.node.authenticated_peers().await.is_empty());
 }
+
+#[tokio::test]
+async fn a_node_reports_that_it_has_stopped_listening() {
+    let shut = node(1).await;
+    let mut stopped = shut.node.stopped();
+    let brief = Duration::from_millis(50);
+    assert!(tokio::time::timeout(brief, &mut stopped).await.is_err());
+    shut.node.shutdown();
+    let reason = tokio::time::timeout(FINISH, stopped).await.expect("told");
+    assert!(reason.to_string().contains("shut down"));
+}
+
+/// A shutdown that arrives before the accept loop first runs still ends it.
+#[tokio::test]
+async fn a_node_shut_down_at_once_stops_listening() {
+    let shut = node(1).await;
+    shut.node.shutdown();
+    tokio::time::timeout(FINISH, shut.node.stopped())
+        .await
+        .expect("told");
+}

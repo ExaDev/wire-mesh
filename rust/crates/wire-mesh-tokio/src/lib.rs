@@ -31,9 +31,11 @@ use lane::Lane;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
+use wire_mesh_core::adapters::listener::{accept_until_fatal, ListenerStatus};
 use wire_mesh_core::adapters::{
     AuthenticatedAcceptor, AuthenticatedStream, SystemClock, TlsIdentity, TlsTransport,
 };
+use wire_mesh_core::ports::Stopped;
 use wire_mesh_core::ports::{Clock, CoreError};
 use wire_mesh_domains::{DomainEnvelope, DomainMux};
 use wire_mesh_kernel::frame::{
@@ -233,6 +235,7 @@ pub struct TokioMeshTransport {
     inbound_psk_oob: OobPskQueue,
     udp_socket: Arc<AsyncMutex<Option<Arc<UdpSocket>>>>,
     notify: Arc<Notify>,
+    listening: ListenerStatus,
 }
 
 impl TokioMeshTransport {
@@ -258,6 +261,7 @@ impl TokioMeshTransport {
             inbound_psk_oob: Arc::new(StdMutex::new(VecDeque::new())),
             udp_socket: Arc::new(AsyncMutex::new(None)),
             notify: Arc::new(Notify::new()),
+            listening: ListenerStatus::default(),
         })
     }
 
@@ -299,16 +303,26 @@ impl TokioMeshTransport {
             .local_addr()
             .map_err(|e| FabricError::Transport(format!("local_addr: {e}")))?;
         let me = self.clone();
-        tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
-                let handler = me.clone();
-                let acceptor = acceptor.clone();
-                tokio::spawn(async move {
-                    let _ = handler.serve_inbound_connection(acceptor, socket).await;
-                });
-            }
+        self.listening.spawn(async move {
+            accept_until_fatal(
+                "kernel tcp",
+                || listener.accept(),
+                move |(socket, _)| {
+                    let handler = me.clone();
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let _ = handler.serve_inbound_connection(acceptor, socket).await;
+                    });
+                },
+            )
+            .await
         });
         Ok(local_addr)
+    }
+
+    /// Resolves with the reason once any listener [`Self::bind_and_serve`] started has stopped, and never while all are accepting.
+    pub fn stopped(&self) -> Stopped {
+        self.listening.stopped()
     }
 
     /// Serves one connection until it ends or its peer sends a frame it may not. Everything on it is attributed to the peer the handshake authenticated.

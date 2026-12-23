@@ -21,8 +21,10 @@ use minicbor::{Decode, Encode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
+use wire_mesh_core::adapters::listener::{accept_until_fatal, ListenerStatus};
 use wire_mesh_core::adapters::node_identity::derive_device_id_from_public_key;
 use wire_mesh_core::adapters::{AuthenticatedStream, TlsIdentity, TlsTransport};
+use wire_mesh_core::ports::{CoreError, Stopped};
 use wire_mesh_wire::identity::DeviceId;
 
 use crate::core_error;
@@ -446,6 +448,11 @@ enum Origin {
     LocalSocket,
 }
 
+/// Why a listener ended when its owner asked it to.
+fn shut_down() -> CoreError {
+    CoreError::Transport("the rpc node was shut down".to_owned())
+}
+
 /// Live authenticated multi-daemon cluster RPC node serving TCP + Unix `fabricd.sock`.
 #[derive(Clone)]
 pub struct ClusterRpcNode {
@@ -463,6 +470,7 @@ pub struct ClusterRpcNode {
     tcp_addr: SocketAddr,
     unix_sock_path: Option<PathBuf>,
     shutdown_notify: Arc<Notify>,
+    listening: ListenerStatus,
 }
 
 impl std::fmt::Debug for ClusterRpcNode {
@@ -532,25 +540,26 @@ impl ClusterRpcNode {
             tcp_addr,
             unix_sock_path,
             shutdown_notify: Arc::new(Notify::new()),
+            listening: ListenerStatus::default(),
         };
 
         // Spawn TCP accept loop.
         let tcp_node = node.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    () = tcp_node.shutdown_notify.notified() => break,
-                    res = tcp_listener.accept() => {
-                        let Ok((stream, _)) = res else { break; };
-                        let handler_node = tcp_node.clone();
-                        let acceptor = acceptor.clone();
-                        tokio::spawn(async move {
-                            let Ok(stream) = acceptor.accept(stream).await else { return; };
-                            let origin = Origin::Peer(stream.peer_device_id());
-                            let _ = handler_node.serve_stream(stream, origin).await;
-                        });
-                    }
-                }
+        let shutdown = Arc::clone(&tcp_node.shutdown_notify).notified_owned();
+        node.listening.spawn(async move {
+            tokio::select! {
+                () = shutdown => shut_down(),
+                reason = accept_until_fatal("rpc tcp", || tcp_listener.accept(), move |(stream, _)| {
+                    let handler_node = tcp_node.clone();
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(stream) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        let origin = Origin::Peer(stream.peer_device_id());
+                        let _ = handler_node.serve_stream(stream, origin).await;
+                    });
+                }) => reason,
             }
         });
 
@@ -558,23 +567,26 @@ impl ClusterRpcNode {
         #[cfg(unix)]
         if let Some(ul) = unix_listener {
             let unix_node = node.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        () = unix_node.shutdown_notify.notified() => break,
-                        res = ul.accept() => {
-                            let Ok((stream, _)) = res else { break; };
-                            let handler_node = unix_node.clone();
-                            tokio::spawn(async move {
-                                let _ = handler_node.serve_stream(stream, Origin::LocalSocket).await;
-                            });
-                        }
-                    }
+            let shutdown = Arc::clone(&unix_node.shutdown_notify).notified_owned();
+            node.listening.spawn(async move {
+                tokio::select! {
+                    () = shutdown => shut_down(),
+                    reason = accept_until_fatal("rpc unix", || ul.accept(), move |(stream, _)| {
+                        let handler_node = unix_node.clone();
+                        tokio::spawn(async move {
+                            let _ = handler_node.serve_stream(stream, Origin::LocalSocket).await;
+                        });
+                    }) => reason,
                 }
             });
         }
 
         Ok(node)
+    }
+
+    /// Resolves with the reason once either listener has stopped, [`Self::shutdown`] included, and never while both are accepting.
+    pub fn stopped(&self) -> Stopped {
+        self.listening.stopped()
     }
 
     pub fn local_host_id(&self) -> HostId {
