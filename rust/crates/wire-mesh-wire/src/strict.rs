@@ -28,7 +28,7 @@ pub(crate) fn cde_order(a: &[u8], b: &[u8]) -> Ordering {
 }
 
 /// The minimal CBOR head width for an unsigned argument.
-fn minimal_uint_head_len(v: u64) -> usize {
+pub(crate) fn minimal_uint_head_len(v: u64) -> usize {
     match v {
         0..=23 => 1,
         24..=0xFF => 2,
