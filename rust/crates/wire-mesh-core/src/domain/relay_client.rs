@@ -1,17 +1,19 @@
 //! The session side of a relay: the pairings a connection holds with a hub, the end-to-end secure channels that ride them ([`RelayChannels`]), and what a frame from the hub means. The hub forwards `relay-data` payloads between paired devices as an opaque byte pipe and never holds a key: what rides a payload is only a secure channel's hello or sealed data (`conformance/spec/secure-channel.md`), so a hub sees ciphertext and can alter or drop a frame but not read or forge one.
 //!
-//! The rules are those of the relay half of the TypeScript `createMeshSession`: a `relay-connect` is sent once per target (it has no acknowledgement, and the hub gives no notice when a pairing is lost, so a pairing is forgotten when a request through it times out), `relay-inbound` is how the target role learns who dialled it, a `relay-data` payload that is neither a hello nor sealed data is dropped, and only a manage-request, manage-response or core/data frame that opened under a channel is acted on, always as coming from the device that channel authenticated, never from the `from-device` the hub stamped.
+//! The rules are those of the relay half of the TypeScript `createMeshSession`: a `relay-connect` is sent once per target (it has no acknowledgement, and the hub gives no notice when a pairing is lost, so a pairing is forgotten when a request through it times out), `relay-inbound` is how the target role learns who dialled it, a `relay-data` payload that is neither a hello nor sealed data is dropped, and only a frame [`is_sealable`] allows that opened under a channel is acted on, always as coming from the device that channel authenticated, never from the `from-device` the hub stamped.
 //!
 //! The connection to the hub is behind [`HubLink`], so the module has no transport. The pairings it holds are bounded ([`MAX_OWN_PAIRINGS`] and [`MAX_INBOUND_PAIRINGS`]), since a hub is not trusted to bound them.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use tokio::sync::Mutex as AsyncMutex;
 use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::transport::{RelayConnectFrame, RelayDataFrame};
 use wire_mesh_wire::{decode_frame, encode_frame, Frame};
 
 use crate::domain::relay_channels::{RelayChannels, RelayError, SealPurpose};
+use crate::domain::secure_channel::is_sealable;
 use crate::ports::CoreError;
 
 /// The connection to the hub, as far as the relay needs it: sending one frame.
@@ -44,7 +46,7 @@ impl std::error::Error for RelaySendError {}
 /// What a frame from the hub yielded for the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayEvent {
-    /// A frame that opened under a peer's secure channel and may be acted on: a manage-request, a manage-response or a core/data frame.
+    /// A frame that opened under a peer's secure channel and may be acted on, as [`is_sealable`] says.
     Frame {
         /// The device the channel authenticated. The `from-device` the hub stamped only chose which channel to try.
         from: DeviceId,
@@ -145,26 +147,13 @@ impl Pairings {
     }
 }
 
-/// Whether a frame may be acted on after it opened under a channel: only what obligation 5 of the spec lets travel in one, plus resumable `core/bulk` payload and ack frames.
-fn is_actionable(frame: &Frame) -> bool {
-    matches!(
-        frame,
-        Frame::ManageRequest(_)
-            | Frame::ManageResponse(_)
-            | Frame::DataHave(_)
-            | Frame::DataRequest(_)
-            | Frame::DataEntries(_)
-            | Frame::BulkData(_)
-            | Frame::BulkAck(_)
-            | Frame::BulkEnd(_)
-    )
-}
-
 /// The relay half of a session over one hub connection.
 pub struct RelayClient {
     link: Arc<dyn HubLink>,
     channels: Arc<RelayChannels>,
     pairings: Mutex<Pairings>,
+    /// Held for a peer from sealing a frame until the hub connection has it, so the frames reach that peer in the order of their counters: it refuses one that arrives after a later one. Holds an entry only for a peer being sent to.
+    sending: Mutex<HashMap<DeviceId, Arc<AsyncMutex<()>>>>,
 }
 
 impl RelayClient {
@@ -175,7 +164,15 @@ impl RelayClient {
             link,
             channels,
             pairings: Mutex::new(Pairings::default()),
+            sending: Mutex::default(),
         }
+    }
+
+    fn turn_to_send(&self, target: DeviceId) -> Arc<AsyncMutex<()>> {
+        // The map is complete at every point, so a panic elsewhere has not torn it.
+        let mut sending = self.sending.lock().unwrap_or_else(|e| e.into_inner());
+        sending.retain(|_, turn| Arc::strong_count(turn) > 1);
+        Arc::clone(sending.entry(target).or_default())
     }
 
     fn pairings(&self) -> MutexGuard<'_, Pairings> {
@@ -224,6 +221,8 @@ impl RelayClient {
 
     /// Seals `frame` for `target` on its secure channel and sends every sealed copy to the hub as `relay-data` addressed to `target`. A request pairs first when there is no pairing and marks the target chosen; a reply answers a frame the target sent, so it pairs nothing (a device that sent a frame through the hub is paired already, and one that is not has no pairing for the hub to deliver on).
     ///
+    /// Frames for one target are sent one at a time, so a call waits while an earlier one waits for that target's channel. Whatever feeds [`RelayClient::on_frame`] completes that channel, so it must not wait for a call to this.
+    ///
     /// # Errors
     ///
     /// [`RelaySendError`] when the pairing could not be made, the channel refuses the frame, or the hub connection refuses a copy.
@@ -238,6 +237,8 @@ impl RelayClient {
                 .await
                 .map_err(RelaySendError::Link)?;
         }
+        let turn = self.turn_to_send(target);
+        let _held = turn.lock().await;
         let sealed = self
             .channels
             .seal(target, frame, purpose)
@@ -289,7 +290,7 @@ impl RelayClient {
                 Vec::new()
             }
             Frame::SecureData(sealed) => match self.channels.open(&sealed, data.from_device) {
-                Some(opened) if is_actionable(&opened.frame) => vec![RelayEvent::Frame {
+                Some(opened) if is_sealable(&opened.frame) => vec![RelayEvent::Frame {
                     from: opened.from,
                     to_device: data.to_device,
                     frame: opened.frame,
@@ -349,7 +350,17 @@ mod tests {
     use crate::domain::relay_channels::RelayOptions;
     use crate::ports::{Clock, Identity};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use wire_mesh_wire::data::DataHaveFrame;
+    use wire_mesh_wire::bulk::{BulkAckFrame, BulkDataFrame, BulkEndFrame};
+    use wire_mesh_wire::data::{DataEntriesFrame, DataHaveFrame, DataRequestFrame};
+    use wire_mesh_wire::exec::ExecList;
+    use wire_mesh_wire::management::{
+        ManageCommand, ManageError, ManageOutcome, ManageParams, ManageRequestFrame,
+        ManageResponseFrame,
+    };
+    use wire_mesh_wire::streaming::{
+        StreamAckFrame, StreamDataFrame, StreamEndFrame, StreamSession,
+    };
+    use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
     use wire_mesh_wire::transport::{PingFrame, RelayInboundFrame};
 
     struct ManualClock(AtomicU64);
@@ -411,6 +422,71 @@ mod tests {
             peer: DeviceId([7; 32]),
             head_seq,
         })
+    }
+
+    /// One frame of each kind a channel may carry.
+    fn sealable() -> Vec<Frame> {
+        let peer = DeviceId([7; 32]);
+        let session = StreamSession(1);
+        let transfer_id = vec![3; 16];
+        vec![
+            Frame::ManageRequest(Box::new(ManageRequestFrame {
+                request_id: 1,
+                command: ManageCommand {
+                    verb: CapabilityVerb("test:sealed".to_owned()),
+                    params: ManageParams::ExecList(ExecList),
+                },
+                scope: CapabilityScope {
+                    kind: "node".to_owned(),
+                    path: None,
+                },
+                token: None,
+            })),
+            Frame::ManageResponse(ManageResponseFrame {
+                request_id: 1,
+                outcome: ManageOutcome::Error(ManageError {
+                    code: "refused".to_owned(),
+                    message: None,
+                }),
+            }),
+            have(1),
+            Frame::DataRequest(DataRequestFrame { peer, from_seq: 0 }),
+            Frame::DataEntries(DataEntriesFrame {
+                peer,
+                from_seq: 0,
+                entries: vec![vec![1]],
+            }),
+            Frame::BulkData(BulkDataFrame {
+                transfer_id: transfer_id.clone(),
+                seq: 0,
+                bytes: vec![1],
+            }),
+            Frame::BulkAck(BulkAckFrame {
+                transfer_id: transfer_id.clone(),
+                ack_seq: 0,
+                window: 1,
+            }),
+            Frame::BulkEnd(BulkEndFrame {
+                transfer_id,
+                digest: vec![5; 32],
+            }),
+            Frame::StreamData(StreamDataFrame {
+                session,
+                seq: 1,
+                channel: "out".to_owned(),
+                bytes: vec![1],
+            }),
+            Frame::StreamAck(StreamAckFrame {
+                session,
+                ack_seq: 0,
+                window: 1,
+            }),
+            Frame::StreamEnd(StreamEndFrame {
+                session,
+                exit_code: Some(0),
+                exit_signal: None,
+            }),
+        ]
     }
 
     async fn settle() {
@@ -535,10 +611,10 @@ mod tests {
     async fn frames_sent_at_once_to_one_peer_all_open_there() {
         let clock = Arc::new(ManualClock(AtomicU64::new(0)));
         let (a, b) = (node(&clock), node(&clock));
-        let send = |n| {
+        let send = |frame: Frame| {
             let client = a.client.clone();
             let to = b.id;
-            tokio::spawn(async move { client.send_to(to, &have(n), SealPurpose::Request).await })
+            tokio::spawn(async move { client.send_to(to, &frame, SealPurpose::Request).await })
         };
         // Carries everything each side has sent to the other, and returns what b may act on.
         let exchange = || async {
@@ -555,12 +631,15 @@ mod tests {
             }
             opened
         };
-        let first = send(0);
+        let first = send(have(0));
         assert_eq!(exchange().await.len(), 1);
         first.await.expect("task").expect("sent");
 
+        // The first is held up on its way out, and a frame of a kind a channel may not carry takes a counter among them.
         a.wire.1.store(true, Ordering::SeqCst);
-        let sends: Vec<_> = (1..=5).map(send).collect();
+        let mut frames = sealable();
+        frames.insert(3, Frame::Ping(PingFrame));
+        let sends: Vec<_> = frames.into_iter().map(send).collect();
         let opened: Vec<Frame> = exchange()
             .await
             .into_iter()
@@ -569,7 +648,7 @@ mod tests {
         for sent in sends {
             sent.await.expect("task").expect("sent");
         }
-        assert_eq!(opened, (1..=5).map(have).collect::<Vec<_>>());
+        assert_eq!(opened, sealable());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -577,13 +656,7 @@ mod tests {
         let clock = Arc::new(ManualClock(AtomicU64::new(0)));
         let b = node(&clock);
         let intruder = DeviceId([9; 32]);
-        for plaintext in [
-            Frame::DataHave(DataHaveFrame {
-                peer: DeviceId([7; 32]),
-                head_seq: 1,
-            }),
-            Frame::Ping(PingFrame),
-        ] {
+        for plaintext in sealable().into_iter().chain([Frame::Ping(PingFrame)]) {
             let events = b
                 .client
                 .on_frame(&Frame::RelayData(RelayDataFrame {

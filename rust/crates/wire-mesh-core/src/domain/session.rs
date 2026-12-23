@@ -449,20 +449,45 @@ impl StreamRoute for ConnectionLink {
     }
 }
 
-/// The way back to a peer reached through a relay pairing that sent this side a request.
-struct RelayedReplies {
+/// The way to a peer reached through a relay pairing: a reply on a stream that peer asked for, a request on one this side did.
+struct RelayedRoute {
     relay: Arc<RelayClient>,
     peer: DeviceId,
+    purpose: SealPurpose,
 }
 
 #[async_trait::async_trait]
-impl StreamRoute for RelayedReplies {
+impl StreamRoute for RelayedRoute {
     async fn send(&self, frame: Frame) -> Result<(), CoreError> {
         self.relay
-            .send_to(self.peer, &frame, SealPurpose::Reply)
+            .send_to(self.peer, &frame, self.purpose)
             .await
             .map_err(|error| CoreError::Transport(error.to_string()))
     }
+}
+
+/// How many refusals of requests beyond the concurrency limit may be on their way at once. Past it a refused request gets no answer, so a peer that floods requests without reading cannot pile up tasks.
+const MAX_PENDING_REFUSALS: usize = 64;
+
+/// Tells a peer that its request is one too many, on a task of its own: the dispatch loop is what completes a relayed peer's channel and reads the connection, so it must not wait for either.
+fn refuse_overload<F>(refusals: &Arc<Semaphore>, request_id: u64, send: impl FnOnce(Frame) -> F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let Ok(permit) = Arc::clone(refusals).try_acquire_owned() else {
+        return;
+    };
+    let sending = send(Frame::ManageResponse(ManageResponseFrame {
+        request_id,
+        outcome: ManageOutcome::Error(ManageError {
+            code: "overloaded".to_owned(),
+            message: Some("too many concurrent manage requests".to_owned()),
+        }),
+    }));
+    tokio::spawn(async move {
+        let _permit = permit;
+        sending.await;
+    });
 }
 
 /// The params verb of the core/version domain's version-get command.
@@ -562,6 +587,7 @@ async fn run_dispatch_loop(
     streams: Arc<StreamTable>,
 ) {
     let direct: Arc<dyn StreamRoute> = Arc::new(ConnectionLink(Arc::clone(&connection)));
+    let refusals = Arc::new(Semaphore::new(MAX_PENDING_REFUSALS));
     let mut handshake_settled = false;
     while let Some(frame) = next_frame(&mut inbound).await {
         match frame {
@@ -597,14 +623,10 @@ async fn run_dispatch_loop(
                     token,
                 } = *request;
                 let Ok(permit) = Arc::clone(&request_semaphore).try_acquire_owned() else {
-                    let response = Frame::ManageResponse(ManageResponseFrame {
-                        request_id,
-                        outcome: ManageOutcome::Error(ManageError {
-                            code: "overloaded".to_owned(),
-                            message: Some("too many concurrent manage requests".to_owned()),
-                        }),
+                    let connection = Arc::clone(&connection);
+                    refuse_overload(&refusals, request_id, |refusal| async move {
+                        let _ = send_frame(&connection, refusal).await;
                     });
-                    let _ = send_frame(&connection, response).await;
                     continue;
                 };
                 let registry = Arc::clone(&registry);
@@ -752,25 +774,20 @@ async fn run_dispatch_loop(
                             } = *request;
                             let Ok(permit) = Arc::clone(&request_semaphore).try_acquire_owned()
                             else {
-                                let response = Frame::ManageResponse(ManageResponseFrame {
-                                    request_id,
-                                    outcome: ManageOutcome::Error(ManageError {
-                                        code: "overloaded".to_owned(),
-                                        message: Some(
-                                            "too many concurrent manage requests".to_owned(),
-                                        ),
-                                    }),
+                                let relay = Arc::clone(relay);
+                                refuse_overload(&refusals, request_id, |refusal| async move {
+                                    let _ = relay.send_to(from, &refusal, SealPurpose::Reply).await;
                                 });
-                                let _ = relay.send_to(from, &response, SealPurpose::Reply).await;
                                 continue;
                             };
                             let registry = Arc::clone(&registry);
                             let relay_for_task = Arc::clone(relay);
                             let hub_address = hub_address.clone();
                             let gossip = gossip.clone();
-                            let route = Arc::new(RelayedReplies {
+                            let route = Arc::new(RelayedRoute {
                                 relay: Arc::clone(relay),
                                 peer: from,
+                                purpose: SealPurpose::Reply,
                             });
                             let host = StreamHost::new(Arc::clone(&streams), Some(from), route);
                             tokio::spawn(async move {
@@ -841,6 +858,9 @@ async fn run_dispatch_loop(
                                 to_device,
                                 frame: BulkFrame::End(f),
                             });
+                        }
+                        Frame::StreamData(_) | Frame::StreamAck(_) | Frame::StreamEnd(_) => {
+                            streams.on_frame(Some(from), frame);
                         }
                         _ => {}
                     }
@@ -1148,8 +1168,51 @@ impl Session {
         timeout: Option<Duration>,
         window: u64,
     ) -> Result<(ManageOk, ByteStream), OpenStreamError> {
+        let route = Arc::new(ConnectionLink(Arc::clone(&self.connection)));
+        self.open_on(None, route, command, scope, token, timeout, window)
+            .await
+    }
+
+    /// [`Session::open_stream`] to `target`, a device reached through a relay pairing: the stream's frames are sealed on `target`'s secure channel, and only frames that open under it act on the stream. A stream with `target` is also cut off when a request to it times out, since that forgets the channel.
+    ///
+    /// # Errors
+    ///
+    /// As [`Session::open_stream`] and [`Session::send_manage_request_via`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_stream_via(
+        &self,
+        target: DeviceId,
+        command: ManageCommand,
+        scope: CapabilityScope,
+        token: Option<CoseSign1>,
+        timeout: Option<Duration>,
+        window: u64,
+    ) -> Result<(ManageOk, ByteStream), OpenStreamError> {
+        let relay = self.relay.as_ref().ok_or_else(|| {
+            OpenStreamError::Request(CoreError::Transport("this session has no relay".to_owned()))
+        })?;
+        let route = Arc::new(RelayedRoute {
+            relay: Arc::clone(relay),
+            peer: target,
+            purpose: SealPurpose::Request,
+        });
+        self.open_on(Some(target), route, command, scope, token, timeout, window)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_on(
+        &self,
+        target: Option<DeviceId>,
+        route: Arc<dyn StreamRoute>,
+        command: ManageCommand,
+        scope: CapabilityScope,
+        token: Option<CoseSign1>,
+        timeout: Option<Duration>,
+        window: u64,
+    ) -> Result<(ManageOk, ByteStream), OpenStreamError> {
         let answer = self
-            .send_manage_request(command, scope, token, timeout)
+            .request(target, command, scope, token, timeout)
             .await
             .map_err(OpenStreamError::Request)?;
         let ok = match answer {
@@ -1159,10 +1222,9 @@ impl Session {
         let Some(CborValue::UInt(session)) = ok.extra.get(&"session".to_owned()) else {
             return Err(OpenStreamError::NoSession);
         };
-        let route = Arc::new(ConnectionLink(Arc::clone(&self.connection)));
         let stream = self
             .streams
-            .attach(None, StreamSession(*session), route, window)
+            .attach(target, StreamSession(*session), route, window)
             .map_err(OpenStreamError::Stream)?;
         Ok((ok, stream))
     }
@@ -1238,6 +1300,8 @@ impl Session {
                     drop(map);
                     if let (Some(target), Some(relay)) = (target, relay) {
                         relay.forget(&target);
+                        self.streams
+                            .cut_off(target, "a request to the peer timed out");
                     }
                     return Ok(ManageOutcome::Error(ManageError {
                         code: "timeout".to_owned(),
