@@ -1,0 +1,36 @@
+[package]
+name = "wire-mesh-hub-worker"
+description = "The hosted relay hub as a Cloudflare Worker: wire-mesh-core's RelayHub and HubMailbox over the hibernating WebSockets and storage of one Durable Object"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+
+[lib]
+# cdylib is what worker-build turns into the Worker's WebAssembly module; rlib lets the ordinary workspace build, lint and test cover the crate on a native target.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wire-mesh-wire = { path = "../wire-mesh-wire" }
+wire-mesh-core = { path = "../wire-mesh-core", default-features = false }
+async-trait = { workspace = true }
+futures-core = { workspace = true }
+serde = { workspace = true }
+serde_bytes = { version = "0.11", default-features = false, features = ["alloc"] }
+tokio = { version = "1", default-features = false, features = ["sync"] }
+# Later releases need a newer compiler than this workspace's rust-version. worker-build is installed at the same version (see the justfile).
+worker = { version = "=0.8.6", default-features = false }
+# Named only by the code the worker crate's durable_object macro expands to.
+wasm-bindgen = { version = "0.2", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints.rust]
+# The worker crate's macros expand to the unsafe glue of the WebAssembly boundary. No hand-written code here needs it.
+unsafe_code = "allow"
+
+[lints.clippy]
+dbg_macro = "deny"
