@@ -77,6 +77,21 @@ pub enum MailboxRefusalReason {
     Gap,
 }
 
+impl MailboxRefusalReason {
+    /// The name the refusal is logged under.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MailboxRefusalReason::NotTheOwner => "not-the-owner",
+            MailboxRefusalReason::UnregisteredSender => "unregistered-sender",
+            MailboxRefusalReason::LogLimit => "log-limit",
+            MailboxRefusalReason::SizeLimit => "size-limit",
+            MailboxRefusalReason::EntryLimit => "entry-limit",
+            MailboxRefusalReason::Gap => "gap",
+        }
+    }
+}
+
 /// Whether `frame` is one of the `core/data` frames a mailbox handles.
 #[must_use]
 pub fn is_data_frame(frame: &Frame) -> bool {
