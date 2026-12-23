@@ -1,6 +1,6 @@
 [package]
 name = "wire-mesh-conformance"
-description = "The conformance-check binary: proves the Rust codec round-trips every frozen vector in conformance/*.v1.json byte-exactly"
+description = "The conformance-check binary: proves the specification in conformance/spec parses and describes every frozen vector in conformance/*.v1.json, and that the Rust codec round-trips each byte-exactly"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,9 @@ wire-mesh-wire = { path = "../wire-mesh-wire" }
 # Without "net": this binary checks vectors, and needs only the crypto behind the Identity port to reach a peer-advert verdict, never a socket.
 wire-mesh-core = { path = "../wire-mesh-core", default-features = false, features = ["conformance", "fs"] }
 serde_json = { workspace = true }
+# Parses the specification's grammar and matches the vectors against it. "ciborium" is the CBOR value type it matches.
+cddl-cat = { version = "0.7.1", default-features = false, features = ["ciborium"] }
+ciborium = { version = "0.2", default-features = false, features = ["std"] }
 # The scripted peer of the introspection cases implements the core crate's async `ManageRequestSender`.
 async-trait = { workspace = true }
 # The Identity port is async, since a real implementation may hand off to a hardware key or a WASM module, so checking an advert's verdict needs a runtime even though nothing here blocks on anything.

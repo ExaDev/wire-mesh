@@ -1,6 +1,4 @@
-//! `conformance-check` — the Rust gate over the frozen conformance
-//! vectors, mirroring `conformance/verify.unit.test.ts` and the TS core's
-//! conformance test in one binary.
+//! `conformance-check`: the gate over the specification and the frozen conformance vectors.
 //!
 //! Two independent loops per vector:
 //!
@@ -20,6 +18,8 @@
 //!    and encoded, pinning the JSON-to-wire convention itself, not just
 //!    the frozen bytes.
 //!
+//! A third check holds the vectors to the specification itself: `wire_hex` must match the rule of `conformance/spec/*.md` that describes it (see [`specification`]), so neither the vectors nor the codec can drift from the published grammar.
+//!
 //! `secure-channel.v1.json` additionally carries a `secure_channel` section of recomputed cryptography and verdicts, which [`secure_channel`] checks field by field against the real handshake, key schedule, sealing and opening.
 //!
 //! Every `conformance/*.v1.json` is accounted for: it is either checked by
@@ -36,8 +36,9 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
+use specification::Specification;
 use wire_mesh_core::adapters::NodeIdentity;
 use wire_mesh_core::domain::{verify_peer_advert, PeerAdvertVerdict};
 use wire_mesh_wire::tokens::{CoseSign1, TokenClaims};
@@ -57,6 +58,7 @@ mod obj;
 mod relay_scenarios;
 mod room_params;
 mod secure_channel;
+mod specification;
 
 /// The vector files this binary checks, each with the top-level keys it reads.
 const CONSUMED: [&str; 14] = [
@@ -212,6 +214,11 @@ async fn main() {
     for (file, issue) in NOT_YET_CONSUMED {
         println!("NOT CONSUMED  {file} (tracked in {issue})");
     }
+    let specification = Specification::load(&vector_dir.join("spec")).unwrap_or_else(|problem| {
+        eprintln!("conformance/spec: {problem}");
+        std::process::exit(1);
+    });
+    let mut covered = BTreeSet::new();
     // Any identity will do as a verifier: a peer-advert is self-certifying, so it is checked against the key it carries and this one's own key is never involved.
     let verifier = NodeIdentity::generate_ed25519();
     let mut total = 0usize;
@@ -236,7 +243,8 @@ async fn main() {
         for vector in vectors {
             total += 1;
             let name = vector.name.clone();
-            let outcome = check_vector(file, vector, &verifier).await;
+            let outcome = check_against_specification(&specification, file, &vector, &mut covered)
+                .and(check_vector(file, vector, &verifier).await);
             match outcome {
                 Ok(()) => {
                     passed += 1;
@@ -289,10 +297,14 @@ async fn main() {
         }
     }
 
+    for kind in specification.uncovered(&covered) {
+        failures.push(format!("no vector matches {kind}"));
+    }
+
     println!();
     println!("{passed}/{total} vectors passed");
     if !failures.is_empty() {
-        eprintln!("{} failing vector(s):", failures.len());
+        eprintln!("{} failure(s):", failures.len());
         for failure in &failures {
             eprintln!("  {failure}");
         }
@@ -395,6 +407,53 @@ fn validate_vector_file(parsed: &serde_json::Value, file: &str) -> Vec<Vector> {
             },
         })
         .collect()
+}
+
+/// Holds one vector to the grammar, recording in `covered` the frame kind it is an instance of.
+fn check_against_specification(
+    specification: &Specification,
+    file: &str,
+    vector: &Vector,
+    covered: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let wire = decode_hex(&vector.wire_hex)?;
+    if let Some(invalid) = &vector.invalid {
+        let control = decode_hex(&invalid.control_wire_hex)?;
+        specification
+            .check(&invalid.kind, &control)
+            .map_err(|e| format!("the valid control {e}"))?;
+        return match specification.check(&invalid.kind, &wire) {
+            Ok(()) => Err(format!(
+                "a value breaking {} matches {} in the specification",
+                invalid.pattern, invalid.kind
+            )),
+            Err(_) => Ok(()),
+        };
+    }
+    match file {
+        "adverts.v1.json" => specification.check("peer-advert", &wire),
+        "tokens.v1.json" | MINT_FILE => specification.check("cose-sign1", &wire),
+        // The grammar gives the ephemeral key's size, so it refuses exactly the hellos the codec refuses for it.
+        SECURE_CHANNEL_FILE
+            if matches!(
+                decode_frame(&wire),
+                Err(DecodeError::InvalidLength {
+                    field: "ephemeral-key",
+                    ..
+                })
+            ) =>
+        {
+            match specification.check("frame", &wire) {
+                Ok(()) => Err("a hello with a key of the wrong size matches frame".to_owned()),
+                Err(_) => Ok(()),
+            }
+        }
+        _ => {
+            let kind = specification.check_frame(&wire)?;
+            covered.insert(kind.to_owned());
+            Ok(())
+        }
+    }
 }
 
 async fn check_vector(file: &str, vector: Vector, verifier: &NodeIdentity) -> Result<(), String> {
