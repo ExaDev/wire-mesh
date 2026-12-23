@@ -345,8 +345,10 @@ async fn a_ticket_cannot_be_passed_on_or_exceed_its_grant() {
         other => panic!("not refused: {other:?}"),
     };
     let to = *third.device_id();
+    // The ticket's own expiry, since a later reading of the clock would outlive it and be refused for that instead.
+    let expires = given.decode_claims().expect("claims").expires;
     assert_eq!(
-        refused(mint_relay_ticket(&*guest, &SystemClock, &given, to, in_half_an_hour()).await),
+        refused(mint_relay_ticket(&*guest, &SystemClock, &given, to, expires).await),
         MintRefusal::DelegationExceedsParent
     );
     assert_eq!(
