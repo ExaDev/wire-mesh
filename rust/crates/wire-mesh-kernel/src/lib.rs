@@ -346,6 +346,9 @@ mod tests {
     #[test]
     fn nat_drop_1rtt_stream_resume_relay_residency_and_election() {
         let mut kernel = MeshKernel::new([1u8; 32], 5_000, vec![String::from("uk-lon")]);
+        for peer in [4u8, 9, 10] {
+            kernel.trust_peer([peer; 32]);
+        }
 
         // Residency allow enforcement on RELAY Offer.
         let ok_relay = kernel.handle_event(KernelEvent::FrameReceived {
@@ -399,16 +402,19 @@ mod tests {
             stream_id,
             seq: 1,
             payload: b"pkt1".to_vec(),
+            sent: true,
         });
         kernel.handle_event(KernelEvent::QueueOutboundData {
             stream_id,
             seq: 2,
             payload: b"pkt2".to_vec(),
+            sent: true,
         });
         kernel.handle_event(KernelEvent::QueueOutboundData {
             stream_id,
             seq: 3,
             payload: b"pkt3".to_vec(),
+            sent: true,
         });
         kernel.handle_event(KernelEvent::SimulateNatDrop { stream_id });
 

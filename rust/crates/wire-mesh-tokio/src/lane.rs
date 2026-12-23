@@ -1,28 +1,38 @@
 //! A connection this host dialled. A task of its own reads it from the moment it opens, so a close by the peer is seen when it happens and no answer is left unread for a later request to take.
 
 use std::collections::BTreeMap;
-use std::pin::Pin;
+use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use fabric_schema::identity::HostId;
-use fabric_traits::{FabricError, FabricResult, TransportEvent};
+use fabric_traits::{FabricError, FabricResult};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tokio::task::AbortHandle;
+use tokio::time::{timeout_at, Instant};
 use wire_mesh_core::adapters::AuthenticatedStream;
 use wire_mesh_kernel::frame::FramePayload;
 
 use crate::{read_kernel_frame, write_kernel_frame, Inbox};
 
+/// The longest [`Lane::settle`] waits, however steadily the peer sends.
+const SETTLE_LIMIT: Duration = Duration::from_secs(600);
+
 /// One connection shared by the task that reads it and the callers that write it, which each hold it only for the length of one poll.
 #[derive(Debug, Clone)]
-struct Shared(Arc<StdMutex<AuthenticatedStream>>);
+struct Shared {
+    stream: Arc<StdMutex<AuthenticatedStream>>,
+    /// How many bytes have been read from it.
+    received: Arc<AtomicU64>,
+}
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, AuthenticatedStream> {
         // A panic inside a poll leaves no state of ours to distrust: the connection fails by itself if it is broken.
-        self.0
+        self.stream
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -34,7 +44,11 @@ impl AsyncRead for Shared {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut *self.lock()).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut *self.lock()).poll_read(cx, buf);
+        let read = buf.filled().len() - before;
+        self.received.fetch_add(read as u64, Ordering::Relaxed);
+        polled
     }
 }
 
@@ -77,6 +91,20 @@ fn end(shared: &StdMutex<State>, reason: String) {
     state.pings.clear();
 }
 
+/// Ends the connection if it is dropped before the frame is written, since nothing can follow part of a frame.
+struct Writing<'a> {
+    state: &'a StdMutex<State>,
+    written: bool,
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        if !self.written {
+            end(self.state, "a frame was cut short".to_owned());
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Lane {
     connection: Shared,
@@ -84,6 +112,8 @@ pub(crate) struct Lane {
     writing: AsyncMutex<()>,
     state: Arc<StdMutex<State>>,
     reader: AbortHandle,
+    /// How long [`Lane::settle`] lets the peer send nothing.
+    silence: Duration,
 }
 
 impl Drop for Lane {
@@ -94,9 +124,17 @@ impl Drop for Lane {
 }
 
 impl Lane {
-    /// Takes over `connection` to `peer`, delivering to `inbox` the stream data the peer sends on it.
-    pub(crate) fn new(connection: AuthenticatedStream, peer: HostId, inbox: Inbox) -> Self {
-        let connection = Shared(Arc::new(StdMutex::new(connection)));
+    /// Takes over `connection` to `peer`, giving `inbox` what the peer sends on it about its streams.
+    pub(crate) fn new(
+        connection: AuthenticatedStream,
+        peer: HostId,
+        inbox: Inbox,
+        silence: Duration,
+    ) -> Self {
+        let connection = Shared {
+            stream: Arc::new(StdMutex::new(connection)),
+            received: Arc::default(),
+        };
         let shared = Arc::new(StdMutex::new(State::default()));
         let mut inbound = connection.clone();
         let reading = Arc::clone(&shared);
@@ -109,20 +147,14 @@ impl Lane {
                             let _ = waiting.send(());
                         }
                     }
-                    Ok(FramePayload::StreamData {
-                        stream_id,
-                        seq,
-                        payload,
-                        ..
-                    }) => {
-                        if !inbox.stream_is_with(&stream_id, peer) {
-                            break "the peer sent data for a stream that is not its own".to_owned();
+                    Ok(
+                        frame @ (FramePayload::StreamData { .. }
+                        | FramePayload::StreamCredit { .. }
+                        | FramePayload::StreamClose { .. }),
+                    ) => {
+                        if let Err(refusal) = inbox.take(peer, frame).await {
+                            break refusal.to_string();
                         }
-                        inbox.push(TransportEvent::StreamData {
-                            stream_id,
-                            seq,
-                            payload,
-                        });
                     }
                     Ok(FramePayload::Close { reason, .. }) => break reason,
                     Ok(_) => {}
@@ -137,6 +169,7 @@ impl Lane {
             writing: AsyncMutex::new(()),
             state: shared,
             reader,
+            silence,
         }
     }
 
@@ -154,15 +187,20 @@ impl Lane {
     }
 
     pub(crate) async fn write(&self, frame: &FramePayload) -> FabricResult<()> {
-        let _writing = self.writing.lock().await;
+        let _turn = self.writing.lock().await;
+        let mut writing = Writing {
+            state: &self.state,
+            written: false,
+        };
         let written = write_kernel_frame(&mut self.connection.clone(), frame).await;
-        if let Err(error) = &written {
-            end(&self.state, error.to_string());
+        match &written {
+            Ok(()) => writing.written = true,
+            Err(error) => end(&self.state, error.to_string()),
         }
         written
     }
 
-    /// Returns once the peer has acted on every frame written before this call, and everything it sent in answer has been delivered: it takes frames in order, so it answers a `PING` after them. Fails with the peer's reason when the connection ends first.
+    /// Returns once the peer has acted on every frame written before this call, and everything it sent in answer has been delivered: it takes frames in order, so it answers a `PING` after them. Fails with the peer's reason when the connection ends first, and ends it when the peer sends nothing for the time allowed or has not answered within [`SETTLE_LIMIT`].
     pub(crate) async fn settle(&self) -> FabricResult<()> {
         let nonce = rand::random();
         let (answered, answer) = oneshot::channel();
@@ -172,10 +210,28 @@ impl Lane {
                 state.pings.insert(nonce, answered);
             }
         }
-        // A failed write ends the connection, which the wait below reports with the reason.
-        let _ = self.write(&FramePayload::Ping { nonce, sent_ms: 0 }).await;
-        answer
-            .await
-            .map_err(|_| FabricError::Denied(state(&self.state).ended.clone().unwrap_or_default()))
+        let mut asked = pin!(async {
+            // A failed write ends the connection, which drops the other half of `answer`.
+            let _ = self.write(&FramePayload::Ping { nonce, sent_ms: 0 }).await;
+            answer.await
+        });
+        let ends = Instant::now() + SETTLE_LIMIT;
+        let received = || self.connection.received.load(Ordering::Relaxed);
+        let mut before = received();
+        loop {
+            let check = ends.min(Instant::now() + self.silence);
+            match timeout_at(check, asked.as_mut()).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(_)) => break,
+                Err(_) if received() == before || check == ends => {
+                    end(&self.state, "the peer stopped answering".to_owned());
+                    break;
+                }
+                Err(_) => before = received(),
+            }
+        }
+        Err(FabricError::Denied(
+            state(&self.state).ended.clone().unwrap_or_default(),
+        ))
     }
 }

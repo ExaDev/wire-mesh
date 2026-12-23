@@ -1,15 +1,38 @@
 //! Sans-I/O `MeshKernel` state machine:
+//! - Peer adverts, relay offers and election messages count only from peers this host trusts
 //! - Bounded LRU + TTL + monotonic freshness `GossipDirectory`
 //! - Deterministic `CoordinatorElection`
 //! - Blind `RelayHub` enforcing `residency_allow` region constraints
 //! - 3-lane HoL-isolated stream state + 1-RTT keyed `STREAM_RESUME` MAC verification
 
 use crate::cose::PeerAdvert;
-use crate::frame::{negotiate_cipher, CipherSuite, FramePayload, GossipSubFrame, RelaySubFrame};
+use crate::frame::{
+    negotiate_cipher, CipherSuite, FramePayload, GossipSubFrame, RelaySubFrame, MAX_FRAME_BODY_LEN,
+};
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
+
+/// The furthest one election message may move the term. A term is 64 bits, so no peer can reach the last one in fewer than 2^32 messages, and a node that starts at term 0 still catches up in one.
+pub const MAX_TERM_ADVANCE: u64 = u32::MAX as u64;
+
+/// The most streams open with one peer at once, whichever end opened them.
+pub const MAX_STREAMS_PER_PEER: usize = 128;
+
+/// The most a stream keeps for its peer to resume from, counted by [`buffered_cost`]. A single frame may exceed it when nothing else is kept.
+pub const STREAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+/// The longest payload one `STREAM_DATA` frame carries: what is left of a body after the stream id, sequence number, digest and length.
+pub const MAX_STREAM_PAYLOAD: usize = MAX_FRAME_BODY_LEN - (16 + 8 + 1 + 32 + 4);
+
+/// How many closed streams are remembered, so that a frame already on its way when its stream closed is not taken for a stranger's.
+const MAX_CLOSED_STREAMS: usize = 1024;
+
+/// What keeping a payload of `len` bytes counts for: the payload and an allowance for what is kept around it, so that empty payloads are not free.
+pub const fn buffered_cost(len: usize) -> usize {
+    len + 256
+}
 
 /// Keyed BLAKE3 1-RTT resume authenticator over `(stream_id, ack_seq)`.
 pub fn compute_resume_mac(session_key: &[u8; 32], stream_id: &[u8; 16], ack_seq: u64) -> [u8; 32] {
@@ -42,7 +65,8 @@ pub struct GossipDirectory {
     max_entries: usize,
     tick_counter: u64,
     entries: BTreeMap<[u8; 32], DirectoryEntry>,
-    lru_queue: VecDeque<([u8; 32], u64)>,
+    /// Each entry's peer under the tick it was last touched at, least recent first.
+    by_touch: BTreeMap<u64, [u8; 32]>,
 }
 
 impl GossipDirectory {
@@ -51,7 +75,7 @@ impl GossipDirectory {
             max_entries: max_entries.max(1),
             tick_counter: 0,
             entries: BTreeMap::new(),
-            lru_queue: VecDeque::new(),
+            by_touch: BTreeMap::new(),
         }
     }
 
@@ -94,35 +118,35 @@ impl GossipDirectory {
 
         while self.entries.len() >= self.max_entries && !self.entries.contains_key(&advert.peer_id)
         {
-            if let Some((old_id, old_tick)) = self.lru_queue.pop_front() {
-                if let Some(cur) = self.entries.get(&old_id) {
-                    if cur.last_touch_tick == old_tick {
-                        self.entries.remove(&old_id);
-                    }
-                }
-            } else {
+            let Some((_, oldest)) = self.by_touch.pop_first() else {
                 break;
-            }
+            };
+            self.entries.remove(&oldest);
         }
 
         self.tick_counter = self.tick_counter.saturating_add(1);
         let tick = self.tick_counter;
         let peer_id = advert.peer_id;
-        self.entries.insert(
-            peer_id,
-            DirectoryEntry {
-                advert,
-                last_touch_tick: tick,
-            },
-        );
-        self.lru_queue.push_back((peer_id, tick));
+        let entry = DirectoryEntry {
+            advert,
+            last_touch_tick: tick,
+        };
+        if let Some(replaced) = self.entries.insert(peer_id, entry) {
+            self.by_touch.remove(&replaced.last_touch_tick);
+        }
+        self.by_touch.insert(tick, peer_id);
         true
     }
 
     pub fn purge_expired(&mut self, now_ms: u64) -> usize {
         let before = self.entries.len();
-        self.entries
-            .retain(|_, v| now_ms < v.advert.published_at_ms.saturating_add(v.advert.ttl_ms));
+        self.entries.retain(|_, v| {
+            let live = now_ms < v.advert.published_at_ms.saturating_add(v.advert.ttl_ms);
+            if !live {
+                self.by_touch.remove(&v.last_touch_tick);
+            }
+            live
+        });
         before.saturating_sub(self.entries.len())
     }
 }
@@ -136,9 +160,10 @@ pub struct CoordinatorElection {
 }
 
 impl CoordinatorElection {
+    /// Takes `candidate_id` as leader when it ranks above the current one, and returns whether it did. A term more than [`MAX_TERM_ADVANCE`] ahead is ignored.
     pub fn observe(&mut self, term: u64, epoch: u64, candidate_id: [u8; 32]) -> bool {
         let replace = if term > self.current_term {
-            true
+            term - self.current_term <= MAX_TERM_ADVANCE
         } else if term == self.current_term {
             match self.current_leader {
                 None => true,
@@ -191,6 +216,8 @@ impl RelayHub {
 #[derive(Debug, Clone)]
 pub struct BufferedFrame {
     pub seq: u64,
+    /// Whether it has been written to a connection already. One that has not is never dropped to make room.
+    pub sent: bool,
     pub payload: Vec<u8>,
 }
 
@@ -204,7 +231,69 @@ pub struct StreamState {
     pub session_key: [u8; 32],
     pub highest_acked_seq: u64,
     pub nat_dropped: bool,
-    pub unacked_outbound: Vec<BufferedFrame>,
+    pub unacked_outbound: VecDeque<BufferedFrame>,
+    /// The last frame dropped to make room before the peer acknowledged it, or 0. A resume from before it cannot be served.
+    pub dropped_through: u64,
+    /// What `unacked_outbound` counts for.
+    held: usize,
+    /// What those of its frames that are not sent count for.
+    unsent: usize,
+}
+
+impl StreamState {
+    /// Keeps a frame until the peer acknowledges it. To make room it drops frames already sent, oldest first, and returns false without keeping the frame when that is not enough or the payload fits no frame.
+    fn keep(&mut self, frame: BufferedFrame) -> bool {
+        if frame.payload.len() > MAX_STREAM_PAYLOAD {
+            return false;
+        }
+        let cost = buffered_cost(frame.payload.len());
+        if self.unsent > 0 && self.unsent + cost > STREAM_BUFFER_BYTES {
+            return false;
+        }
+        while self.held + cost > STREAM_BUFFER_BYTES {
+            let oldest = self.unacked_outbound.iter().position(|kept| kept.sent);
+            let Some(dropped) = oldest.and_then(|index| self.unacked_outbound.remove(index)) else {
+                break;
+            };
+            self.held -= buffered_cost(dropped.payload.len());
+            self.dropped_through = self.dropped_through.max(dropped.seq);
+        }
+        self.held += cost;
+        if !frame.sent {
+            self.unsent += cost;
+        }
+        self.unacked_outbound.push_back(frame);
+        true
+    }
+
+    /// Lets go of what the peer says it has.
+    fn acknowledge(&mut self, ack_seq: u64) {
+        self.highest_acked_seq = self.highest_acked_seq.max(ack_seq);
+        let through = self.highest_acked_seq;
+        self.unacked_outbound.retain(|frame| {
+            let kept = frame.seq > through;
+            if !kept {
+                let cost = buffered_cost(frame.payload.len());
+                self.held -= cost;
+                if !frame.sent {
+                    self.unsent -= cost;
+                }
+            }
+            kept
+        });
+    }
+
+    /// Every frame kept, now to be written to a connection.
+    fn replay(&mut self) -> Vec<BufferedFrame> {
+        self.unsent = 0;
+        self.unacked_outbound
+            .iter_mut()
+            .map(|frame| {
+                frame.sent = true;
+                frame.clone()
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,7 +301,7 @@ pub enum KernelEvent {
     AdvanceClockMs {
         now_ms: u64,
     },
-    /// Records a stream with `peer`, before any of its frames are handled. An id already in use is refused.
+    /// Records a stream with `peer`, before any of its frames are handled. An id already used is refused, and so is a stream past [`MAX_STREAMS_PER_PEER`].
     RegisterStreamSession {
         peer: [u8; 32],
         stream_id: [u8; 16],
@@ -220,10 +309,16 @@ pub enum KernelEvent {
         domain_id: String,
         session_key: [u8; 32],
     },
+    /// Keeps a frame for the peer to resume from. `sent` says that it is also being written to a connection, so that it may be dropped once newer frames need the room.
     QueueOutboundData {
         stream_id: [u8; 16],
         seq: u64,
         payload: Vec<u8>,
+        sent: bool,
+    },
+    /// Forgets a stream this host has finished with.
+    CloseStream {
+        stream_id: [u8; 16],
     },
     SimulateNatDrop {
         stream_id: [u8; 16],
@@ -280,6 +375,21 @@ pub enum KernelAction {
         stream_id: [u8; 16],
         reason: String,
     },
+    /// The peer closed the stream, which is forgotten.
+    StreamClosed {
+        stream_id: [u8; 16],
+        code: u16,
+    },
+    /// A frame was not kept for replay: its stream is not open, or has no room for it.
+    OutboundRefused {
+        stream_id: [u8; 16],
+        seq: u64,
+        reason: String,
+    },
+    /// The frame would change state only a trusted peer may change, and changed nothing.
+    UntrustedPeer {
+        peer: [u8; 32],
+    },
     /// The frame named a sender other than the peer it came from, and changed nothing.
     SenderRejected {
         peer: [u8; 32],
@@ -297,6 +407,12 @@ pub struct MeshKernel {
     pub election: CoordinatorElection,
     pub relay_hub: RelayHub,
     pub streams: BTreeMap<[u8; 16], StreamState>,
+    /// Whose adverts, relay offers and election messages count here. It starts empty.
+    trusted_peers: BTreeSet<[u8; 32]>,
+    /// How many of `streams` each peer has.
+    stream_counts: BTreeMap<[u8; 32], usize>,
+    /// Recently closed streams and whose they were, oldest first.
+    closed: VecDeque<([u8; 16], [u8; 32])>,
 }
 
 impl MeshKernel {
@@ -316,7 +432,43 @@ impl MeshKernel {
             election: CoordinatorElection::default(),
             relay_hub: RelayHub::new(allowed_regions),
             streams: BTreeMap::new(),
+            trusted_peers: BTreeSet::new(),
+            stream_counts: BTreeMap::new(),
+            closed: VecDeque::new(),
         }
+    }
+
+    /// Lets `peer` advertise itself, offer to relay and stand for election here.
+    pub fn trust_peer(&mut self, peer: [u8; 32]) {
+        self.trusted_peers.insert(peer);
+    }
+
+    pub fn is_trusted(&self, peer: &[u8; 32]) -> bool {
+        self.trusted_peers.contains(peer)
+    }
+
+    pub fn has_stream_with(&self, peer: &[u8; 32]) -> bool {
+        self.stream_counts.contains_key(peer)
+    }
+
+    fn was_closed(&self, stream_id: &[u8; 16]) -> bool {
+        self.closed.iter().any(|(closed, _)| closed == stream_id)
+    }
+
+    fn close(&mut self, stream_id: [u8; 16]) {
+        let Some(stream) = self.streams.remove(&stream_id) else {
+            return;
+        };
+        if let Some(count) = self.stream_counts.get_mut(&stream.peer) {
+            *count -= 1;
+            if *count == 0 {
+                self.stream_counts.remove(&stream.peer);
+            }
+        }
+        if self.closed.len() == MAX_CLOSED_STREAMS {
+            self.closed.pop_front();
+        }
+        self.closed.push_back((stream_id, stream.peer));
     }
 
     pub fn handle_event(&mut self, event: KernelEvent) -> Vec<KernelAction> {
@@ -333,13 +485,23 @@ impl MeshKernel {
                 domain_id,
                 session_key,
             } => {
-                if self.streams.contains_key(&stream_id) {
+                let count = self.stream_counts.get(&peer).copied().unwrap_or(0);
+                let refused =
+                    if self.streams.contains_key(&stream_id) || self.was_closed(&stream_id) {
+                        Some("stream id already used")
+                    } else if count >= MAX_STREAMS_PER_PEER {
+                        Some("too many streams open with this peer")
+                    } else {
+                        None
+                    };
+                if let Some(reason) = refused {
                     actions.push(KernelAction::StreamRejected {
                         stream_id,
-                        reason: String::from("stream id already in use"),
+                        reason: String::from(reason),
                     });
                     return actions;
                 }
+                self.stream_counts.insert(peer, count + 1);
                 self.streams.insert(
                     stream_id,
                     StreamState {
@@ -350,7 +512,10 @@ impl MeshKernel {
                         session_key,
                         highest_acked_seq: 0,
                         nat_dropped: false,
-                        unacked_outbound: Vec::new(),
+                        unacked_outbound: VecDeque::new(),
+                        dropped_through: 0,
+                        held: 0,
+                        unsent: 0,
                     },
                 );
             }
@@ -358,17 +523,40 @@ impl MeshKernel {
                 stream_id,
                 seq,
                 payload,
+                sent,
             } => {
-                if let Some(st) = self.streams.get_mut(&stream_id) {
-                    st.unacked_outbound.push(BufferedFrame { seq, payload });
+                let refused = match self.streams.get_mut(&stream_id) {
+                    None => Some("no such stream"),
+                    Some(stream) => {
+                        let kept = stream.keep(BufferedFrame { seq, sent, payload });
+                        (!kept).then_some("no room to keep the frame for replay")
+                    }
+                };
+                if let Some(reason) = refused {
+                    actions.push(KernelAction::OutboundRefused {
+                        stream_id,
+                        seq,
+                        reason: String::from(reason),
+                    });
                 }
             }
+            KernelEvent::CloseStream { stream_id } => self.close(stream_id),
             KernelEvent::SimulateNatDrop { stream_id } => {
                 if let Some(st) = self.streams.get_mut(&stream_id) {
                     st.nat_dropped = true;
                 }
             }
             KernelEvent::FrameReceived { from_peer, frame } => {
+                if self.is_late(&from_peer, &frame) {
+                    // A peer still sending has not heard that the stream closed. Its other late frames need no answer.
+                    if let FramePayload::StreamData { stream_id, .. } = frame {
+                        actions.push(KernelAction::SendFrame {
+                            to_peer: from_peer,
+                            frame: FramePayload::StreamClose { stream_id, code: 0 },
+                        });
+                    }
+                    return actions;
+                }
                 match self.refusal(&from_peer, &frame) {
                     Some(refused) => actions.push(refused),
                     None => self.handle_frame(from_peer, frame, &mut actions),
@@ -376,6 +564,19 @@ impl MeshKernel {
             }
         }
         actions
+    }
+
+    /// Whether `frame` is one `from_peer` may have sent before it knew that its stream was closed.
+    fn is_late(&self, from_peer: &[u8; 32], frame: &FramePayload) -> bool {
+        match frame {
+            FramePayload::StreamData { stream_id, .. }
+            | FramePayload::StreamCredit { stream_id, .. }
+            | FramePayload::StreamClose { stream_id, .. } => {
+                !self.streams.contains_key(stream_id)
+                    && self.closed.contains(&(*stream_id, *from_peer))
+            }
+            _ => false,
+        }
     }
 
     /// Why `frame` may not act, when it names a sender other than `from_peer` or a stream that is not `from_peer`'s.
@@ -421,6 +622,9 @@ impl MeshKernel {
                 });
             }
             FramePayload::Relay(sub) => match sub {
+                RelaySubFrame::Offer { .. } if !self.is_trusted(&from_peer) => {
+                    actions.push(KernelAction::UntrustedPeer { peer: from_peer });
+                }
                 RelaySubFrame::Offer {
                     relay_id, region, ..
                 } => {
@@ -450,10 +654,15 @@ impl MeshKernel {
                         let epoch = advert.epoch;
                         if peer_id != from_peer {
                             actions.push(sender_rejected(from_peer));
+                        } else if !self.is_trusted(&from_peer) {
+                            actions.push(KernelAction::UntrustedPeer { peer: from_peer });
                         } else if self.directory.upsert(advert, self.now_ms) {
                             actions.push(KernelAction::AdvertAccepted { peer_id, epoch });
                         }
                     }
+                }
+                GossipSubFrame::Election { .. } if !self.is_trusted(&from_peer) => {
+                    actions.push(KernelAction::UntrustedPeer { peer: from_peer });
                 }
                 GossipSubFrame::Election {
                     term,
@@ -497,8 +706,7 @@ impl MeshKernel {
                 stream_id, ack_seq, ..
             } => {
                 if let Some(st) = self.streams.get_mut(&stream_id) {
-                    st.highest_acked_seq = st.highest_acked_seq.max(ack_seq);
-                    st.unacked_outbound.retain(|f| f.seq > st.highest_acked_seq);
+                    st.acknowledge(ack_seq);
                 }
             }
             FramePayload::StreamResume {
@@ -508,11 +716,20 @@ impl MeshKernel {
             } => {
                 if let Some(st) = self.streams.get_mut(&stream_id) {
                     let expected = compute_resume_mac(&st.session_key, &stream_id, ack_seq);
-                    if ct_eq_32(&resume_mac, &expected) {
+                    if !ct_eq_32(&resume_mac, &expected) {
+                        actions.push(KernelAction::StreamRejected {
+                            stream_id,
+                            reason: String::from("invalid 1-RTT StreamResume MAC"),
+                        });
+                    } else if ack_seq.max(st.highest_acked_seq) < st.dropped_through {
+                        actions.push(KernelAction::StreamRejected {
+                            stream_id,
+                            reason: String::from("the frames to replay are no longer kept"),
+                        });
+                    } else {
                         st.nat_dropped = false;
-                        st.highest_acked_seq = st.highest_acked_seq.max(ack_seq);
-                        st.unacked_outbound.retain(|f| f.seq > st.highest_acked_seq);
-                        let to_replay: Vec<BufferedFrame> = st.unacked_outbound.clone();
+                        st.acknowledge(ack_seq);
+                        let to_replay = st.replay();
                         let count = to_replay.len();
                         for f in to_replay {
                             actions.push(KernelAction::SendFrame {
@@ -530,17 +747,14 @@ impl MeshKernel {
                             ack_seq: st.highest_acked_seq,
                             replayed_frames: count,
                         });
-                    } else {
-                        actions.push(KernelAction::StreamRejected {
-                            stream_id,
-                            reason: String::from("invalid 1-RTT StreamResume MAC"),
-                        });
                     }
                 }
             }
-            FramePayload::Pong { .. }
-            | FramePayload::Close { .. }
-            | FramePayload::StreamClose { .. } => {}
+            FramePayload::StreamClose { stream_id, code } => {
+                self.close(stream_id);
+                actions.push(KernelAction::StreamClosed { stream_id, code });
+            }
+            FramePayload::Pong { .. } | FramePayload::Close { .. } => {}
         }
     }
 }
@@ -555,6 +769,7 @@ fn sender_rejected(peer: [u8; 32]) -> KernelAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::Opcode;
     use alloc::vec;
 
     const LOCAL: [u8; 32] = [1; 32];
@@ -609,6 +824,7 @@ mod tests {
             stream_id: STREAM,
             seq: 1,
             payload: b"queued".to_vec(),
+            sent: false,
         });
         kernel
     }
@@ -747,10 +963,13 @@ mod tests {
         let mut failures = Vec::new();
         for frame in frames_naming(OWNER) {
             let name = alloc::format!("{frame:?}");
-            let accepted = receive(&mut new_kernel(), OWNER, frame.clone());
+            let mut kernel = new_kernel();
+            kernel.trust_peer(OWNER);
+            let accepted = receive(&mut kernel, OWNER, frame.clone());
             assert_eq!(accepted.len(), 1, "{name} from its own peer: {accepted:?}");
 
             let mut kernel = new_kernel();
+            kernel.trust_peer(STRANGER);
             let actions = receive(&mut kernel, STRANGER, frame);
             let refused = matches!(actions[..], [KernelAction::SenderRejected { .. }]);
             let unchanged = kernel.directory.is_empty()
@@ -761,5 +980,230 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn control_frames_from_a_peer_this_host_does_not_trust_change_nothing() {
+        let mut changed = Vec::new();
+        for frame in frames_naming(STRANGER) {
+            let name = alloc::format!("{frame:?}");
+            let mut kernel = new_kernel();
+            receive(&mut kernel, STRANGER, frame);
+            let unchanged = kernel.directory.is_empty()
+                && kernel.relay_hub.registered_relays.is_empty()
+                && kernel.election.current_leader.is_none();
+            if !unchanged {
+                changed.push(name);
+            }
+        }
+        assert!(changed.is_empty(), "{changed:#?}");
+    }
+
+    #[test]
+    fn an_election_term_advances_by_a_bounded_step() {
+        let mut election = CoordinatorElection::default();
+        assert!(!election.observe(u64::MAX, 1, OWNER));
+        assert_eq!(election.current_leader, None);
+        assert!(election.observe(1, 1, OWNER));
+    }
+
+    #[test]
+    fn a_closed_stream_is_forgotten_and_frames_already_on_their_way_are_tolerated() {
+        for closed_by_peer in [true, false] {
+            let mut kernel = with_open_stream();
+            if closed_by_peer {
+                let close = FramePayload::StreamClose {
+                    stream_id: STREAM,
+                    code: 7,
+                };
+                let closed = KernelAction::StreamClosed {
+                    stream_id: STREAM,
+                    code: 7,
+                };
+                assert_eq!(receive(&mut kernel, OWNER, close), [closed]);
+            } else {
+                kernel.handle_event(KernelEvent::CloseStream { stream_id: STREAM });
+            }
+            assert!(kernel.streams.is_empty());
+            assert!(!kernel.has_stream_with(&OWNER));
+
+            for frame in stream_frames() {
+                let opcode = frame.opcode();
+                let from_owner = receive(&mut kernel, OWNER, frame.clone());
+                let expected = match opcode {
+                    Opcode::StreamData => matches!(
+                        from_owner[..],
+                        [KernelAction::SendFrame {
+                            frame: FramePayload::StreamClose { .. },
+                            ..
+                        }]
+                    ),
+                    Opcode::StreamCredit | Opcode::StreamClose => from_owner.is_empty(),
+                    _ => matches!(from_owner[..], [KernelAction::StreamRejected { .. }]),
+                };
+                assert!(expected, "{opcode:?}: {from_owner:?}");
+                let from_stranger = receive(&mut kernel, STRANGER, frame);
+                assert!(
+                    matches!(from_stranger[..], [KernelAction::StreamRejected { .. }]),
+                    "{opcode:?}: {from_stranger:?}"
+                );
+            }
+            assert!(!register(&mut kernel, STREAM), "the id was used again");
+        }
+    }
+
+    #[test]
+    fn repeated_adverts_from_one_peer_keep_one_entry() {
+        let mut directory = GossipDirectory::new(16);
+        for epoch in 1..=1_000 {
+            let advert = PeerAdvert {
+                peer_id: OWNER,
+                epoch,
+                addrs: Vec::new(),
+                residency_regions: Vec::new(),
+                published_at_ms: 0,
+                ttl_ms: 1_000,
+                ext: BTreeMap::new(),
+            };
+            assert!(directory.upsert(advert, 0));
+        }
+        assert_eq!((directory.by_touch.len(), directory.len()), (1, 1));
+        assert_eq!(directory.purge_expired(1_000), 1);
+        assert_eq!((directory.by_touch.len(), directory.len()), (0, 0));
+    }
+
+    fn queue(kernel: &mut MeshKernel, seq: u64, len: usize, sent: bool) -> bool {
+        let actions = kernel.handle_event(KernelEvent::QueueOutboundData {
+            stream_id: STREAM,
+            seq,
+            payload: vec![0; len],
+            sent,
+        });
+        actions.is_empty()
+    }
+
+    fn held(kernel: &MeshKernel) -> usize {
+        let stream = &kernel.streams[&STREAM];
+        let held = cost_of_kept(stream);
+        assert_eq!(stream.held, held);
+        held
+    }
+
+    fn cost_of_kept(stream: &StreamState) -> usize {
+        stream
+            .unacked_outbound
+            .iter()
+            .map(|frame| buffered_cost(frame.payload.len()))
+            .sum::<usize>()
+    }
+
+    fn resume_from(kernel: &mut MeshKernel, ack_seq: u64) -> Vec<KernelAction> {
+        let frame = FramePayload::StreamResume {
+            stream_id: STREAM,
+            resume_mac: compute_resume_mac(&KEY, &STREAM, ack_seq),
+            ack_seq,
+        };
+        receive(kernel, OWNER, frame)
+    }
+
+    #[test]
+    fn sent_frames_make_way_for_newer_ones_and_a_resume_says_when_it_needs_them() {
+        let mut kernel = with_open_stream();
+        receive(
+            &mut kernel,
+            OWNER,
+            FramePayload::StreamCredit {
+                stream_id: STREAM,
+                ack_seq: 1,
+                credit_bytes: 0,
+            },
+        );
+        for seq in 2..=64 {
+            assert!(queue(&mut kernel, seq, 1024 * 1024, true));
+            assert!(held(&kernel) <= STREAM_BUFFER_BYTES);
+        }
+        assert!(matches!(
+            resume_from(&mut kernel, 1)[..],
+            [KernelAction::StreamRejected { .. }]
+        ));
+        let dropped = kernel.streams[&STREAM].dropped_through;
+        assert!(matches!(
+            resume_from(&mut kernel, dropped).last(),
+            Some(KernelAction::StreamResumed { replayed_frames, .. })
+                if *replayed_frames as u64 == 64 - dropped
+        ));
+    }
+
+    #[test]
+    fn a_frame_not_yet_sent_is_never_dropped_for_another() {
+        let mut kernel = with_open_stream();
+        let mut queued = 1;
+        while queue(&mut kernel, queued + 1, 1024 * 1024, false) {
+            queued += 1;
+        }
+        assert!(held(&kernel) <= STREAM_BUFFER_BYTES);
+        assert!(!queue(&mut kernel, queued + 1, 1024 * 1024, true));
+        assert_eq!(kernel.streams[&STREAM].dropped_through, 0);
+        assert_eq!(
+            kernel.streams[&STREAM].unacked_outbound.len() as u64,
+            queued
+        );
+
+        // A resume sends them, so they may be dropped from then on.
+        resume_from(&mut kernel, 0);
+        assert!(queue(&mut kernel, queued + 1, 1024 * 1024, false));
+        assert!(held(&kernel) <= STREAM_BUFFER_BYTES);
+    }
+
+    #[test]
+    fn empty_frames_count_towards_what_is_kept() {
+        let mut kernel = with_open_stream();
+        let most = STREAM_BUFFER_BYTES / buffered_cost(0);
+        let kept = (2..)
+            .take(most + 1)
+            .take_while(|seq| queue(&mut kernel, *seq, 0, false))
+            .count();
+        assert!(kept < most);
+    }
+
+    #[test]
+    fn one_frame_of_the_largest_size_is_kept_and_a_larger_one_is_refused() {
+        let mut kernel = with_open_stream();
+        kernel.streams.get_mut(&STREAM).unwrap().acknowledge(1);
+        assert!(!queue(&mut kernel, 2, MAX_STREAM_PAYLOAD + 1, true));
+        assert!(queue(&mut kernel, 2, MAX_STREAM_PAYLOAD, true));
+        let replayed = resume_from(&mut kernel, 1);
+        let [KernelAction::SendFrame { frame, .. }, _] = &replayed[..] else {
+            panic!("{} actions", replayed.len());
+        };
+        assert!(frame.encode_frame().is_ok());
+    }
+
+    fn register(kernel: &mut MeshKernel, stream_id: [u8; 16]) -> bool {
+        let actions = kernel.handle_event(KernelEvent::RegisterStreamSession {
+            peer: OWNER,
+            stream_id,
+            qos_class: 1,
+            domain_id: String::from("core/data"),
+            session_key: KEY,
+        });
+        actions.is_empty()
+    }
+
+    #[test]
+    fn a_peer_may_open_another_stream_only_once_it_has_closed_one() {
+        let mut kernel = new_kernel();
+        let id = |number: usize| {
+            let mut stream_id = STREAM;
+            stream_id[..8].copy_from_slice(&number.to_be_bytes());
+            stream_id
+        };
+        for number in 0..MAX_STREAMS_PER_PEER {
+            assert!(register(&mut kernel, id(number)));
+        }
+        assert!(!register(&mut kernel, id(MAX_STREAMS_PER_PEER)));
+        assert_eq!(kernel.streams.len(), MAX_STREAMS_PER_PEER);
+        kernel.handle_event(KernelEvent::CloseStream { stream_id: id(0) });
+        assert!(register(&mut kernel, id(MAX_STREAMS_PER_PEER)));
     }
 }

@@ -1058,7 +1058,7 @@ async fn kernel_queue(cx: &Context, stream: [u8; 16], payload: &[u8]) -> Outcome
         ("seq", CborValue::UInt(1)),
         ("payload", bytes(payload)),
     ];
-    // The stream may still be on its way there, and queueing on one that is not open does nothing.
+    // The stream may still be on its way there, and queueing on one that is not open fails.
     eventually("the stream at the node", || async {
         let opened = kernel_drive(cx, "kernel-opened", vec![("stream", bytes(stream))]).await?;
         Ok((opened.uint("opened")? == 1).then_some(()))
