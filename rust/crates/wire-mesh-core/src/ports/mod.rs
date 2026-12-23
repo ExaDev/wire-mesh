@@ -1,11 +1,13 @@
 //! Ports: the contracts domain logic depends on, and nothing else. Domain modules never touch a socket, the system clock, or a storage backend directly; runtime-specific and vendor-specific concerns live in adapters at the edges, satisfying these traits. The bar for each port: could a second implementation, built on completely different vendor primitives, satisfy the exact same contract with zero changes to the contract or its callers?
 
 pub mod clock;
+pub mod direct;
 pub mod identity;
 pub mod storage;
 pub mod transport;
 
 pub use clock::Clock;
+pub use direct::{PathAttempt, PathFinder, PunchTerms};
 pub use identity::Identity;
 pub use storage::KeyValueStorage;
 pub use transport::{Connection, ListenGuard, OnConnection, Stopped, Transport};
