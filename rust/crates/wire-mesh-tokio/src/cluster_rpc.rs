@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! Authenticated multi-daemon cluster RPC, persistent quorum/WAL sync, and
 //! Unix-socket (`fabricd.sock`) transport built over `wire-mesh-tokio`.
+//!
+//! Between hosts every connection is TLS 1.3 with each node's Ed25519 key certified at both ends. A node dials a peer by the key it registered for it, and serves a request only when the connection proved the key of the request's sender, so a signed envelope counts for nothing on any other connection. The Unix socket carries bare envelopes and is guarded by its file permissions.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -17,8 +19,13 @@ use fabric_schema::identity::HostId;
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
+use wire_mesh_core::adapters::node_identity::derive_device_id_from_public_key;
+use wire_mesh_core::adapters::{AuthenticatedStream, TlsIdentity, TlsTransport};
+use wire_mesh_wire::identity::DeviceId;
+
+use crate::core_error;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -424,12 +431,28 @@ struct PeerRecord {
     addr: SocketAddr,
 }
 
+/// The device-id a connection proves when its other end holds the private half of `key`. A `HostId` is whatever the caller registered the key under, so only the key says who a connection is.
+fn device_id_of(key: &VerifyingKey) -> DeviceId {
+    derive_device_id_from_public_key(key.as_bytes())
+}
+
+/// Where a request came from.
+#[derive(Debug, Clone, Copy)]
+enum Origin {
+    /// A TLS connection whose other end proved this device-id.
+    Peer(DeviceId),
+    /// The local Unix socket, which only this user can open.
+    #[cfg(unix)]
+    LocalSocket,
+}
+
 /// Live authenticated multi-daemon cluster RPC node serving TCP + Unix `fabricd.sock`.
 #[derive(Clone)]
 pub struct ClusterRpcNode {
     local_host_id: HostId,
     signing_key: Arc<SigningKey>,
     verifying_key: VerifyingKey,
+    tls: TlsTransport,
     peers: Arc<AsyncMutex<BTreeMap<HostId, PeerRecord>>>,
     authenticated_peers: Arc<AsyncMutex<BTreeSet<HostId>>>,
     pending_nonces: Arc<AsyncMutex<BTreeMap<HostId, [u8; 32]>>>,
@@ -454,6 +477,7 @@ impl std::fmt::Debug for ClusterRpcNode {
 
 impl ClusterRpcNode {
     /// Bind TCP listener and optional Unix domain socket (`fabricd.sock`) and spawn accept loops.
+    /// Connections between nodes are mutual TLS under `signing_key`, so a peer that does not speak it is refused.
     pub async fn bind(
         state_dir: impl AsRef<Path>,
         signing_key: SigningKey,
@@ -462,6 +486,10 @@ impl ClusterRpcNode {
         unix_sock_path: Option<PathBuf>,
         custom_handler: Option<Arc<dyn ClusterRpcHandler>>,
     ) -> FabricResult<Self> {
+        let identity =
+            TlsIdentity::from_ed25519_secret(signing_key.as_bytes()).map_err(core_error)?;
+        let tls = TlsTransport::new(identity);
+        let acceptor = tls.authenticated_acceptor().map_err(core_error)?;
         let wal = PersistentQuorumWal::open(&state_dir)?;
         let tcp_listener = TcpListener::bind(tcp_bind)
             .await
@@ -493,6 +521,7 @@ impl ClusterRpcNode {
             local_host_id,
             signing_key: Arc::new(signing_key),
             verifying_key,
+            tls,
             peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
             authenticated_peers: Arc::new(AsyncMutex::new(BTreeSet::new())),
             pending_nonces: Arc::new(AsyncMutex::new(BTreeMap::new())),
@@ -514,9 +543,11 @@ impl ClusterRpcNode {
                     res = tcp_listener.accept() => {
                         let Ok((stream, _)) = res else { break; };
                         let handler_node = tcp_node.clone();
+                        let acceptor = acceptor.clone();
                         tokio::spawn(async move {
-                            let _ = stream.set_nodelay(true);
-                            let _ = handler_node.serve_stream(stream, false).await;
+                            let Ok(stream) = acceptor.accept(stream).await else { return; };
+                            let origin = Origin::Peer(stream.peer_device_id());
+                            let _ = handler_node.serve_stream(stream, origin).await;
                         });
                     }
                 }
@@ -535,7 +566,7 @@ impl ClusterRpcNode {
                             let Ok((stream, _)) = res else { break; };
                             let handler_node = unix_node.clone();
                             tokio::spawn(async move {
-                                let _ = handler_node.serve_stream(stream, true).await;
+                                let _ = handler_node.serve_stream(stream, Origin::LocalSocket).await;
                             });
                         }
                     }
@@ -615,31 +646,27 @@ impl ClusterRpcNode {
         sign_envelope(&self.signing_key, self.local_host_id, req_id, op, payload)
     }
 
-    async fn lookup_verifying_key(
-        &self,
-        sender: &HostId,
-        is_local_unix: bool,
-    ) -> FabricResult<VerifyingKey> {
+    async fn lookup_verifying_key(&self, sender: &HostId) -> FabricResult<VerifyingKey> {
         if *sender == self.local_host_id {
             return Ok(self.verifying_key);
         }
-        let peers = self.peers.lock().await;
-        if let Some(rec) = peers.get(sender) {
-            return Ok(rec.verifying_key);
-        }
-        if is_local_unix {
-            return Err(FabricError::Denied(format!(
-                "untrusted unix rpc sender {:?}",
-                sender
-            )));
-        }
-        Err(FabricError::Denied(format!(
-            "untrusted cluster peer {:?}",
-            sender
-        )))
+        self.peers
+            .lock()
+            .await
+            .get(sender)
+            .map(|rec| rec.verifying_key)
+            .ok_or_else(|| FabricError::Denied(format!("untrusted cluster rpc sender {sender:?}")))
     }
 
-    async fn serve_stream<S>(&self, mut stream: S, is_local_unix: bool) -> FabricResult<()>
+    /// Opens a connection to `peer` that only the holder of its registered key can answer.
+    async fn connect(&self, peer: &PeerRecord) -> FabricResult<AuthenticatedStream> {
+        self.tls
+            .connect_authenticated(peer.addr, device_id_of(&peer.verifying_key))
+            .await
+            .map_err(core_error)
+    }
+
+    async fn serve_stream<S>(&self, mut stream: S, origin: Origin) -> FabricResult<()>
     where
         S: AsyncReadExt + AsyncWriteExt + Unpin,
     {
@@ -649,7 +676,7 @@ impl ClusterRpcNode {
                 Err(_) => return Ok(()),
             };
             let req_id = env.request_id;
-            let resp = match self.dispatch_envelope(env, is_local_unix).await {
+            let resp = match self.dispatch_envelope(env, origin).await {
                 Ok((op, payload)) => {
                     sign_envelope(&self.signing_key, self.local_host_id, req_id, op, payload)
                 }
@@ -668,11 +695,16 @@ impl ClusterRpcNode {
     async fn dispatch_envelope(
         &self,
         env: ClusterRpcEnvelope,
-        is_local_unix: bool,
+        origin: Origin,
     ) -> FabricResult<(ClusterRpcOp, Vec<u8>)> {
-        let vk = self
-            .lookup_verifying_key(&env.sender_host_id, is_local_unix)
-            .await?;
+        let vk = self.lookup_verifying_key(&env.sender_host_id).await?;
+        if let Origin::Peer(proved) = origin {
+            if proved != device_id_of(&vk) {
+                return Err(FabricError::Denied(
+                    "the connection did not authenticate the request's sender".into(),
+                ));
+            }
+        }
         verify_envelope(&env, &vk)?;
 
         match env.op {
@@ -756,7 +788,7 @@ impl ClusterRpcNode {
         }
     }
 
-    /// Execute one verified request-response exchange over TCP to `peer_id`.
+    /// Execute one verified request-response exchange over mutual TLS to `peer_id`.
     pub async fn call_peer(
         &self,
         peer_id: HostId,
@@ -770,10 +802,7 @@ impl ClusterRpcNode {
             .get(&peer_id)
             .cloned()
             .ok_or_else(|| FabricError::NotFound(format!("peer {:?} unregistered", peer_id)))?;
-        let mut stream = TcpStream::connect(rec.addr)
-            .await
-            .map_err(|e| FabricError::Transport(format!("connect peer {}: {e}", rec.addr)))?;
-        let _ = stream.set_nodelay(true);
+        let mut stream = self.connect(&rec).await?;
         let req = self.sign(op, payload);
         write_rpc_frame(&mut stream, &req).await?;
         let resp = read_rpc_frame(&mut stream).await?;
@@ -795,10 +824,7 @@ impl ClusterRpcNode {
             .get(&peer_id)
             .cloned()
             .ok_or_else(|| FabricError::NotFound(format!("peer {:?} unregistered", peer_id)))?;
-        let mut stream = TcpStream::connect(rec.addr)
-            .await
-            .map_err(|e| FabricError::Transport(format!("connect handshake {}: {e}", rec.addr)))?;
-        let _ = stream.set_nodelay(true);
+        let mut stream = self.connect(&rec).await?;
 
         let client_nonce = self.next_nonce();
         let chal_req = ChallengeRequest {
