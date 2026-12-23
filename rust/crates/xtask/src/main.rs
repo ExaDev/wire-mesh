@@ -32,7 +32,7 @@ enum Command {
     EmitVectors,
     /// Check that zero non-Rust source files exist outside git/target directories.
     CheckPureRust,
-    /// Check that every repository path named in Markdown, Rust and TOML files exists.
+    /// Check that every repository path named in Markdown, Rust, TOML and YAML files exists.
     CheckReferences,
     /// Emit C header into rust/target/bindings/wire_mesh.h using cbindgen.
     EmitCHeader,
@@ -335,7 +335,7 @@ fn named_cddl_files(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Every mention, in the Markdown, Rust and TOML files under `root`, of a repository path that does not exist. A path is looked up from `root` and from the directory of the file that names it.
+/// Every mention, in the Markdown, Rust, TOML and YAML files under `root`, of a repository path that does not exist. A path is looked up from `root` and from the directory of the file that names it.
 fn check_references(root: &Path) -> Result<Vec<String>, String> {
     let mut problems = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -350,7 +350,7 @@ fn check_references(root: &Path) -> Result<Vec<String>, String> {
                 continue;
             }
             let extension = path.extension().and_then(|e| e.to_str());
-            if !matches!(extension, Some("md" | "rs" | "toml")) {
+            if !matches!(extension, Some("md" | "rs" | "toml" | "yml")) {
                 continue;
             }
             let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
