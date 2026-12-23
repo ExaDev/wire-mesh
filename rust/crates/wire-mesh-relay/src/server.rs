@@ -9,7 +9,7 @@ use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, RwLock};
 use tokio::time::Instant;
-use wire_mesh_core::adapters::{NodeIdentity, TlsTransport};
+use wire_mesh_core::adapters::{NodeIdentity, StunResponder, TlsTransport};
 use wire_mesh_core::domain::gossip_directory::MAX_ADVERT_BYTES;
 use wire_mesh_core::domain::{
     RelayHub, RelayHubOptions, RevocationCheck, RevocationStore, RevocationUnavailable,
@@ -372,17 +372,18 @@ impl Member<'_> {
 pub struct Relay {
     address: String,
     listening: Box<dyn ListenGuard>,
+    _reflecting: StunResponder,
     _switch: watch::Sender<()>,
 }
 
 impl Relay {
-    /// Starts the relay `settings` describe, or nothing when they leave it switched off.
+    /// Starts the relay `settings` describe, or nothing when they leave it switched off. It also answers STUN on the UDP port of the number it listens on, which members use to find direct paths and which tells anyone who asks only the address they asked from.
     ///
     /// `identity` is the peer's own, and must be the same after a restart: it is what the grants the peer has given are signed with. `storage` is where the peer keeps the revocations it has made ([`RevocationStore`]), which are read again while the relay runs.
     ///
     /// # Errors
     ///
-    /// A [`CoreError`] when the address cannot be listened on, or the revocations cannot be read.
+    /// A [`CoreError`] when the address cannot be listened on over TCP and UDP, or the revocations cannot be read.
     pub async fn start(
         settings: &RelaySettings,
         identity: Arc<NodeIdentity>,
@@ -422,6 +423,11 @@ impl Relay {
                 }),
             )
             .await?;
+        let address = listening.address();
+        let udp = address
+            .parse()
+            .map_err(|_| CoreError::Transport(format!("{address} is not an address")))?;
+        let reflecting = StunResponder::bind(udp).await?;
 
         let mut off = switched_off;
         tokio::spawn(async move {
@@ -435,8 +441,9 @@ impl Relay {
             }
         });
         Ok(Some(Self {
-            address: listening.address(),
+            address,
             listening,
+            _reflecting: reflecting,
             _switch: switch,
         }))
     }

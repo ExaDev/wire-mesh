@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 use wire_mesh_core::adapters::{MonotonicClock, NodeIdentity, SystemClock, TlsTransport};
+use wire_mesh_core::domain::direct_paths::DirectOptions;
 use wire_mesh_core::domain::relay_channels::{RelayChannels, RelayOptions as ChannelOptions};
 use wire_mesh_core::domain::relay_client::{HubLink, RelayClient};
 use wire_mesh_core::domain::session::{
@@ -35,6 +36,8 @@ pub struct JoinRelay {
     pub domains: Vec<String>,
     /// Answers the requests other members send. The relay itself sends none.
     pub registry: HandlerRegistry,
+    /// Moves what is exchanged with other members onto direct paths where they open, which the relay carries nothing of. A relay answers STUN at its own `host:port`, which helps members outside its network. `None` leaves everything to the relay. Paths end with the membership.
+    pub direct: Option<DirectOptions>,
 }
 
 /// A place on a relay.
@@ -84,13 +87,14 @@ pub async fn join_relay(join: JoinRelay) -> Result<Membership, JoinError> {
         token,
         domains,
         registry,
+        direct,
     } = join;
     let connection = TlsTransport::new(tls_identity(&identity)?)
         .with_expected_server_peer(Some(relay))
         .connect(&address)
         .await?;
     let signer = Arc::clone(&identity) as Arc<dyn Identity>;
-    let options = SessionOptions::new()
+    let mut options = SessionOptions::new()
         .hub_address(address)
         .gossiping(GossipConfig {
             identity,
@@ -108,6 +112,9 @@ pub async fn join_relay(join: JoinRelay) -> Result<Membership, JoinError> {
             ));
             Arc::new(RelayClient::new(link, channels))
         });
+    if let Some(direct) = direct {
+        options = options.direct_paths(direct);
+    }
     let (session, events) = Session::accept_with(connection, domains, registry, options).await?;
     let command = relay_use_command().map_err(|error| CoreError::Crypto(error.to_string()))?;
     let outcome = session
