@@ -350,14 +350,14 @@ impl SessionOptions {
     }
 
     /// The hub address this session dialled, reported in `path.trace` replies
-    /// when incoming requests arrive via a relay pairing. It is also the hub the session proves its device to when the connection does not say what it dialled ([`Connection::dialled_address`]).
+    /// when incoming requests arrive via a relay pairing. The session never proves its device to it: that takes a connection that says what it dialled ([`Connection::dialled_address`]).
     #[must_use]
     pub fn hub_address(mut self, address: impl Into<String>) -> Self {
         self.hub_address = Some(address.into());
         self
     }
 
-    /// The identity that answers when a hub asks the session to prove which device it speaks for. A session that gossips over a connection it dialled answers for its own identity without this; one that announces itself with [`Session::announce`] needs it.
+    /// The identity that answers when a hub asks the session to prove which device it speaks for. A session that gossips over a connection it dialled answers for its own identity without this; one that announces itself with [`Session::announce`] needs it. No session answers over a connection that was accepted or does not say what it dialled ([`Connection::dialled_address`]): the answer would name a hub the session cannot know it is talking to.
     #[must_use]
     pub fn proving(mut self, identity: Arc<dyn Identity>) -> Self {
         self.proving = Some(identity);
@@ -1140,17 +1140,11 @@ impl Session {
         }
         let mut connection = connection;
         let authenticated_peer = connection.peer_device_id();
+        let accepted = gossip.as_ref().is_some_and(|gossip| gossip.accepted);
         let prover = proving
-            .or_else(|| {
-                let gossip = gossip.as_ref().filter(|gossip| !gossip.accepted)?;
-                Some(Arc::clone(&gossip.identity))
-            })
-            .zip(
-                connection
-                    .dialled_address()
-                    .map(str::to_owned)
-                    .or_else(|| hub_address.clone()),
-            )
+            .or_else(|| Some(Arc::clone(&gossip.as_ref()?.identity)))
+            .zip(connection.dialled_address().map(str::to_owned))
+            .filter(|_| !accepted)
             .map(|(identity, address)| Prover { identity, address });
         let inbound = connection.receive()?;
         let shared: SharedConnection = Arc::new(AsyncMutex::new(connection));
