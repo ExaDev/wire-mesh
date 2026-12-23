@@ -236,6 +236,7 @@ async fn join(home: &Home, address: String, token: &PathBuf) -> Outcome<Membersh
         token: Some(token),
         domains: vec!["core/management".to_owned()],
         registry: HandlerRegistry::new(),
+        direct: None,
     })
     .await?)
 }

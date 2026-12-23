@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 use wire_mesh_core::adapters::{
-    MemoryStorage, NodeIdentity, SystemClock, TlsIdentity, TlsTransport,
+    HolePunchConfig, HolePuncher, MemoryStorage, NodeIdentity, SystemClock, TlsIdentity,
+    TlsTransport,
 };
 use wire_mesh_core::domain::cose::sign_cose_sign1;
+use wire_mesh_core::domain::direct_paths::DirectOptions;
 use wire_mesh_core::domain::mint::{
     mint_capability_token, mint_revocation_entry, MintCapabilityToken, MintError, MintRefusal,
 };
@@ -123,6 +125,15 @@ impl Running {
         identity: &Arc<NodeIdentity>,
         token: Option<CoseSign1>,
     ) -> Result<Membership, JoinError> {
+        self.join_with(identity, token, None).await
+    }
+
+    async fn join_with(
+        &self,
+        identity: &Arc<NodeIdentity>,
+        token: Option<CoseSign1>,
+        direct: Option<DirectOptions>,
+    ) -> Result<Membership, JoinError> {
         join_relay(JoinRelay {
             address: self.relay.address().to_owned(),
             relay: *self.identity.device_id(),
@@ -130,6 +141,7 @@ impl Running {
             token,
             domains: vec!["core/management".to_owned()],
             registry: HandlerRegistry::new(),
+            direct,
         })
         .await
     }
@@ -253,6 +265,53 @@ async fn mint(token: Custom<'_>) -> CoseSign1 {
     })
     .await
     .expect("mint")
+}
+
+#[tokio::test]
+async fn members_that_ask_for_direct_paths_open_one_which_ends_with_the_membership() {
+    let relay = start(RelayOptions::default()).await;
+    let (member, other) = (peer(), peer());
+    // The relay is the STUN server too.
+    let direct = DirectOptions {
+        finder: Arc::new(HolePuncher::new(HolePunchConfig {
+            bind: "127.0.0.1:0".parse().expect("address"),
+            stun_servers: vec![relay.relay.address().to_owned()],
+        })),
+        may_connect: Arc::new(|_| true),
+        clock: Arc::new(SystemClock),
+    };
+    let mut joined = Vec::new();
+    for identity in [&member, &other] {
+        let token = relay.grant(identity).await;
+        joined.push(
+            relay
+                .join_with(identity, Some(token), Some(direct.clone()))
+                .await
+                .expect("joined"),
+        );
+    }
+    let mut far = joined.pop().expect("two joined");
+    let mut near = joined.pop().expect("two joined");
+    reach(&near, &other).await;
+    let opened = |peer: &NodeIdentity| SessionEvent::DirectPathOpened {
+        peer: *peer.device_id(),
+    };
+    told(&mut near, opened(&other)).await;
+    told(&mut far, opened(&member)).await;
+    reach(&near, &other).await;
+    assert!(near.session.is_direct(other.device_id()));
+    drop(relay);
+    disconnected(&mut near).await;
+    assert!(!near.session.is_direct(other.device_id()));
+}
+
+/// Waits for `membership` to report `wanted`.
+async fn told(membership: &mut Membership, wanted: SessionEvent) {
+    tokio::time::timeout(STEP, async {
+        while membership.events.recv().await.expect("the session goes on") != wanted {}
+    })
+    .await
+    .expect("the event came");
 }
 
 #[tokio::test]
