@@ -35,6 +35,8 @@ crates/
                                Not interoperable with the CBOR protocol above.
   wire-mesh-domains/           Domain multiplexing for kernel streams.
   wire-mesh-tokio/             The kernel format over Tokio TCP, with cluster RPC.
+  wire-mesh-crosshost/         The cross-host binary: runs every module between separate machines and
+                               reports which work (see Checking across machines).
   wire-mesh-bindings/          The C ABI of the kernel's frame header.
   xtask/                       Repository tasks: kernel vectors, SDK emission and the source guards.
 ```
@@ -57,6 +59,19 @@ cargo run --bin conformance-check
 ```
 
 The root `justfile` already dispatches the workspace checks (`just build`, `just test`, `just lint`, `just conformance`); `just conformance` runs this binary.
+
+## Checking across machines
+
+`cross-host` runs identity, tokens and delegation, revocation, gossip, data sync, the hub mailbox, the relay, the secure channel, bulk transfer, streams and threshold signing between separate processes, each with the cases it must refuse. CI runs it on one machine, which cannot show what a network does. To run it across machines, start a hub and two nodes, each on an address the others can reach, then the check:
+
+```
+cross-host hub 192.0.2.1:7000
+cross-host node 192.0.2.2:7000 192.0.2.1:7000
+cross-host node 192.0.2.3:7000 192.0.2.1:7000
+cross-host check 192.0.2.1:7000 192.0.2.2:7000 192.0.2.3:7000
+```
+
+A hub also listens on the next port and a node on the next two. They answer anyone who connects, so run them on a network you trust and stop them afterwards. A module known not to work is printed as `KNOWN` with the issue tracking it. The run fails when one starts to work, except for `streams`, which has nothing to serve one from until a session does. On macOS, keep the shell that started a hub or a node open: a process left behind by a closed `ssh` session can lose its connections.
 
 ## Publishing
 

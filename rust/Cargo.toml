@@ -11,6 +11,7 @@ members = [
     "crates/wire-mesh-bindings",
     "crates/wire-mesh-domains",
     "crates/wire-mesh-tokio",
+    "crates/wire-mesh-crosshost",
     "crates/xtask",
 ]
 

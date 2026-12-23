@@ -1,0 +1,31 @@
+[package]
+name = "wire-mesh-crosshost"
+description = "The cross-host check: runs every wire-mesh module between separate processes or separate machines and reports which work"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+
+[[bin]]
+name = "cross-host"
+path = "src/main.rs"
+
+[dependencies]
+wire-mesh-wire = { path = "../wire-mesh-wire" }
+wire-mesh-core = { path = "../wire-mesh-core" }
+wire-mesh-threshold = { path = "../wire-mesh-threshold" }
+wire-mesh-kernel = { path = "../wire-mesh-kernel" }
+wire-mesh-tokio = { path = "../wire-mesh-tokio" }
+# The types of the kernel transport's own interface, at the revision wire-mesh-tokio uses.
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "e88d8d3c9f95805e465064389b3cbc48cc26a348" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "e88d8d3c9f95805e465064389b3cbc48cc26a348" }
+frost-ed25519 = { workspace = true }
+async-trait = { workspace = true }
+futures-core = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true
