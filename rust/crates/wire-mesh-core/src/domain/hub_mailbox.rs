@@ -211,6 +211,24 @@ impl HubMailbox {
         Ok(self.storage.get(&log_bytes_key(device)).await?.is_some())
     }
 
+    /// Notes that `devices` have announced themselves at `now_ms`, so that the log of one that has nothing new to write is not taken for abandoned.
+    ///
+    /// # Errors
+    ///
+    /// Propagates storage I/O failures from `KeyValueStorage`.
+    pub async fn heard_from(&self, devices: &[DeviceId], now_ms: u64) -> Result<(), CoreError> {
+        let mut writing = self.writing.lock().await;
+        let mut logs = match writing.take() {
+            Some(logs) => logs,
+            None => self.load(now_ms).await?,
+        };
+        for device in devices {
+            self.hear(&mut logs, device, now_ms).await?;
+        }
+        *writing = Some(logs);
+        Ok(())
+    }
+
     /// Handles one incoming `core/data` frame. A `DataHave` is answered with a
     /// `DataRequest` for what the log lacks, a `DataRequest` with
     /// `DataEntries`, and a `DataReset` with a `DataHave` once the log is
@@ -304,16 +322,16 @@ impl HubMailbox {
             .await
     }
 
-    /// Notes that the sender's log, if there is one, is still in use.
-    async fn hear(&self, logs: &mut Logs, sender: &MailboxSender<'_>) -> Result<(), CoreError> {
-        let Some(log) = logs.get_mut(&sender.device) else {
+    /// Notes that `device`'s log, if there is one, is still in use.
+    async fn hear(&self, logs: &mut Logs, device: &DeviceId, now_ms: u64) -> Result<(), CoreError> {
+        let Some(log) = logs.get_mut(device) else {
             return Ok(());
         };
-        if sender.now_ms.saturating_sub(log.heard_at_ms) < HEARD_GRANULARITY_MS {
+        if now_ms.saturating_sub(log.heard_at_ms) < HEARD_GRANULARITY_MS {
             return Ok(());
         }
-        log.heard_at_ms = sender.now_ms;
-        self.write_info(&sender.device, log).await
+        log.heard_at_ms = now_ms;
+        self.write_info(device, log).await
     }
 
     /// Whether a log of `sender`'s, which has none, can be started.
@@ -393,7 +411,7 @@ impl HubMailbox {
         frame: &DataHaveFrame,
     ) -> Result<Result<Option<Frame>, MailboxRefusalReason>, CoreError> {
         if logs.contains_key(&frame.peer) {
-            self.hear(logs, sender).await?;
+            self.hear(logs, &sender.device, sender.now_ms).await?;
         } else if let Room::None(reason) = self.room(logs, sender).await? {
             return Ok(Err(reason));
         }
@@ -432,7 +450,7 @@ impl HubMailbox {
             return Ok(Err(MailboxRefusalReason::Gap));
         }
         if logs.contains_key(&frame.peer) {
-            self.hear(logs, sender).await?;
+            self.hear(logs, &sender.device, sender.now_ms).await?;
         } else if let Err(reason) = self.start(logs, sender).await? {
             return Ok(Err(reason));
         }
@@ -460,7 +478,7 @@ impl HubMailbox {
             self.storage
                 .set(&log_bytes_key(&frame.peer), encode_count(0))
                 .await?;
-            self.hear(logs, sender).await?;
+            self.hear(logs, &sender.device, sender.now_ms).await?;
         }
         Ok(Frame::DataHave(DataHaveFrame {
             peer: frame.peer,
