@@ -3,7 +3,9 @@
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity, StunResponder, TcpTransport};
+use wire_mesh_core::adapters::{
+    MemoryStorage, MonotonicClock, NodeIdentity, StunResponder, TcpTransport,
+};
 use wire_mesh_core::domain::hub_mailbox::{HubMailbox, MailboxLimits};
 use wire_mesh_core::domain::relay_hub::{MailboxRefusal, RelayHub, RelayHubOptions};
 use wire_mesh_core::domain::session::{
@@ -137,8 +139,10 @@ pub async fn run(listen: &str) -> Outcome<()> {
     let reflecting = StunResponder::bind(address).await?;
     let seen = Seen::default();
     let refusals = Arc::new(Mutex::new(Vec::new()));
-    let mut options =
-        RelayHubOptions::new(Arc::new(NodeIdentity::generate_ed25519()) as Arc<dyn Identity>);
+    let mut options = RelayHubOptions::new(
+        Arc::new(NodeIdentity::generate_ed25519()) as Arc<dyn Identity>,
+        Arc::new(MonotonicClock::new()),
+    );
     options.mailbox = Some(HubMailbox::new(
         Arc::new(MemoryStorage::new()),
         MailboxLimits::default(),

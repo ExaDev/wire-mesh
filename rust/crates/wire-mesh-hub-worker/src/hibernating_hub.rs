@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use futures_core::Stream;
 use wire_mesh_core::domain::{
-    HubConnection, HubMailbox, RelayConnectionRestore, RelayHub, RelayHubOptions,
+    AdvertRefusalReason, HubConnection, HubMailbox, RelayConnectionRestore, RelayHub,
+    RelayHubOptions,
 };
-use wire_mesh_core::ports::{Connection, CoreError};
+use wire_mesh_core::ports::{Clock, Connection, CoreError};
 use wire_mesh_wire::value::CborValue;
 use wire_mesh_wire::{decode_message, encode_frame, Frame, MessageFault};
 
@@ -133,25 +134,35 @@ pub struct HibernatingHub<S> {
 }
 
 impl<S: HubSocket> HibernatingHub<S> {
-    /// Builds the hub over `survivors`, every socket the runtime still holds, with `mailbox` as the store of other devices' logs.
+    /// Builds the hub over `survivors`, every socket the runtime still holds, with `mailbox` as the store of other devices' logs and `clock` as the time.
     ///
     /// All the survivors are registered before any pairing is restored, because a pairing names its peer by device, and the peer is another survivor. A survivor whose state cannot be read is closed: its client believes itself paired and would wait for ever, where a closed one connects again.
     #[must_use]
-    pub fn new(survivors: Vec<(SocketId, S)>, mailbox: HubMailbox, report: Report) -> Self {
+    pub fn new(
+        survivors: Vec<(SocketId, S)>,
+        mailbox: HubMailbox,
+        clock: Arc<dyn Clock>,
+        report: Report,
+    ) -> Self {
         let sockets: Shared<S> = Arc::new(Mutex::new(Sockets {
             held: HashMap::new(),
             by_connection: HashMap::new(),
         }));
         let hub = Arc::new_cyclic(|hub: &Weak<RelayHub>| {
-            let mut options = RelayHubOptions::new(Arc::new(Verifier::new()));
+            let mut options = RelayHubOptions::new(Arc::new(Verifier::new()), clock);
             options.extension_policy = Some(public_hub_advert_policy());
             options.mailbox = Some(mailbox);
             let refused = Arc::clone(&report);
             options.on_advert_refused = Some(Arc::new(move |refusal| {
-                refused(&format!(
-                    "refused an advert carrying the extension \"{}\"",
-                    refusal.key
-                ));
+                refused(&match refusal.reason {
+                    AdvertRefusalReason::Extension(key) => {
+                        format!("refused an advert carrying the extension \"{key}\"")
+                    }
+                    AdvertRefusalReason::TooLong => "refused an advert for its length".to_owned(),
+                    AdvertRefusalReason::OverLimit { adverts } => {
+                        format!("ignored {adverts} adverts beyond what a connection may send")
+                    }
+                });
             }));
             let refused = Arc::clone(&report);
             options.on_mailbox_refused = Some(Arc::new(move |refusal| {

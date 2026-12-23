@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, RwLock};
 use tokio::time::Instant;
 use wire_mesh_core::adapters::{NodeIdentity, StunResponder, TlsTransport};
-use wire_mesh_core::domain::gossip_directory::MAX_ADVERT_BYTES;
+use wire_mesh_core::domain::gossip_directory::is_admissible_length;
 use wire_mesh_core::domain::{
     RelayHub, RelayHubOptions, RevocationCheck, RevocationStore, RevocationUnavailable,
     RevocationView,
@@ -25,7 +25,7 @@ use wire_mesh_wire::management::{
 use wire_mesh_wire::tokens::CoseSign1;
 use wire_mesh_wire::transport::{GossipFrame, PeerAdvert, PingFrame};
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
-use wire_mesh_wire::{encode_frame, Frame};
+use wire_mesh_wire::Frame;
 
 use crate::admission::{is_relay_use, verify_relay_admission, Admission, AdmissionRefusal};
 use crate::link::Link;
@@ -149,11 +149,8 @@ fn own_advert(gossip: GossipFrame, device: DeviceId) -> Option<PeerAdvert> {
         .peers
         .into_iter()
         .rfind(|advert| advert.device == device)?;
-    let measured = encode_frame(&Frame::Gossip(GossipFrame {
-        peers: vec![advert.clone()],
-    }));
     // The bound a session's own directory puts on an advert, so a longer one would reach nobody.
-    (measured.len() <= MAX_ADVERT_BYTES).then_some(advert)
+    is_admissible_length(&advert).then_some(advert)
 }
 
 fn announcement(advert: PeerAdvert) -> Frame {
@@ -401,7 +398,8 @@ impl Relay {
         let transport = TlsTransport::new(tls_identity(&identity)?).require_client_cert(true);
         let shared = Arc::new(Shared {
             hub: RelayHub::new(RelayHubOptions::new(
-                Arc::clone(&identity) as Arc<dyn Identity>
+                Arc::clone(&identity) as Arc<dyn Identity>,
+                Arc::clone(&clock),
             )),
             identity,
             clock,

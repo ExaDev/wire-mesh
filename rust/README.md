@@ -137,7 +137,7 @@ The relay's address must be reachable from every member's network, so a relay be
 
 ## The hosted hub
 
-`wire-mesh-hub-worker` is the hub at `mesh.exadev.io`: `RelayHub` and `HubMailbox` as a Cloudflare Worker with one Durable Object, serving the web console on the same origin. Anyone can connect to it and read its directory, so it carries only the advert extensions in `src/advert_policy.rs`, each in an exact shape, and its mailbox is bounded by `src/mailbox_limits.rs`. An application that must keep a name or a room private keeps it out of its advert.
+`wire-mesh-hub-worker` is the hub at `mesh.exadev.io`: `RelayHub` and `HubMailbox` as a Cloudflare Worker with one Durable Object, serving the web console on the same origin. Anyone can connect to it and read its directory, so it carries only the advert extensions in `src/advert_policy.rs`, each in an exact shape, and its mailbox is bounded by `src/mailbox_limits.rs`. Every `RelayHub` bounds what one connection gossips (`AdvertLimits`): how many devices it announces, how long an advert is and how often it sends one. What is beyond a limit is ignored, and the connection stays open. An application that must keep a name or a room private keeps it out of its advert.
 
 The runtime discards the object when it is idle and keeps its sockets open, so each connection's relay state is kept on its own socket and a pairing outlives the object. That holds across a deployment too, so every version must read what the others keep there (`src/attachment.rs`). Stored logs belong to the Durable Object class and object name in `wrangler.toml` and `src/entry.rs`; changing either loses them.
 
