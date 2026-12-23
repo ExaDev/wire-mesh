@@ -403,6 +403,18 @@ impl CborValue {
     }
 }
 
+/// Whether `bytes` are exactly one canonical CBOR item. An item no wire type uses (a tag, a float, `undefined` or another simple value) counts as canonical where it is met, and what follows it is not examined, since [`CborValue`] cannot hold it.
+pub(crate) fn is_one_canonical_item(bytes: &[u8]) -> bool {
+    let mut d = Decoder::new(bytes);
+    match CborValue::decode_strict(&mut d) {
+        Ok(_) => d.position() == bytes.len(),
+        Err(DecodeError::UnexpectedType { .. }) => bytes
+            .get(d.position())
+            .is_some_and(|head| matches!(head, 0xc0..=0xdb | 0xe0..=0xfb)),
+        Err(_) => false,
+    }
+}
+
 impl Encode<()> for CborValue {
     fn encode<W: minicbor::encode::Write>(
         &self,
@@ -489,6 +501,30 @@ mod tests {
             Err(DecodeError::Constraint("arrays and maps nested too deeply"))
         );
         assert!(nested(1 << 20).is_err());
+    }
+
+    #[test]
+    fn canonical_items_are_told_from_broken_bytes() {
+        for canonical in [
+            &[0xa0][..],
+            &[0x82, 0x01, 0x61, 0x61],
+            &[0xf9, 0x3c, 0x00],
+            &[0xc0, 0x60],
+            &[0xf7],
+        ] {
+            assert!(is_one_canonical_item(canonical), "{canonical:02x?}");
+        }
+        for broken in [
+            &[][..],
+            &[0xff],
+            &[0x9f, 0xff],
+            &[0x18, 0x01],
+            &[0x82, 0x01],
+            &[0x01, 0x01],
+            &[0xa2, 0x61, 0x62, 0x01, 0x61, 0x61, 0x01],
+        ] {
+            assert!(!is_one_canonical_item(broken), "{broken:02x?}");
+        }
     }
 
     /// CDE orders map keys by encoded length first, then bytewise on the
