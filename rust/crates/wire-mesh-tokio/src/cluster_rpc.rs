@@ -2,7 +2,7 @@
 //! Authenticated multi-daemon cluster RPC, persistent quorum/WAL sync, and
 //! Unix-socket (`fabricd.sock`) transport built over `wire-mesh-tokio`.
 //!
-//! Between hosts every connection is TLS 1.3 with each node's Ed25519 key certified at both ends. A node dials a peer by the key it registered for it, and serves a request only when the connection proved the key of the request's sender, so a signed envelope counts for nothing on any other connection. The Unix socket carries bare envelopes and is guarded by its file permissions.
+//! Between hosts every connection is TLS 1.3 with each node's Ed25519 key certified at both ends. A node dials a peer by the key it registered for it, and serves a request only when the connection proved the key of the request's sender, so a signed envelope counts for nothing on any other connection. Every log entry is signed by its author, so one passed on by another node is as good as from the author itself. The Unix socket carries bare envelopes and is guarded by its file permissions.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -10,7 +10,8 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -18,16 +19,20 @@ use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
 use fabric_traits::{FabricError, FabricResult};
 use minicbor::{Decode, Encode};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
 use wire_mesh_core::adapters::listener::{accept_until_fatal, ListenerStatus};
 use wire_mesh_core::adapters::node_identity::derive_device_id_from_public_key;
 use wire_mesh_core::adapters::{AuthenticatedStream, TlsIdentity, TlsTransport};
 use wire_mesh_core::ports::{CoreError, Stopped};
+use wire_mesh_kernel::state::MAX_TERM_ADVANCE;
 use wire_mesh_wire::identity::DeviceId;
 
 use crate::core_error;
+use crate::patience::{read_body, write_frame, Limits, Probation, STRANGER_FRAME_LEN};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -37,6 +42,13 @@ use tokio::net::{UnixListener, UnixStream};
 /// Safety limit on a single framed cluster RPC envelope (`16 MiB`).
 pub const MAX_RPC_FRAME_LEN: usize = 16 * 1024 * 1024;
 
+/// The longest key and value, together, of one quorum WAL entry.
+pub const MAX_WAL_ENTRY_LEN: usize = 1024 * 1024;
+
+/// How much of the log one `QuorumWalSyncResp` carries, leaving room in its frame for what surrounds the entries.
+const MAX_SYNC_PAGE_LEN: usize = MAX_RPC_FRAME_LEN / 2;
+
+const ENTRY_SIGN_DOMAIN: &[u8] = b"wire-mesh/quorum-wal-entry/v1";
 const RPC_SIGN_DOMAIN: &[u8] = b"wire-mesh/cluster-rpc/v1";
 
 /// Typed operation discriminator carried inside each signed `ClusterRpcEnvelope`.
@@ -136,6 +148,66 @@ pub struct QuorumWalEntry {
     pub value: Vec<u8>,
     #[n(6)]
     pub boot_ms: u64,
+    /// The author's signature over everything above.
+    #[cbor(n(7), with = "minicbor::bytes")]
+    pub signature: [u8; 64],
+}
+
+impl QuorumWalEntry {
+    /// An entry of `author_host_id`, whose key is `signing_key`.
+    pub fn sign(
+        signing_key: &SigningKey,
+        author_host_id: HostId,
+        (term, index): (u64, u64),
+        key: String,
+        value: Vec<u8>,
+    ) -> Self {
+        let mut entry = Self {
+            term,
+            index,
+            author_host_id,
+            key,
+            value,
+            boot_ms: BootTime::now().as_millis(),
+            signature: [0; 64],
+        };
+        entry.signature = signing_key.sign(&entry.signing_digest()).to_bytes();
+        entry
+    }
+
+    fn signing_digest(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(ENTRY_SIGN_DOMAIN);
+        h.update(&self.term.to_be_bytes());
+        h.update(&self.index.to_be_bytes());
+        h.update(&self.author_host_id.0);
+        h.update(&(self.key.len() as u64).to_be_bytes());
+        h.update(self.key.as_bytes());
+        h.update(&(self.value.len() as u64).to_be_bytes());
+        h.update(&self.value);
+        h.update(&self.boot_ms.to_be_bytes());
+        *h.finalize().as_bytes()
+    }
+
+    /// Fails unless the holder of `author_key` signed this entry and its key and value are no longer than [`MAX_WAL_ENTRY_LEN`].
+    fn check(&self, author_key: &VerifyingKey) -> FabricResult<()> {
+        if self.len() > MAX_WAL_ENTRY_LEN {
+            return Err(FabricError::InvalidState(format!(
+                "a quorum WAL entry of {} bytes exceeds {MAX_WAL_ENTRY_LEN}",
+                self.len()
+            )));
+        }
+        author_key
+            .verify(
+                &self.signing_digest(),
+                &Signature::from_bytes(&self.signature),
+            )
+            .map_err(|e| FabricError::Denied(format!("quorum WAL entry signature invalid: {e}")))
+    }
+
+    fn len(&self) -> usize {
+        self.key.len() + self.value.len()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -294,60 +366,86 @@ impl PersistentQuorumWal {
         &self.snapshot.entries
     }
 
-    pub fn entries_from(&self, from_index: u64) -> Vec<QuorumWalEntry> {
+    /// The entries from `from_index` on, as many as fit in one `QuorumWalSyncResp`.
+    pub fn page_from(&self, from_index: u64) -> Vec<QuorumWalEntry> {
+        // Allows for the encoding of an entry's other fields.
+        let cost = |entry: &QuorumWalEntry| entry.len() + 256;
+        let mut left = MAX_SYNC_PAGE_LEN;
         self.snapshot
             .entries
             .iter()
             .filter(|e| e.index >= from_index)
+            .take_while(|e| {
+                let fits = cost(e) <= left;
+                left = left.saturating_sub(cost(e));
+                fits
+            })
             .cloned()
             .collect()
     }
 
+    /// Appends an entry of this node's own, whose key is `signing_key`.
     pub fn prepare_local_entry(
         &mut self,
+        signing_key: &SigningKey,
         author_host_id: HostId,
         key: String,
         value: Vec<u8>,
     ) -> FabricResult<QuorumWalEntry> {
-        let next_idx = self.snapshot.commit_index.saturating_add(1);
-        let entry = QuorumWalEntry {
-            term: self.snapshot.term,
-            index: next_idx,
-            author_host_id,
-            key,
-            value,
-            boot_ms: BootTime::now().as_millis(),
-        };
-        self.snapshot.entries.push(entry.clone());
-        self.snapshot.commit_index = next_idx;
-        self.flush()?;
+        let place = (self.snapshot.term, self.next_index()?);
+        let entry = QuorumWalEntry::sign(signing_key, author_host_id, place, key, value);
+        self.apply_entry(entry.clone(), &signing_key.verifying_key())?;
         Ok(entry)
     }
 
-    pub fn apply_entry(&mut self, entry: QuorumWalEntry) -> FabricResult<()> {
-        if let Some(existing) = self
-            .snapshot
-            .entries
-            .iter()
-            .find(|e| e.index == entry.index)
-        {
-            if existing.key != entry.key || existing.value != entry.value {
-                return Err(FabricError::InvalidState(format!(
-                    "conflicting quorum WAL entry at index {}",
-                    entry.index
-                )));
+    fn next_index(&self) -> FabricResult<u64> {
+        self.snapshot
+            .commit_index
+            .checked_add(1)
+            .ok_or_else(|| FabricError::InvalidState("the quorum WAL is full".into()))
+    }
+
+    /// Appends `entry`, which must be signed by the holder of `author_key` and come next in the log, and returns whether it was not there already.
+    pub fn apply_entry(
+        &mut self,
+        entry: QuorumWalEntry,
+        author_key: &VerifyingKey,
+    ) -> FabricResult<bool> {
+        entry.check(author_key)?;
+        if entry.index <= self.snapshot.commit_index {
+            if self.snapshot.entries.contains(&entry) {
+                return Ok(false);
             }
-            return Ok(());
+            return Err(FabricError::InvalidState(format!(
+                "conflicting quorum WAL entry at index {}",
+                entry.index
+            )));
         }
-        if entry.term > self.snapshot.term {
-            self.snapshot.term = entry.term;
+        let next = self.next_index()?;
+        if entry.index != next {
+            return Err(FabricError::InvalidState(format!(
+                "quorum WAL entry {} does not follow the log, which needs {next}",
+                entry.index
+            )));
         }
-        if entry.index > self.snapshot.commit_index {
-            self.snapshot.commit_index = entry.index;
+        let advance = entry.term.checked_sub(self.snapshot.term);
+        if advance.is_none_or(|advance| advance > MAX_TERM_ADVANCE) {
+            return Err(FabricError::InvalidState(format!(
+                "quorum WAL entry of term {} does not follow term {}",
+                entry.term, self.snapshot.term
+            )));
         }
+        let before = (self.snapshot.term, self.snapshot.commit_index);
+        self.snapshot.term = entry.term;
+        self.snapshot.commit_index = entry.index;
         self.snapshot.entries.push(entry);
-        self.snapshot.entries.sort_by_key(|e| e.index);
-        self.flush()
+        if let Err(error) = self.flush() {
+            // What is not on disk was not appended.
+            self.snapshot.entries.pop();
+            (self.snapshot.term, self.snapshot.commit_index) = before;
+            return Err(error);
+        }
+        Ok(true)
     }
 
     fn flush(&self) -> FabricResult<()> {
@@ -374,7 +472,7 @@ impl PersistentQuorumWal {
     }
 }
 
-/// Write a single length-prefixed `ClusterRpcEnvelope` frame onto an async stream.
+/// Write a single length-prefixed `ClusterRpcEnvelope` frame onto an async stream. Fails when the far end takes no byte of it for 30 seconds.
 pub async fn write_rpc_frame<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     env: &ClusterRpcEnvelope,
@@ -389,40 +487,40 @@ pub async fn write_rpc_frame<W: AsyncWriteExt + Unpin>(
     }
     let len_u32 = u32::try_from(encoded.len())
         .map_err(|_| FabricError::InvalidState("rpc length overflow".into()))?;
-    writer
-        .write_all(&len_u32.to_be_bytes())
-        .await
-        .map_err(|e| FabricError::Transport(format!("write rpc len: {e}")))?;
-    writer
-        .write_all(&encoded)
-        .await
-        .map_err(|e| FabricError::Transport(format!("write rpc body: {e}")))?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| FabricError::Transport(format!("flush rpc frame: {e}")))
+    write_frame(writer, &[&len_u32.to_be_bytes(), &encoded[..]].concat()).await
 }
 
-/// Read a single length-prefixed `ClusterRpcEnvelope` frame from an async stream.
+/// Read a single length-prefixed `ClusterRpcEnvelope` frame from an async stream. Waits as long as it takes for one to start, and fails when no byte of its body comes for 30 seconds.
 pub async fn read_rpc_frame<R: AsyncReadExt + Unpin>(
     reader: &mut R,
 ) -> FabricResult<ClusterRpcEnvelope> {
+    let body_len = read_rpc_len(reader).await?;
+    read_rpc_body(reader, body_len, MAX_RPC_FRAME_LEN).await
+}
+
+/// Waits for a frame to start and returns the length its prefix states.
+async fn read_rpc_len<R: AsyncReadExt + Unpin>(reader: &mut R) -> FabricResult<usize> {
     let mut len_buf = [0u8; 4];
     reader
         .read_exact(&mut len_buf)
         .await
         .map_err(|e| FabricError::Transport(format!("read rpc len: {e}")))?;
-    let body_len = u32::from_be_bytes(len_buf) as usize;
-    if body_len == 0 || body_len > MAX_RPC_FRAME_LEN {
+    Ok(u32::from_be_bytes(len_buf) as usize)
+}
+
+/// Reads the rest of a frame whose prefix states `body_len`, refusing one longer than `limit`.
+async fn read_rpc_body<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    body_len: usize,
+    limit: usize,
+) -> FabricResult<ClusterRpcEnvelope> {
+    if body_len == 0 || body_len > limit {
         return Err(FabricError::InvalidState(format!(
             "invalid rpc frame length {body_len}"
         )));
     }
-    let mut buf = vec![0u8; body_len];
-    reader
-        .read_exact(&mut buf)
-        .await
-        .map_err(|e| FabricError::Transport(format!("read rpc body: {e}")))?;
+    let mut buf = Vec::new();
+    read_body(reader, &mut buf, body_len).await?;
     minicbor::decode(&buf)
         .map_err(|e| FabricError::InvalidState(format!("decode rpc envelope: {e}")))
 }
@@ -430,6 +528,8 @@ pub async fn read_rpc_frame<R: AsyncReadExt + Unpin>(
 #[derive(Debug, Clone)]
 struct PeerRecord {
     verifying_key: VerifyingKey,
+    /// [`device_id_of`] its key.
+    device: DeviceId,
     addr: SocketAddr,
 }
 
@@ -460,7 +560,7 @@ pub struct ClusterRpcNode {
     signing_key: Arc<SigningKey>,
     verifying_key: VerifyingKey,
     tls: TlsTransport,
-    peers: Arc<AsyncMutex<BTreeMap<HostId, PeerRecord>>>,
+    peers: Arc<StdMutex<BTreeMap<HostId, PeerRecord>>>,
     authenticated_peers: Arc<AsyncMutex<BTreeSet<HostId>>>,
     pending_nonces: Arc<AsyncMutex<BTreeMap<HostId, [u8; 32]>>>,
     wal: Arc<AsyncMutex<PersistentQuorumWal>>,
@@ -471,6 +571,7 @@ pub struct ClusterRpcNode {
     unix_sock_path: Option<PathBuf>,
     shutdown_notify: Arc<Notify>,
     listening: ListenerStatus,
+    limits: Limits,
 }
 
 impl std::fmt::Debug for ClusterRpcNode {
@@ -493,6 +594,27 @@ impl ClusterRpcNode {
         tcp_bind: SocketAddr,
         unix_sock_path: Option<PathBuf>,
         custom_handler: Option<Arc<dyn ClusterRpcHandler>>,
+    ) -> FabricResult<Self> {
+        let place = (tcp_bind, unix_sock_path);
+        let limits = Limits::default();
+        Self::bind_with(
+            state_dir,
+            signing_key,
+            local_host_id,
+            place,
+            custom_handler,
+            limits,
+        )
+        .await
+    }
+
+    pub(crate) async fn bind_with(
+        state_dir: impl AsRef<Path>,
+        signing_key: SigningKey,
+        local_host_id: HostId,
+        (tcp_bind, unix_sock_path): (SocketAddr, Option<PathBuf>),
+        custom_handler: Option<Arc<dyn ClusterRpcHandler>>,
+        limits: Limits,
     ) -> FabricResult<Self> {
         let identity =
             TlsIdentity::from_ed25519_secret(signing_key.as_bytes()).map_err(core_error)?;
@@ -530,7 +652,7 @@ impl ClusterRpcNode {
             signing_key: Arc::new(signing_key),
             verifying_key,
             tls,
-            peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            peers: Arc::default(),
             authenticated_peers: Arc::new(AsyncMutex::new(BTreeSet::new())),
             pending_nonces: Arc::new(AsyncMutex::new(BTreeMap::new())),
             wal: Arc::new(AsyncMutex::new(wal)),
@@ -541,6 +663,7 @@ impl ClusterRpcNode {
             unix_sock_path,
             shutdown_notify: Arc::new(Notify::new()),
             listening: ListenerStatus::default(),
+            limits,
         };
 
         // Spawn TCP accept loop.
@@ -616,14 +739,26 @@ impl ClusterRpcNode {
 
     /// Register a trusted peer's Ed25519 verifying key and TCP address.
     pub async fn register_peer(&self, peer_id: HostId, vk: VerifyingKey, addr: SocketAddr) {
-        let mut peers = self.peers.lock().await;
-        peers.insert(
+        self.peers().insert(
             peer_id,
             PeerRecord {
                 verifying_key: vk,
+                device: device_id_of(&vk),
                 addr,
             },
         );
+    }
+
+    fn peers(&self) -> MutexGuard<'_, BTreeMap<HostId, PeerRecord>> {
+        // No code panics while it holds this.
+        self.peers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn peer(&self, peer_id: HostId) -> FabricResult<PeerRecord> {
+        self.peers()
+            .get(&peer_id)
+            .cloned()
+            .ok_or_else(|| FabricError::NotFound(format!("peer {peer_id:?} unregistered")))
     }
 
     pub async fn authenticated_peers(&self) -> Vec<HostId> {
@@ -658,32 +793,75 @@ impl ClusterRpcNode {
         sign_envelope(&self.signing_key, self.local_host_id, req_id, op, payload)
     }
 
-    async fn lookup_verifying_key(&self, sender: &HostId) -> FabricResult<VerifyingKey> {
-        if *sender == self.local_host_id {
+    fn lookup_verifying_key(&self, host: &HostId) -> FabricResult<VerifyingKey> {
+        if *host == self.local_host_id {
             return Ok(self.verifying_key);
         }
-        self.peers
-            .lock()
-            .await
-            .get(sender)
+        self.peers()
+            .get(host)
             .map(|rec| rec.verifying_key)
-            .ok_or_else(|| FabricError::Denied(format!("untrusted cluster rpc sender {sender:?}")))
+            .ok_or_else(|| FabricError::Denied(format!("untrusted cluster host {host:?}")))
+    }
+
+    /// Whether this node has a reason to keep a connection from `origin`.
+    fn knows(&self, origin: Origin) -> bool {
+        match origin {
+            Origin::Peer(proved) => self.peers().values().any(|peer| peer.device == proved),
+            #[cfg(unix)]
+            Origin::LocalSocket => true,
+        }
     }
 
     /// Opens a connection to `peer` that only the holder of its registered key can answer.
     async fn connect(&self, peer: &PeerRecord) -> FabricResult<AuthenticatedStream> {
-        self.tls
-            .connect_authenticated(peer.addr, device_id_of(&peer.verifying_key))
+        let dial = self.tls.connect_authenticated(peer.addr, peer.device);
+        timeout(self.limits.dial, dial)
             .await
+            .map_err(|_| FabricError::Transport(format!("no answer from {} in time", peer.addr)))?
             .map_err(core_error)
     }
 
+    /// Sends `peer` a request on `stream` and returns its answer, which must start within `limit` of the request being sent. However long either is, it may take as long as it keeps moving.
+    async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+        peer: &PeerRecord,
+        (op, payload): (ClusterRpcOp, Vec<u8>),
+        limit: Duration,
+    ) -> FabricResult<ClusterRpcEnvelope> {
+        let request = self.sign(op, payload);
+        write_rpc_frame(stream, &request).await?;
+        let body_len = timeout(limit, read_rpc_len(stream))
+            .await
+            .map_err(|_| FabricError::Transport(format!("{op:?} was not answered in time")))??;
+        let answer = read_rpc_body(stream, body_len, MAX_RPC_FRAME_LEN).await?;
+        verify_envelope(&answer, &peer.verifying_key)?;
+        if answer.op == ClusterRpcOp::Error {
+            return Err(FabricError::Denied(
+                String::from_utf8_lossy(&answer.payload).into_owned(),
+            ));
+        }
+        Ok(answer)
+    }
+
+    /// Answers requests until the connection ends. One whose other end this node does not [know](Self::knows) may send only short ones, and is closed once its time is up.
     async fn serve_stream<S>(&self, mut stream: S, origin: Origin) -> FabricResult<()>
     where
         S: AsyncReadExt + AsyncWriteExt + Unpin,
     {
+        let mut probation = Probation::new(self.limits.probation);
+        let is_known = || self.knows(origin);
         loop {
-            let env = match read_rpc_frame(&mut stream).await {
+            let reading = async {
+                let body_len = read_rpc_len(&mut stream).await?;
+                let limit = if is_known() {
+                    MAX_RPC_FRAME_LEN
+                } else {
+                    STRANGER_FRAME_LEN
+                };
+                read_rpc_body(&mut stream, body_len, limit).await
+            };
+            let env = match probation.wait(reading, is_known).await {
                 Ok(e) => e,
                 Err(_) => return Ok(()),
             };
@@ -709,7 +887,7 @@ impl ClusterRpcNode {
         env: ClusterRpcEnvelope,
         origin: Origin,
     ) -> FabricResult<(ClusterRpcOp, Vec<u8>)> {
-        let vk = self.lookup_verifying_key(&env.sender_host_id).await?;
+        let vk = self.lookup_verifying_key(&env.sender_host_id)?;
         if let Origin::Peer(proved) = origin {
             if proved != device_id_of(&vk) {
                 return Err(FabricError::Denied(
@@ -768,8 +946,18 @@ impl ClusterRpcNode {
             ClusterRpcOp::QuorumWalAppend => {
                 let entry: QuorumWalEntry = minicbor::decode(&env.payload)
                     .map_err(|e| FabricError::InvalidState(format!("decode wal entry: {e}")))?;
+                if entry.author_host_id != env.sender_host_id {
+                    return Err(FabricError::Denied(
+                        "a host may append only its own quorum WAL entries".into(),
+                    ));
+                }
+                // An entry can overtake the one before it, or follow one this node was down for.
+                let behind = self.wal.lock().await.next_index()? < entry.index;
+                if behind {
+                    self.sync_wal_from_peer(env.sender_host_id).await?;
+                }
                 let mut wal = self.wal.lock().await;
-                wal.apply_entry(entry)?;
+                wal.apply_entry(entry, &vk)?;
                 let idx_bytes = wal.commit_index().to_be_bytes().to_vec();
                 Ok((ClusterRpcOp::QuorumWalAppend, idx_bytes))
             }
@@ -780,7 +968,7 @@ impl ClusterRpcNode {
                 let resp = WalSyncResponse {
                     term: wal.term(),
                     commit_index: wal.commit_index(),
-                    entries: wal.entries_from(req.from_index),
+                    entries: wal.page_from(req.from_index),
                 };
                 let bytes = minicbor::to_vec(&resp)
                     .map_err(|e| FabricError::InvalidState(format!("encode wal sync resp: {e}")))?;
@@ -800,43 +988,35 @@ impl ClusterRpcNode {
         }
     }
 
-    /// Execute one verified request-response exchange over mutual TLS to `peer_id`.
+    /// Execute one verified request-response exchange over mutual TLS to `peer_id`, which has 30 seconds to start answering. [`Self::call_peer_within`] gives it another time.
     pub async fn call_peer(
         &self,
         peer_id: HostId,
         op: ClusterRpcOp,
         payload: Vec<u8>,
     ) -> FabricResult<ClusterRpcEnvelope> {
-        let rec = self
-            .peers
-            .lock()
+        self.call_peer_within(peer_id, op, payload, self.limits.call)
             .await
-            .get(&peer_id)
-            .cloned()
-            .ok_or_else(|| FabricError::NotFound(format!("peer {:?} unregistered", peer_id)))?;
-        let mut stream = self.connect(&rec).await?;
-        let req = self.sign(op, payload);
-        write_rpc_frame(&mut stream, &req).await?;
-        let resp = read_rpc_frame(&mut stream).await?;
-        verify_envelope(&resp, &rec.verifying_key)?;
-        if resp.op == ClusterRpcOp::Error {
-            return Err(FabricError::Denied(
-                String::from_utf8_lossy(&resp.payload).into_owned(),
-            ));
-        }
-        Ok(resp)
+    }
+
+    /// [`Self::call_peer`], giving the peer up to `limit` to start answering once it has the request, for a request that takes long to serve.
+    pub async fn call_peer_within(
+        &self,
+        peer_id: HostId,
+        op: ClusterRpcOp,
+        payload: Vec<u8>,
+        limit: Duration,
+    ) -> FabricResult<ClusterRpcEnvelope> {
+        let peer = self.peer(peer_id)?;
+        let mut stream = self.connect(&peer).await?;
+        self.exchange(&mut stream, &peer, (op, payload), limit)
+            .await
     }
 
     /// Perform two-step mutual Ed25519 challenge-response handshake with `peer_id`.
     pub async fn authenticate_peer(&self, peer_id: HostId) -> FabricResult<()> {
-        let rec = self
-            .peers
-            .lock()
-            .await
-            .get(&peer_id)
-            .cloned()
-            .ok_or_else(|| FabricError::NotFound(format!("peer {:?} unregistered", peer_id)))?;
-        let mut stream = self.connect(&rec).await?;
+        let peer = self.peer(peer_id)?;
+        let mut stream = self.connect(&peer).await?;
 
         let client_nonce = self.next_nonce();
         let chal_req = ChallengeRequest {
@@ -846,17 +1026,11 @@ impl ClusterRpcNode {
         };
         let chal_bytes = minicbor::to_vec(&chal_req)
             .map_err(|e| FabricError::InvalidState(format!("encode challenge: {e}")))?;
-        let env1 = self.sign(ClusterRpcOp::HandshakeChallenge, chal_bytes);
-        write_rpc_frame(&mut stream, &env1).await?;
-
-        let env2 = read_rpc_frame(&mut stream).await?;
-        verify_envelope(&env2, &rec.verifying_key)?;
-        if env2.op == ClusterRpcOp::Error {
-            return Err(FabricError::Denied(
-                String::from_utf8_lossy(&env2.payload).into_owned(),
-            ));
-        }
-        let chal_resp: ChallengeResponse = minicbor::decode(&env2.payload)
+        let challenge = (ClusterRpcOp::HandshakeChallenge, chal_bytes);
+        let answer = self
+            .exchange(&mut stream, &peer, challenge, self.limits.call)
+            .await?;
+        let chal_resp: ChallengeResponse = minicbor::decode(&answer.payload)
             .map_err(|e| FabricError::InvalidState(format!("decode challenge resp: {e}")))?;
         if chal_resp.server_host_id != peer_id || chal_resp.client_nonce_echo != client_nonce {
             return Err(FabricError::Denied("handshake challenge mismatch".into()));
@@ -868,72 +1042,80 @@ impl ClusterRpcNode {
         };
         let confirm_bytes = minicbor::to_vec(&confirm)
             .map_err(|e| FabricError::InvalidState(format!("encode auth confirm: {e}")))?;
-        let env3 = self.sign(ClusterRpcOp::HandshakeAuth, confirm_bytes);
-        write_rpc_frame(&mut stream, &env3).await?;
-
-        let env4 = read_rpc_frame(&mut stream).await?;
-        verify_envelope(&env4, &rec.verifying_key)?;
-        if env4.op == ClusterRpcOp::Error {
-            return Err(FabricError::Denied(
-                String::from_utf8_lossy(&env4.payload).into_owned(),
-            ));
-        }
+        let confirmation = (ClusterRpcOp::HandshakeAuth, confirm_bytes);
+        self.exchange(&mut stream, &peer, confirmation, self.limits.call)
+            .await?;
         self.authenticated_peers.lock().await.insert(peer_id);
         Ok(())
     }
 
-    /// Append a quorum WAL entry locally and replicate across registered peers until `(N/2)+1` acks.
+    /// Append a quorum WAL entry locally and replicate it to every registered peer at once, returning after `(N/2)+1` acks. The peers that have not answered by then still receive it.
     pub async fn append_quorum_entry(
         &self,
         key: impl Into<String>,
         value: Vec<u8>,
     ) -> FabricResult<QuorumWalEntry> {
-        let entry = {
-            let mut wal = self.wal.lock().await;
-            wal.prepare_local_entry(self.local_host_id, key.into(), value)?
-        };
+        let entry = self.wal.lock().await.prepare_local_entry(
+            &self.signing_key,
+            self.local_host_id,
+            key.into(),
+            value,
+        )?;
         let encoded_entry = minicbor::to_vec(&entry)
             .map_err(|e| FabricError::InvalidState(format!("encode wal entry: {e}")))?;
-        let peer_ids: Vec<HostId> = self.peers.lock().await.keys().copied().collect();
+        let peer_ids: Vec<HostId> = self.peers().keys().copied().collect();
         let total_nodes = peer_ids.len() + 1;
         let needed_acks = (total_nodes / 2) + 1;
         let mut acks = 1usize; // local durable write counts as 1
-        for pid in peer_ids {
-            if self
-                .call_peer(pid, ClusterRpcOp::QuorumWalAppend, encoded_entry.clone())
-                .await
-                .is_ok()
-            {
-                acks += 1;
+        let mut calls = JoinSet::new();
+        for peer_id in peer_ids {
+            let node = self.clone();
+            let payload = encoded_entry.clone();
+            calls.spawn(async move {
+                node.call_peer(peer_id, ClusterRpcOp::QuorumWalAppend, payload)
+                    .await
+                    .is_ok()
+            });
+        }
+        while acks < needed_acks {
+            match calls.join_next().await {
+                Some(Ok(true)) => acks += 1,
+                Some(_) => {}
+                None => {
+                    return Err(FabricError::Denied(format!(
+                        "quorum WAL append under-replicated: acks={acks} < majority={needed_acks}"
+                    )));
+                }
             }
         }
-        if acks < needed_acks {
-            return Err(FabricError::Denied(format!(
-                "quorum WAL append under-replicated: acks={acks} < majority={needed_acks}"
-            )));
-        }
+        calls.detach_all();
         Ok(entry)
     }
 
-    /// Synchronize missing quorum WAL entries from `peer_id` into local persistent WAL.
+    /// Synchronize missing quorum WAL entries from `peer_id` into local persistent WAL, as far as the peer's log went when asked. Returns how many were added.
     pub async fn sync_wal_from_peer(&self, peer_id: HostId) -> FabricResult<usize> {
-        let next_idx = self.wal.lock().await.commit_index().saturating_add(1);
-        let req = WalSyncRequest {
-            from_index: next_idx,
-        };
-        let req_bytes = minicbor::to_vec(&req)
-            .map_err(|e| FabricError::InvalidState(format!("encode wal sync req: {e}")))?;
-        let resp = self
-            .call_peer(peer_id, ClusterRpcOp::QuorumWalSyncReq, req_bytes)
-            .await?;
-        let parsed: WalSyncResponse = minicbor::decode(&resp.payload)
-            .map_err(|e| FabricError::InvalidState(format!("decode wal sync resp: {e}")))?;
-        let mut wal = self.wal.lock().await;
-        let count = parsed.entries.len();
-        for entry in parsed.entries {
-            wal.apply_entry(entry)?;
+        let mut added = 0;
+        let mut target = None;
+        loop {
+            let from_index = self.wal.lock().await.next_index()?;
+            let req_bytes = minicbor::to_vec(WalSyncRequest { from_index })
+                .map_err(|e| FabricError::InvalidState(format!("encode wal sync req: {e}")))?;
+            let resp = self
+                .call_peer(peer_id, ClusterRpcOp::QuorumWalSyncReq, req_bytes)
+                .await?;
+            let page: WalSyncResponse = minicbor::decode(&resp.payload)
+                .map_err(|e| FabricError::InvalidState(format!("decode wal sync resp: {e}")))?;
+            let target = *target.get_or_insert(page.commit_index);
+            let mut wal = self.wal.lock().await;
+            for entry in page.entries {
+                let author_key = self.lookup_verifying_key(&entry.author_host_id)?;
+                added += usize::from(wal.apply_entry(entry, &author_key)?);
+            }
+            // A page that adds nothing ends it too, whatever the peer says it has.
+            if wal.commit_index() >= target || wal.commit_index() < from_index {
+                return Ok(added);
+            }
         }
-        Ok(count)
     }
 }
 
@@ -956,4 +1138,276 @@ pub async fn call_unix_socket(
         ));
     }
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AUTHOR: HostId = HostId([1; 32]);
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    /// An entry of [`AUTHOR`], whose key is `key(1)`.
+    fn entry(term: u64, index: u64, value: Vec<u8>) -> QuorumWalEntry {
+        QuorumWalEntry::sign(&key(1), AUTHOR, (term, index), "key".to_owned(), value)
+    }
+
+    struct TestNode {
+        node: ClusterRpcNode,
+        _state: tempfile::TempDir,
+    }
+
+    /// Nodes 1 to `count`, each with the host id and key of its number, that all know each other.
+    async fn cluster(count: u8) -> Vec<TestNode> {
+        let mut nodes = Vec::new();
+        for seed in 1..=count {
+            let state = tempfile::tempdir().unwrap();
+            let bind = "127.0.0.1:0".parse().unwrap();
+            let node = ClusterRpcNode::bind(
+                state.path(),
+                key(seed),
+                HostId([seed; 32]),
+                bind,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            nodes.push(TestNode {
+                node,
+                _state: state,
+            });
+        }
+        for one in &nodes {
+            for other in &nodes {
+                let other = &other.node;
+                if other.local_host_id != one.node.local_host_id {
+                    one.node
+                        .register_peer(other.local_host_id, other.verifying_key, other.tcp_addr)
+                        .await;
+                }
+            }
+        }
+        nodes
+    }
+
+    /// What `at` answers when the host of `sender` asks it to append `entry`.
+    async fn append(
+        at: &ClusterRpcNode,
+        sender: u8,
+        entry: &QuorumWalEntry,
+    ) -> FabricResult<(ClusterRpcOp, Vec<u8>)> {
+        let request = sign_envelope(
+            &key(sender),
+            HostId([sender; 32]),
+            1,
+            ClusterRpcOp::QuorumWalAppend,
+            minicbor::to_vec(entry).unwrap(),
+        );
+        let origin = Origin::Peer(device_id_of(&key(sender).verifying_key()));
+        at.dispatch_envelope(request, origin).await
+    }
+
+    #[test]
+    fn the_log_takes_only_a_signed_entry_that_continues_it() {
+        let state = tempfile::tempdir().unwrap();
+        let mut wal = PersistentQuorumWal::open(state.path()).unwrap();
+        let author_key = key(1).verifying_key();
+        let mut altered = entry(1, 1, Vec::new());
+        altered.value.push(1);
+        for (what, refused) in [
+            ("a gap", entry(1, 2, Vec::new())),
+            ("the last index", entry(1, u64::MAX, Vec::new())),
+            ("the last term", entry(u64::MAX, 1, Vec::new())),
+            ("an earlier term", entry(0, 1, Vec::new())),
+            ("a large value", entry(1, 1, vec![0; MAX_WAL_ENTRY_LEN])),
+            ("an altered value", altered),
+        ] {
+            assert!(wal.apply_entry(refused, &author_key).is_err(), "{what}");
+            assert_eq!((wal.term(), wal.commit_index()), (1, 0), "{what}");
+        }
+        let first = entry(1, 1, Vec::new());
+        assert!(wal.apply_entry(first.clone(), &author_key).unwrap());
+        assert!(!wal.apply_entry(first, &author_key).unwrap());
+        assert!(wal.apply_entry(entry(1, 1, vec![1]), &author_key).is_err());
+        assert!(wal
+            .apply_entry(entry(2, 2, Vec::new()), &author_key)
+            .unwrap());
+        assert_eq!((wal.term(), wal.commit_index()), (2, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_has_a_time_to_start_and_may_then_be_slow() {
+        let nodes = cluster(1).await;
+        let node = &nodes[0].node;
+        let peer = PeerRecord {
+            verifying_key: key(2).verifying_key(),
+            device: device_id_of(&key(2).verifying_key()),
+            addr: node.tcp_addr,
+        };
+        let limit = node.limits.call;
+        let host = HostId([2; 32]);
+        let answer = sign_envelope(&key(2), host, 1, ClusterRpcOp::PeerPong, vec![7; 4_096]);
+        let mut frame = Vec::new();
+        write_rpc_frame(&mut frame, &answer).await.unwrap();
+
+        for answers in [true, false] {
+            let (mut near, mut far) = tokio::io::duplex(64 * 1024);
+            let frame = frame.clone();
+            let slow = async move {
+                read_rpc_frame(&mut far).await.unwrap();
+                if !answers {
+                    return std::future::pending().await;
+                }
+                for part in frame.chunks(512) {
+                    tokio::time::sleep(limit / 3).await;
+                    far.write_all(part).await.unwrap();
+                }
+                // Held open until the answer has been read.
+                std::future::pending::<()>().await;
+            };
+            let request = (ClusterRpcOp::PeerPing, Vec::new());
+            let started = tokio::time::Instant::now();
+            let answered = tokio::select! {
+                answered = node.exchange(&mut near, &peer, request, limit) => answered,
+                () = slow => unreachable!("it does not end"),
+            };
+            assert_eq!(answered.is_ok(), answers);
+            assert_eq!(started.elapsed() > limit * 2, answers);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_ends_when_the_peer_stops_inside_a_frame() {
+        let nodes = cluster(1).await;
+        let node = &nodes[0].node;
+        let peer = PeerRecord {
+            verifying_key: key(2).verifying_key(),
+            device: device_id_of(&key(2).verifying_key()),
+            addr: node.tcp_addr,
+        };
+        let answer = sign_envelope(
+            &key(2),
+            HostId([2; 32]),
+            1,
+            ClusterRpcOp::PeerPong,
+            vec![7; 4_096],
+        );
+        let mut frame = Vec::new();
+        write_rpc_frame(&mut frame, &answer).await.unwrap();
+
+        // One peer takes only the start of the request, and the other sends only the start of its answer.
+        for reads in [false, true] {
+            let (mut near, mut far) = tokio::io::duplex(1_024);
+            if !reads {
+                far.write_all(&frame[..512]).await.unwrap();
+            }
+            let stops = async {
+                if reads {
+                    read_rpc_frame(&mut far).await.unwrap();
+                    far.write_all(&frame[..512]).await.unwrap();
+                }
+                std::future::pending::<()>().await;
+            };
+            let request = (ClusterRpcOp::PeerPing, vec![0; 4_096]);
+            let ends = 2 * crate::patience::STALL_LIMIT;
+            let error = tokio::select! {
+                called = timeout(ends, node.exchange(&mut near, &peer, request, ends)) => {
+                    called.expect("the call did not end").unwrap_err()
+                }
+                () = stops => unreachable!("it does not end"),
+            };
+            assert!(error.to_string().contains("the peer stopped"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_entry_that_could_not_be_stored_is_not_in_the_log() {
+        let state = tempfile::tempdir().unwrap();
+        let mut wal = PersistentQuorumWal::open(state.path()).unwrap();
+        // A directory where the file goes makes the write fail.
+        fs::create_dir(state.path().join("quorum_wal.cbor.tmp")).unwrap();
+        let author_key = key(1).verifying_key();
+        assert!(wal
+            .apply_entry(entry(2, 1, Vec::new()), &author_key)
+            .is_err());
+        assert_eq!((wal.term(), wal.commit_index()), (1, 0));
+        assert!(wal.entries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_append_is_taken_only_from_the_entrys_author() {
+        let nodes = cluster(3).await;
+        let node = &nodes[2].node;
+        let first = entry(1, 1, Vec::new());
+        assert!(append(node, 2, &first).await.is_err());
+        assert_eq!(node.wal_commit_index().await, 0);
+        append(node, 1, &first).await.unwrap();
+        assert_eq!(node.wal_commit_index().await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_missed_entries_fetches_them_when_the_next_one_comes() {
+        let nodes = cluster(2).await;
+        let (author, follower) = (&nodes[0].node, &nodes[1].node);
+        let mut last = None;
+        for number in 0..3 {
+            let mut wal = author.wal.lock().await;
+            let value = vec![number];
+            last = Some(
+                wal.prepare_local_entry(&key(1), AUTHOR, "key".to_owned(), value)
+                    .unwrap(),
+            );
+        }
+        append(follower, 1, &last.unwrap()).await.unwrap();
+        assert_eq!(follower.wal_entries().await, author.wal_entries().await);
+
+        // One the author does not have itself is still refused.
+        assert!(append(follower, 1, &entry(1, 9, Vec::new())).await.is_err());
+        assert_eq!(follower.wal_commit_index().await, 3);
+    }
+
+    #[tokio::test]
+    async fn a_node_passes_on_only_what_the_authors_signed() {
+        let nodes = cluster(3).await;
+        let (relayer, reader) = (&nodes[1].node, &nodes[2].node);
+        let mut altered = entry(1, 1, Vec::new());
+        relayer.wal.lock().await.snapshot = WalSnapshot {
+            term: 1,
+            commit_index: 1,
+            entries: vec![altered.clone()],
+        };
+        let relayed = reader.sync_wal_from_peer(HostId([2; 32])).await;
+        assert_eq!(relayed.unwrap(), 1);
+
+        altered.index = 2;
+        relayer.wal.lock().await.snapshot = WalSnapshot {
+            term: 1,
+            commit_index: 2,
+            entries: vec![altered],
+        };
+        assert!(reader.sync_wal_from_peer(HostId([2; 32])).await.is_err());
+        assert_eq!(reader.wal_commit_index().await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_log_longer_than_a_frame_is_fetched_in_pages() {
+        let nodes = cluster(2).await;
+        let (author, reader) = (&nodes[0].node, &nodes[1].node);
+        let value = vec![0; MAX_WAL_ENTRY_LEN - 3];
+        let count = MAX_RPC_FRAME_LEN / MAX_WAL_ENTRY_LEN + 2;
+        // Set in one go, since appending writes the whole log each time.
+        author.wal.lock().await.snapshot = WalSnapshot {
+            term: 1,
+            commit_index: count as u64,
+            entries: (1..=count as u64)
+                .map(|index| entry(1, index, value.clone()))
+                .collect(),
+        };
+        assert_eq!(reader.sync_wal_from_peer(AUTHOR).await.unwrap(), count);
+        assert_eq!(reader.wal_entries().await, author.wal_entries().await);
+    }
 }
