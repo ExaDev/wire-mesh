@@ -4,6 +4,7 @@ The normative description of the CBOR wire protocol that `wire-mesh-wire` and `w
 
 - [`frame.md`](frame.md), [`handshake.md`](handshake.md), [`transport.md`](transport.md), [`version.md`](version.md) and [`webtransport-binding.md`](webtransport-binding.md): connections, the frames every peer speaks, and relaying.
 - [`identity.md`](identity.md), [`tokens.md`](tokens.md), [`management.md`](management.md) and [`secure-channel.md`](secure-channel.md): who a peer is, what it may do, revocation, and end-to-end encryption through a relay.
+- [`invitations.md`](invitations.md): how a device becomes a peer of one it has never met, and how a member's devices are certified.
 - [`discovery.md`](discovery.md), [`data-domain.md`](data-domain.md), [`room.md`](room.md), [`bulk.md`](bulk.md), [`streaming.md`](streaming.md), [`exec.md`](exec.md), [`webrtc.md`](webrtc.md), [`threshold.md`](threshold.md) and the retired [`federation.md`](federation.md): the domains built on them.
 - [`CONVENTIONS.md`](CONVENTIONS.md) collects idioms to reuse when adding a structure, and [`PATTERNS.md`](PATTERNS.md) ways to compose the existing ones.
 - [`registry/`](registry/core-domains.md) holds the append-only lists of core domain names and [capability verbs](registry/core-capabilities.md).

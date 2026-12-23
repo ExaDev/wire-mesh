@@ -39,6 +39,8 @@ crates/
                                reports which work (see Checking across machines).
   wire-mesh-relay/             A relay any peer can switch on, serving only the devices it granted and those they
                                gave a ticket, as a library and a program (see A relay of your own).
+  wire-mesh-invite/            Private invitations redeemed once, peer grants between members, and device
+                               certificates that are short-lived, renewed and revocable (see Inviting a peer).
   wire-mesh-hub-worker/        The hosted relay hub as a Cloudflare Worker: RelayHub and HubMailbox over
                                the hibernating WebSockets and storage of one Durable Object.
   wire-mesh-hub-deploy/        The hub-deploy binary: rolls a hub version out in stages and checks a
@@ -110,7 +112,7 @@ Data waits in the transport until `poll_events` takes it. Once a stream's unread
 
 ## A relay of your own
 
-`wire-mesh-relay` is `RelayHub` behind mutual TLS and an admission check, for a peer that others can reach to carry traffic for the devices its owner chooses. It needs no other service. A device is served only while it holds a `relay:use` token whose chain starts at the relay: a grant the relay's owner made for it, or a ticket that the holder of a grant made for another device, which cannot be passed on and expires no later than the grant. Any other connection is closed before it learns or reaches anything. The rules are in [`transport.md`](../conformance/spec/transport.md). The hosted hub makes no such check and stays open to its clients.
+`wire-mesh-relay` is `RelayHub` behind mutual TLS and an admission check, for a peer that others can reach to carry traffic for the devices its owner chooses. It needs no other service. A device is served only while it holds a `relay:use` token whose chain starts at the relay: a grant the relay's owner made for it, or a ticket that the holder of a grant made for another device, which expires no later than the grant. The grant says how many tickets may follow from it in a row. When a token is refused, the members who signed part of it are told, because the device that presented it cannot reach them. Any other connection is closed before it learns or reaches anything. The rules are in [`transport.md`](../conformance/spec/transport.md). The hosted hub makes no such check and stays open to its clients.
 
 Each peer keeps its key, settings and revocations in a directory of its own. The relay is off until the settings switch it on:
 
@@ -134,6 +136,17 @@ wire-mesh-relay --home guest reach <device-id> 192.0.2.1:7443 --token ticket
 The relay's address must be reachable from every member's network, so a relay behind a router needs its port forwarded. It answers STUN on the UDP port of the same number, to anyone and only with the asker's own address, so that members can find [direct paths](#direct-paths) to each other; forward that too for them to work. A running relay notices a revocation within seconds. Only a grant can be revoked, by the relay's owner: a ticket ends with its grant or when it expires, so give it a short life. A peer that embeds the relay calls `Relay::start` with its own `RelaySettings`, and joins one with `join_relay`, whose `direct` field asks for direct paths.
 
 `just -f rust/crates/wire-mesh-relay/justfile networks` checks this between separate networks: it puts a relay and two peers in network namespaces where the peers can reach the relay and not each other. It needs Linux and root.
+
+## Inviting a peer
+
+`wire-mesh-invite` makes a device that shares nothing with yours a peer, from one text you send its owner privately. [`invitations.md`](../conformance/spec/invitations.md) has the rules.
+
+- `InvitationBook::invite` makes the text: who you are, where your device is, a secret that works once until it expires, and a ticket for each relay your device holds a grant for. The grant must permit two delegations, as `wire-mesh-relay grant` gives.
+- `join` redeems it on the other device, by the first route that works. Your device issues a grant to the other member, or a certificate when the device is one of your own.
+- `renew` gets the same again with later expiries. A device certificate lasts a day by default.
+- `InvitationBook::withdraw` ends an invitation and what it gave, and `revoke_device` ends a device's certificate and every later one.
+
+The book answers through an `InvitationHandler` on sessions your application accepts, so the crate opens no port of its own. It reports each redemption and each refusal to its `log`, and a relay reports a refused ticket to `JoinRelay::on_token_refused`, so an owner sees every attempt. A revocation takes effect where it is known: telling other peers of one is the application's to do.
 
 ## The hosted hub
 
