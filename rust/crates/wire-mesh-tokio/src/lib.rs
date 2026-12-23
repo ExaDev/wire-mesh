@@ -11,6 +11,7 @@
 //! - Implementation of `fabric_traits::MeshTransport`
 
 pub mod cluster_rpc;
+mod lane;
 pub mod psk_oob;
 pub mod stream_token;
 
@@ -26,6 +27,7 @@ use fabric_schema::otel::W3cTraceContext;
 use fabric_traits::{
     FabricError, FabricResult, MeshTransport, QosClass, StreamHandle, TransportEvent,
 };
+use lane::Lane;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -149,14 +151,38 @@ struct StreamMeta {
     next_seq: u64,
 }
 
-type Lane = Arc<AsyncMutex<AuthenticatedStream>>;
+type Streams = Arc<StdMutex<BTreeMap<[u8; 16], StreamMeta>>>;
+type Events = Arc<StdMutex<VecDeque<TransportEvent>>>;
+
+/// Where what arrives on a dialled lane goes.
+#[derive(Debug)]
+struct Inbox {
+    streams: Streams,
+    events: Events,
+}
+
+impl Inbox {
+    fn stream_is_with(&self, stream_id: &[u8; 16], peer: HostId) -> bool {
+        self.streams.lock().is_ok_and(|streams| {
+            streams
+                .get(stream_id)
+                .is_some_and(|stream| stream.peer_id == peer)
+        })
+    }
+
+    fn push(&self, event: TransportEvent) {
+        if let Ok(mut events) = self.events.lock() {
+            events.push_back(event);
+        }
+    }
+}
 
 #[derive(Debug)]
 struct PeerLanes {
     addr: SocketAddr,
-    lane0: Option<Lane>,
-    lane1: Option<Lane>,
-    lane2: Option<Lane>,
+    lane0: Option<Arc<Lane>>,
+    lane1: Option<Arc<Lane>>,
+    lane2: Option<Arc<Lane>>,
 }
 
 impl PeerLanes {
@@ -169,7 +195,7 @@ impl PeerLanes {
         }
     }
 
-    fn slot_mut(&mut self, lane: TrafficLane) -> &mut Option<Lane> {
+    fn slot_mut(&mut self, lane: TrafficLane) -> &mut Option<Arc<Lane>> {
         match lane {
             TrafficLane::Lane0Control => &mut self.lane0,
             TrafficLane::Lane1Interactive => &mut self.lane1,
@@ -202,8 +228,8 @@ pub struct TokioMeshTransport {
     kernel: Arc<StdMutex<MeshKernel>>,
     domains: Arc<StdMutex<DomainMux>>,
     peers: Arc<AsyncMutex<BTreeMap<HostId, PeerLanes>>>,
-    streams: Arc<StdMutex<BTreeMap<[u8; 16], StreamMeta>>>,
-    events: Arc<StdMutex<VecDeque<TransportEvent>>>,
+    streams: Streams,
+    events: Events,
     inbound_psk_oob: OobPskQueue,
     udp_socket: Arc<AsyncMutex<Option<Arc<UdpSocket>>>>,
     notify: Arc<Notify>,
@@ -525,12 +551,21 @@ impl TokioMeshTransport {
         peers.insert(peer_id, PeerLanes::new(addr));
     }
 
-    async fn get_or_connect_lane(&self, peer_id: HostId, lane: TrafficLane) -> FabricResult<Lane> {
+    /// The connection to `peer_id` for `lane`, dialled now if there is none or the last one has ended.
+    async fn get_or_connect_lane(
+        &self,
+        peer_id: HostId,
+        lane: TrafficLane,
+    ) -> FabricResult<Arc<Lane>> {
         let mut peers = self.peers.lock().await;
         let entry = peers.get_mut(&peer_id).ok_or_else(|| {
             FabricError::NotFound(format!("unknown peer address for {peer_id:?}"))
         })?;
-        if let Some(existing) = entry.slot_mut(lane).as_ref() {
+        if let Some(existing) = entry
+            .slot_mut(lane)
+            .as_ref()
+            .filter(|open| !open.has_ended())
+        {
             return Ok(Arc::clone(existing));
         }
 
@@ -549,7 +584,11 @@ impl TokioMeshTransport {
         };
         write_kernel_frame(&mut connection, &hello).await?;
 
-        let arc = Arc::new(AsyncMutex::new(connection));
+        let inbox = Inbox {
+            streams: Arc::clone(&self.streams),
+            events: Arc::clone(&self.events),
+        };
+        let arc = Arc::new(Lane::new(connection, peer_id, inbox));
         *entry.slot_mut(lane) = Some(Arc::clone(&arc));
         Ok(arc)
     }
@@ -596,14 +635,13 @@ impl TokioMeshTransport {
         if transmit_over_wire {
             let lane = TrafficLane::from_qos(qos);
             let sock = self.get_or_connect_lane(peer_id, lane).await?;
-            let mut guard = sock.lock().await;
             let frame = FramePayload::StreamData {
                 stream_id,
                 seq,
                 digest: Some(*blake3::hash(&payload).as_bytes()),
                 payload,
             };
-            write_kernel_frame(&mut *guard, &frame).await?;
+            sock.write(&frame).await?;
         }
 
         Ok(seq)
@@ -771,8 +809,7 @@ impl MeshTransport for TokioMeshTransport {
         let qos_u8 = qos_to_u8(qos_class);
         let lane = TrafficLane::from_qos(qos_class);
         let sock = self.get_or_connect_lane(peer, lane).await?;
-        let mut guard = sock.lock().await;
-        let session_key = Self::resume_key(&guard, &stream_id)?;
+        let session_key = sock.export_key(RESUME_KEY_LABEL, &stream_id)?;
         self.kernel()?
             .handle_event(KernelEvent::RegisterStreamSession {
                 peer: peer.0,
@@ -804,7 +841,7 @@ impl MeshTransport for TokioMeshTransport {
             cap_cose1_cbor,
             traceparent: Some(traceparent),
         };
-        write_kernel_frame(&mut *guard, &frame).await?;
+        sock.write(&frame).await?;
 
         Ok(StreamHandle {
             stream_id,
@@ -831,44 +868,16 @@ impl MeshTransport for TokioMeshTransport {
         };
         let lane = TrafficLane::from_qos(meta.qos_class);
         let sock = self.get_or_connect_lane(meta.peer_id, lane).await?;
-        let mut guard = sock.lock().await;
-
-        let resume_frame = FramePayload::StreamResume {
+        sock.write(&FramePayload::StreamResume {
             stream_id,
             resume_mac: *resume_mac,
             ack_seq,
-        };
-        write_kernel_frame(&mut *guard, &resume_frame).await?;
-
-        // Read replayed StreamData frame(s) and final Pong/Ack or read first replayed StreamData immediately.
-        let reply = read_kernel_frame(&mut *guard).await?;
-        match reply {
-            FramePayload::StreamData {
-                stream_id: sid,
-                seq,
-                payload,
-                ..
-            } => {
-                if sid != stream_id {
-                    return Err(FabricError::InvalidState(
-                        "the peer answered a resume with another stream's data".into(),
-                    ));
-                }
-                if let Ok(mut ev) = self.events.lock() {
-                    ev.push_back(TransportEvent::StreamData {
-                        stream_id: sid,
-                        seq,
-                        payload,
-                    });
-                }
-            }
-            FramePayload::Close { reason, .. } => {
-                return Err(FabricError::Denied(format!(
-                    "stream resume rejected: {reason}"
-                )));
-            }
-            _ => {}
-        }
+        })
+        .await?;
+        // The replay, however many frames it is, comes before the answer to this.
+        sock.settle()
+            .await
+            .map_err(|refusal| FabricError::Denied(format!("stream resume rejected: {refusal}")))?;
 
         Ok(StreamHandle {
             stream_id,
@@ -882,7 +891,6 @@ impl MeshTransport for TokioMeshTransport {
         let sock = self
             .get_or_connect_lane(peer, TrafficLane::Lane0Control)
             .await?;
-        let mut guard = sock.lock().await;
         let frame = match Opcode::from_u8(opcode) {
             Ok(Opcode::Ping) => FramePayload::Ping {
                 nonce: payload.len() as u64,
@@ -892,7 +900,7 @@ impl MeshTransport for TokioMeshTransport {
                 signed_advert_cbor: payload,
             }),
         };
-        write_kernel_frame(&mut *guard, &frame).await
+        sock.write(&frame).await
     }
 
     async fn poll_events(&self) -> FabricResult<Vec<TransportEvent>> {
@@ -921,13 +929,12 @@ impl MeshTransport for TokioMeshTransport {
             .get_or_connect_lane(peer, TrafficLane::Lane0Control)
             .await
         {
-            let mut guard = sock.lock().await;
             let frame = FramePayload::Relay(RelaySubFrame::Connect {
                 target_peer: relay.0,
                 region,
                 cap_cose1_cbor: vec![0xA0],
             });
-            let _ = write_kernel_frame(&mut *guard, &frame).await;
+            let _ = sock.write(&frame).await;
         }
 
         if let Ok(mut ev) = self.events.lock() {

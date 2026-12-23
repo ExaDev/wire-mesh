@@ -83,6 +83,8 @@ A hub also listens on the next port and a node on the next two. They answer anyo
 
 A host opens a stream by presenting a capability token (`sign_stream_token`) that an issuer the receiver was told to trust (`trust_issuer`) signed for that host, with the stream's domain as its audience. A receiver that trusts nobody admits no streams. A token opens one stream, and `STREAM_OPEN` carries one token, so a delegated token cannot be presented. A stream's resume key is exported from the TLS connection it was opened on.
 
+A lane is one dialled connection. Once it ends, as when the peer refuses a frame and closes it, the next send dials a new one; a frame written before the close arrived is lost with it. A resume follows `STREAM_RESUME` with a `PING`, so it returns once the `PONG` shows that everything replayed, if anything, has arrived.
+
 ## The hosted hub
 
 `wire-mesh-hub-worker` is the hub at `mesh.exadev.io`: `RelayHub` and `HubMailbox` as a Cloudflare Worker with one Durable Object, serving the web console on the same origin. Anyone can connect to it and read its directory, so it carries only the advert extensions in `src/advert_policy.rs`, each in an exact shape, and its mailbox is bounded by `src/mailbox_limits.rs`. An application that must keep a name or a room private keeps it out of its advert.
