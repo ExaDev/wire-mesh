@@ -28,9 +28,16 @@ pub(crate) struct FramedConnection {
     closed: Arc<AtomicBool>,
     reader_abort: AbortHandle,
     peer_device_id: Option<DeviceId>,
+    dialled_address: Option<String>,
 }
 
 impl FramedConnection {
+    /// Says that this connection was made to `address`.
+    pub(crate) fn dialled(mut self, address: &str) -> Self {
+        self.dialled_address = Some(address.to_owned());
+        self
+    }
+
     pub(crate) fn from_split<R, W>(
         mut reader: R,
         mut writer: W,
@@ -97,6 +104,7 @@ impl FramedConnection {
             closed,
             reader_abort: reader_task.abort_handle(),
             peer_device_id,
+            dialled_address: None,
         }
     }
 }
@@ -145,6 +153,10 @@ impl Connection for FramedConnection {
 
     fn peer_device_id(&self) -> Option<DeviceId> {
         self.peer_device_id
+    }
+
+    fn dialled_address(&self) -> Option<&str> {
+        self.dialled_address.as_deref()
     }
 }
 

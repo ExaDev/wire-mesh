@@ -4,9 +4,9 @@
 //!
 //! A `HubMailbox` holds other devices' `core/data` logs while those devices
 //! are offline so peers reconnecting later can catch up from the hub. Only the
-//! device that owns a log (verified via its gossiped advert on the connection)
-//! may append to it (`data-have` / `data-entries`), while any registered peer
-//! may read from it (`data-request`). Configurable bounds prevent unbounded
+//! device that owns a log may append to it (`data-have` / `data-entries`), while
+//! any registered peer may read from it (`data-request`). The hub says which
+//! device a frame comes from, and decides how sure of that it must be. Configurable bounds prevent unbounded
 //! growth: max log count, max total bytes and entries per log, and max single
 //! entry size.
 
@@ -74,6 +74,8 @@ impl Default for MailboxLimits {
 pub enum MailboxRefusalReason {
     NotTheOwner,
     UnregisteredSender,
+    /// The writer has not proven it speaks for the log's device, and must.
+    Unproven,
     LogLimit,
     SizeLimit,
     /// The log would hold more bytes or more entries than it may.
@@ -88,6 +90,7 @@ impl MailboxRefusalReason {
         match self {
             MailboxRefusalReason::NotTheOwner => "not-the-owner",
             MailboxRefusalReason::UnregisteredSender => "unregistered-sender",
+            MailboxRefusalReason::Unproven => "unproven",
             MailboxRefusalReason::LogLimit => "log-limit",
             MailboxRefusalReason::SizeLimit => "size-limit",
             MailboxRefusalReason::EntryLimit => "entry-limit",

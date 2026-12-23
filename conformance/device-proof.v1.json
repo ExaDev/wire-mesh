@@ -1,0 +1,240 @@
+{
+  "protocol_version": 1,
+  "description": "How a connection proves to a hub which device it speaks for: conformance/spec/transport.md. The keys are fixed secrets, so every run writes the same bytes.",
+  "vectors": [
+    {
+      "name": "device_challenge_v1",
+      "message": {
+        "type": "device-challenge",
+        "nonce": {
+          "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        }
+      },
+      "wire_hex": "a26474797065706465766963652d6368616c6c656e6765656e6f6e63655820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    },
+    {
+      "name": "device_challenge_v1_another",
+      "message": {
+        "type": "device-challenge",
+        "nonce": {
+          "hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+        }
+      },
+      "wire_hex": "a26474797065706465766963652d6368616c6c656e6765656e6f6e63655820a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+    },
+    {
+      "name": "device_proof_v1_ed25519",
+      "message": {
+        "type": "device-proof",
+        "hub": "hub.example.com",
+        "identity-key": {
+          "alg": -8,
+          "public-key": {
+            "hex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+          }
+        },
+        "signature": {
+          "hex": "0ec4ee19f560314374f1ed1608f89e8967f829107747433720850eba270b26c4ae140eec85ee0f17bc608f0830c6fc8da3bdc54a79093ba1d119bb6fb9d99507"
+        }
+      },
+      "wire_hex": "a4636875626f6875622e6578616d706c652e636f6d64747970656c6465766963652d70726f6f66697369676e617475726558400ec4ee19f560314374f1ed1608f89e8967f829107747433720850eba270b26c4ae140eec85ee0f17bc608f0830c6fc8da3bdc54a79093ba1d119bb6fb9d995076c6964656e746974792d6b6579a263616c67276a7075626c69632d6b65795820d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+    },
+    {
+      "name": "device_proof_v1_es256",
+      "message": {
+        "type": "device-proof",
+        "hub": "hub.example.com",
+        "identity-key": {
+          "alg": -7,
+          "public-key": {
+            "hex": "04d65a93977caa3d1b081852ff57a79e465f1660577304baead505dd3a48589cf350185e895372df6221ea3a137557e473fddb6755f05bd507c3c533fce9c91285"
+          }
+        },
+        "signature": {
+          "hex": "d4c8fd70eda7e34e0583ea66e8c10e3a6f8d48348c587760948983fec041c204314027f0f351f99c4365676636dcc000c31b3dd503d37cdda9e2e38070d1b633"
+        }
+      },
+      "wire_hex": "a4636875626f6875622e6578616d706c652e636f6d64747970656c6465766963652d70726f6f66697369676e61747572655840d4c8fd70eda7e34e0583ea66e8c10e3a6f8d48348c587760948983fec041c204314027f0f351f99c4365676636dcc000c31b3dd503d37cdda9e2e38070d1b6336c6964656e746974792d6b6579a263616c67266a7075626c69632d6b6579584104d65a93977caa3d1b081852ff57a79e465f1660577304baead505dd3a48589cf350185e895372df6221ea3a137557e473fddb6755f05bd507c3c533fce9c91285"
+    },
+    {
+      "name": "device_proof_v1_other_hub",
+      "message": {
+        "type": "device-proof",
+        "hub": "other.example.com:8443",
+        "identity-key": {
+          "alg": -8,
+          "public-key": {
+            "hex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+          }
+        },
+        "signature": {
+          "hex": "99ff8524a491ad14ad0583c5c7fe258b4745cbb8ff3e1d6184a36b8dcfc65f15addab260e55f8a8c0177c3992a3e86fdc4a2d7b4228cd199505874e891170d0a"
+        }
+      },
+      "wire_hex": "a463687562766f746865722e6578616d706c652e636f6d3a3834343364747970656c6465766963652d70726f6f66697369676e6174757265584099ff8524a491ad14ad0583c5c7fe258b4745cbb8ff3e1d6184a36b8dcfc65f15addab260e55f8a8c0177c3992a3e86fdc4a2d7b4228cd199505874e891170d0a6c6964656e746974792d6b6579a263616c67276a7075626c69632d6b65795820d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+    },
+    {
+      "name": "device_proof_v1_hub_renamed",
+      "message": {
+        "type": "device-proof",
+        "hub": "hub.example.com",
+        "identity-key": {
+          "alg": -8,
+          "public-key": {
+            "hex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+          }
+        },
+        "signature": {
+          "hex": "99ff8524a491ad14ad0583c5c7fe258b4745cbb8ff3e1d6184a36b8dcfc65f15addab260e55f8a8c0177c3992a3e86fdc4a2d7b4228cd199505874e891170d0a"
+        }
+      },
+      "wire_hex": "a4636875626f6875622e6578616d706c652e636f6d64747970656c6465766963652d70726f6f66697369676e6174757265584099ff8524a491ad14ad0583c5c7fe258b4745cbb8ff3e1d6184a36b8dcfc65f15addab260e55f8a8c0177c3992a3e86fdc4a2d7b4228cd199505874e891170d0a6c6964656e746974792d6b6579a263616c67276a7075626c69632d6b65795820d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+    },
+    {
+      "name": "device_proof_v1_another_devices_key",
+      "message": {
+        "type": "device-proof",
+        "hub": "hub.example.com",
+        "identity-key": {
+          "alg": -7,
+          "public-key": {
+            "hex": "04d65a93977caa3d1b081852ff57a79e465f1660577304baead505dd3a48589cf350185e895372df6221ea3a137557e473fddb6755f05bd507c3c533fce9c91285"
+          }
+        },
+        "signature": {
+          "hex": "0ec4ee19f560314374f1ed1608f89e8967f829107747433720850eba270b26c4ae140eec85ee0f17bc608f0830c6fc8da3bdc54a79093ba1d119bb6fb9d99507"
+        }
+      },
+      "wire_hex": "a4636875626f6875622e6578616d706c652e636f6d64747970656c6465766963652d70726f6f66697369676e617475726558400ec4ee19f560314374f1ed1608f89e8967f829107747433720850eba270b26c4ae140eec85ee0f17bc608f0830c6fc8da3bdc54a79093ba1d119bb6fb9d995076c6964656e746974792d6b6579a263616c67266a7075626c69632d6b6579584104d65a93977caa3d1b081852ff57a79e465f1660577304baead505dd3a48589cf350185e895372df6221ea3a137557e473fddb6755f05bd507c3c533fce9c91285"
+    }
+  ],
+  "device_proof": {
+    "layout_version": 1,
+    "hub_names": [
+      {
+        "address": "wss://hub.example.com/",
+        "name": "hub.example.com"
+      },
+      {
+        "address": "wss://Hub.Example.COM:443/path?query#fragment",
+        "name": "hub.example.com"
+      },
+      {
+        "address": "wss://hub.example.com:8443",
+        "name": "hub.example.com:8443"
+      },
+      {
+        "address": "wss://hub.example.com:80",
+        "name": "hub.example.com:80"
+      },
+      {
+        "address": "ws://hub.example.com:80/",
+        "name": "hub.example.com"
+      },
+      {
+        "address": "ws://localhost:8787",
+        "name": "localhost:8787"
+      },
+      {
+        "address": "wss://user@hub.example.com",
+        "name": "hub.example.com"
+      },
+      {
+        "address": "wss://[2001:db8::1]:443",
+        "name": "[2001:db8::1]"
+      },
+      {
+        "address": "wss://[2001:db8::443]",
+        "name": "[2001:db8::443]"
+      },
+      {
+        "address": "192.0.2.1:7443",
+        "name": "192.0.2.1:7443"
+      },
+      {
+        "address": "wss:///path",
+        "name": null
+      }
+    ],
+    "verdicts": [
+      {
+        "name": "ed25519",
+        "challenge": "device_challenge_v1",
+        "proof": "device_proof_v1_ed25519",
+        "hub_names": [
+          "hub.example.com"
+        ],
+        "signing_input_hex": "776972652d6d6573682f6465766963652d70726f6f662f763100000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d6875622e6578616d706c652e636f6d",
+        "device_hex": "10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d",
+        "outcome": "proven"
+      },
+      {
+        "name": "es256",
+        "challenge": "device_challenge_v1",
+        "proof": "device_proof_v1_es256",
+        "hub_names": [
+          "hub.example.com"
+        ],
+        "signing_input_hex": "776972652d6d6573682f6465766963652d70726f6f662f763100000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f6fc66a90486171ca69b512be185d66a763a68ff2d34cda639e78cff9e98caeab6875622e6578616d706c652e636f6d",
+        "device_hex": "6fc66a90486171ca69b512be185d66a763a68ff2d34cda639e78cff9e98caeab",
+        "outcome": "proven"
+      },
+      {
+        "name": "a_hub_with_two_names",
+        "challenge": "device_challenge_v1",
+        "proof": "device_proof_v1_other_hub",
+        "hub_names": [
+          "hub.example.com",
+          "other.example.com:8443"
+        ],
+        "signing_input_hex": "776972652d6d6573682f6465766963652d70726f6f662f763100000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d6f746865722e6578616d706c652e636f6d3a38343433",
+        "device_hex": "10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d",
+        "outcome": "proven"
+      },
+      {
+        "name": "made_for_another_hub",
+        "challenge": "device_challenge_v1",
+        "proof": "device_proof_v1_other_hub",
+        "hub_names": [
+          "hub.example.com"
+        ],
+        "signing_input_hex": "776972652d6d6573682f6465766963652d70726f6f662f763100000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d6f746865722e6578616d706c652e636f6d3a38343433",
+        "device_hex": "10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d",
+        "outcome": "other-hub"
+      },
+      {
+        "name": "made_for_another_hub_and_renamed",
+        "challenge": "device_challenge_v1",
+        "proof": "device_proof_v1_hub_renamed",
+        "hub_names": [
+          "hub.example.com"
+        ],
+        "signing_input_hex": "776972652d6d6573682f6465766963652d70726f6f662f763100000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d6875622e6578616d706c652e636f6d",
+        "device_hex": "10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d",
+        "outcome": "bad-signature"
+      },
+      {
+        "name": "made_for_another_challenge",
+        "challenge": "device_challenge_v1_another",
+        "proof": "device_proof_v1_ed25519",
+        "hub_names": [
+          "hub.example.com"
+        ],
+        "signing_input_hex": "776972652d6d6573682f6465766963652d70726f6f662f763100a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a510ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d6875622e6578616d706c652e636f6d",
+        "device_hex": "10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d",
+        "outcome": "bad-signature"
+      },
+      {
+        "name": "signed_by_another_device",
+        "challenge": "device_challenge_v1",
+        "proof": "device_proof_v1_another_devices_key",
+        "hub_names": [
+          "hub.example.com"
+        ],
+        "signing_input_hex": "776972652d6d6573682f6465766963652d70726f6f662f763100000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f6fc66a90486171ca69b512be185d66a763a68ff2d34cda639e78cff9e98caeab6875622e6578616d706c652e636f6d",
+        "device_hex": "6fc66a90486171ca69b512be185d66a763a68ff2d34cda639e78cff9e98caeab",
+        "outcome": "bad-signature"
+      }
+    ]
+  }
+}

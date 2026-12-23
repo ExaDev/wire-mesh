@@ -1,4 +1,6 @@
-// ! `frame.md` — the top-level `$frame-variant` socket as one Rust enum. ! ! Exactly 25 variants, no federation frames: the federation link protocol
+//! `frame.md` — the top-level `$frame-variant` socket as one Rust enum.
+//!
+//! No federation frames: the federation link protocol
 //! is retired (`conformance/spec/federation.md` defines no rules) and `core/federation`
 //! is a reserved domain name that must never be advertised or negotiated —
 //! enforced at handshake validation, not here, because no federation frame
@@ -36,11 +38,12 @@ use crate::streaming::{
 };
 use crate::strict;
 use crate::transport::{
-    candidates_from, close_from, coordinator_from, gossip_from, observed_address_from, ping_from,
-    pong_from, relay_connect_from, relay_data_from, relay_inbound_from, relay_offer_from,
-    sync_punch_from, CandidatesFrame, CloseFrame, CoordinatorFrame, GossipFrame,
-    ObservedAddressFrame, PingFrame, PongFrame, RelayConnectFrame, RelayDataFrame,
-    RelayInboundFrame, RelayOfferFrame, SyncPunchFrame,
+    candidates_from, close_from, coordinator_from, device_challenge_from, device_proof_from,
+    gossip_from, observed_address_from, ping_from, pong_from, relay_connect_from, relay_data_from,
+    relay_inbound_from, relay_offer_from, sync_punch_from, CandidatesFrame, CloseFrame,
+    CoordinatorFrame, DeviceChallengeFrame, DeviceProofFrame, GossipFrame, ObservedAddressFrame,
+    PingFrame, PongFrame, RelayConnectFrame, RelayDataFrame, RelayInboundFrame, RelayOfferFrame,
+    SyncPunchFrame,
 };
 
 /// The top-level frame socket: one variant per `$frame-variant` member.
@@ -78,6 +81,8 @@ pub enum Frame {
     BulkEnd(BulkEndFrame),
     SecureHello(SecureHelloFrame),
     SecureData(SecureDataFrame),
+    DeviceChallenge(DeviceChallengeFrame),
+    DeviceProof(DeviceProofFrame),
 }
 
 impl Frame {
@@ -111,6 +116,8 @@ impl Frame {
             Frame::BulkEnd(_) => BulkEndFrame::TYPE,
             Frame::SecureHello(_) => SecureHelloFrame::TYPE,
             Frame::SecureData(_) => SecureDataFrame::TYPE,
+            Frame::DeviceChallenge(_) => DeviceChallengeFrame::TYPE,
+            Frame::DeviceProof(_) => DeviceProofFrame::TYPE,
         }
     }
 
@@ -206,6 +213,8 @@ impl Encode<()> for Frame {
             Frame::BulkEnd(f) => f.encode(e, &mut ()),
             Frame::SecureHello(f) => f.encode(e, &mut ()),
             Frame::SecureData(f) => f.encode(e, &mut ()),
+            Frame::DeviceChallenge(f) => f.encode(e, &mut ()),
+            Frame::DeviceProof(f) => f.encode(e, &mut ()),
         }
     }
 }
@@ -264,6 +273,8 @@ pub(crate) fn frame_from(d: &mut Decoder<'_>) -> Result<Frame, DecodeError> {
         BulkEndFrame::TYPE => Ok(Frame::BulkEnd(bulk_end_from(d)?)),
         SecureHelloFrame::TYPE => Ok(Frame::SecureHello(secure_hello_from(d)?)),
         SecureDataFrame::TYPE => Ok(Frame::SecureData(secure_data_from(d)?)),
+        DeviceChallengeFrame::TYPE => Ok(Frame::DeviceChallenge(device_challenge_from(d)?)),
+        DeviceProofFrame::TYPE => Ok(Frame::DeviceProof(device_proof_from(d)?)),
         other => Err(DecodeError::BadLiteral {
             expected: "a known frame type",
             found: other.to_owned(),
@@ -317,6 +328,20 @@ mod tests {
             Frame::BulkData(BulkDataFrame { transfer_id: vec![1; crate::bulk::TRANSFER_ID_BYTE_LENGTH], seq: 0, bytes: vec![] }),
             Frame::BulkAck(BulkAckFrame { transfer_id: vec![1; crate::bulk::TRANSFER_ID_BYTE_LENGTH], ack_seq: 0, window: 1 }),
             Frame::BulkEnd(BulkEndFrame { transfer_id: vec![1; crate::bulk::TRANSFER_ID_BYTE_LENGTH], digest: vec![] }),
+            Frame::SecureHello(SecureHelloFrame {
+                ephemeral_key: vec![4; crate::secure_channel::EPHEMERAL_KEY_SIZE],
+                nonce: vec![1; crate::secure_channel::NONCE_SIZE],
+                identity_key: crate::identity::IdentityKey { alg: -8, public_key: vec![1; 32] },
+                to_device: crate::identity::DeviceId([1; 32]),
+                signature: vec![],
+            }),
+            Frame::SecureData(SecureDataFrame { counter: 0, ciphertext: vec![1] }),
+            Frame::DeviceChallenge(DeviceChallengeFrame { nonce: [1; 32] }),
+            Frame::DeviceProof(DeviceProofFrame {
+                hub: "hub.example.com".to_owned(),
+                identity_key: crate::identity::IdentityKey { alg: -8, public_key: vec![1; 32] },
+                signature: vec![],
+            }),
         ];
         let expected_kinds = [
             "handshake",
@@ -344,7 +369,12 @@ mod tests {
             "bulk-data",
             "bulk-ack",
             "bulk-end",
+            "secure-hello",
+            "secure-data",
+            "device-challenge",
+            "device-proof",
         ];
+        assert_eq!(frames.len(), expected_kinds.len());
         for (frame, kind) in frames.iter().zip(expected_kinds) {
             assert_eq!(frame.kind(), kind);
             let bytes = frame.encode_to_vec();
@@ -352,8 +382,6 @@ mod tests {
             assert_eq!(&back, frame, "round trip of {kind}");
             assert_eq!(back.kind(), kind);
         }
-        // 25 variants, exactly, no federation.
-        assert_eq!(frames.len(), 25);
     }
 
     #[test]

@@ -30,6 +30,8 @@ $frame-variant /= data-entries-frame
 $frame-variant /= bulk-data-frame
 $frame-variant /= bulk-ack-frame
 $frame-variant /= bulk-end-frame
+$frame-variant /= device-challenge-frame
+$frame-variant /= device-proof-frame
 
 frame = $frame-variant
 ```

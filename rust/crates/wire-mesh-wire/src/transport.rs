@@ -536,6 +536,142 @@ pub(crate) fn sync_punch_from(d: &mut Decoder<'_>) -> Result<SyncPunchFrame, Dec
     })
 }
 
+/// How many random bytes a hub challenges a connection with.
+pub const DEVICE_CHALLENGE_BYTES: usize = 32;
+
+/// What a device-proof's signed bytes start with, which no other signed structure of the protocol does.
+const DEVICE_PROOF_SIGNING_CONTEXT: &[u8] = b"wire-mesh/device-proof/v1\0";
+
+/// `device-challenge-frame = { type, nonce }`: a hub asking a connection to prove which devices it speaks for. CDE key order: `type` (5), `nonce` (6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceChallengeFrame {
+    /// Random, and made for one connection.
+    pub nonce: [u8; DEVICE_CHALLENGE_BYTES],
+}
+
+impl DeviceChallengeFrame {
+    pub const TYPE: &'static str = "device-challenge";
+}
+
+impl Encode<()> for DeviceChallengeFrame {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _ctx: &mut (),
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        e.map(2)?;
+        e.str("type")?.str(Self::TYPE)?;
+        e.str("nonce")?.bytes(&self.nonce)?;
+        e.ok()
+    }
+}
+
+impl Decode<'_, ()> for DeviceChallengeFrame {
+    fn decode(d: &mut Decoder<'_>, _ctx: &mut ()) -> Result<Self, minicbor::decode::Error> {
+        device_challenge_from(d).map_err(minicbor::decode::Error::custom)
+    }
+}
+
+pub(crate) fn device_challenge_from(
+    d: &mut Decoder<'_>,
+) -> Result<DeviceChallengeFrame, DecodeError> {
+    let mut map = strict::MapDecoder::new(d)?;
+    let mut nonce = None;
+    while let Some(key) = map.next_key(d)? {
+        match key {
+            "type" => strict::literal(d, DeviceChallengeFrame::TYPE)?,
+            "nonce" => {
+                let bytes = strict::bytes_value(d)?;
+                let sized =
+                    <[u8; DEVICE_CHALLENGE_BYTES]>::try_from(bytes.as_slice()).map_err(|_| {
+                        DecodeError::InvalidLength {
+                            field: "nonce",
+                            expected: DEVICE_CHALLENGE_BYTES,
+                            found: bytes.len(),
+                        }
+                    })?;
+                strict::set_once(&mut nonce, sized)?;
+            }
+            other => return Err(DecodeError::UnknownKey(other.to_owned())),
+        }
+    }
+    Ok(DeviceChallengeFrame {
+        nonce: nonce.ok_or(DecodeError::MissingField("nonce"))?,
+    })
+}
+
+/// `device-proof-frame = { type, hub, identity-key, signature }`: the answer to a [`DeviceChallengeFrame`] for the device `identity_key` belongs to. CDE key order: `hub` (4), `type` (5), `signature` (10), `identity-key` (13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceProofFrame {
+    /// The authority of the address the sender dialled, which a hub checks is its own.
+    pub hub: String,
+    pub identity_key: IdentityKey,
+    /// Over [`device_proof_signing_input`]'s bytes, under `identity_key`.
+    pub signature: Vec<u8>,
+}
+
+impl DeviceProofFrame {
+    pub const TYPE: &'static str = "device-proof";
+}
+
+/// The exact bytes a device-proof's signature is computed over: its context, the challenge's nonce, the device and the hub's authority. Every part before the last has a fixed length, so no two answers share their bytes.
+#[must_use]
+pub fn device_proof_signing_input(
+    nonce: &[u8; DEVICE_CHALLENGE_BYTES],
+    device: &DeviceId,
+    hub: &str,
+) -> Vec<u8> {
+    [
+        DEVICE_PROOF_SIGNING_CONTEXT,
+        nonce,
+        &device.0,
+        hub.as_bytes(),
+    ]
+    .concat()
+}
+
+impl Encode<()> for DeviceProofFrame {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _ctx: &mut (),
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        e.map(4)?;
+        e.str("hub")?.str(&self.hub)?;
+        e.str("type")?.str(Self::TYPE)?;
+        e.str("signature")?.bytes(&self.signature)?;
+        e.str("identity-key")?.encode(&self.identity_key)?;
+        e.ok()
+    }
+}
+
+impl Decode<'_, ()> for DeviceProofFrame {
+    fn decode(d: &mut Decoder<'_>, _ctx: &mut ()) -> Result<Self, minicbor::decode::Error> {
+        device_proof_from(d).map_err(minicbor::decode::Error::custom)
+    }
+}
+
+pub(crate) fn device_proof_from(d: &mut Decoder<'_>) -> Result<DeviceProofFrame, DecodeError> {
+    let mut map = strict::MapDecoder::new(d)?;
+    let mut hub = None;
+    let mut identity_key = None;
+    let mut signature = None;
+    while let Some(key) = map.next_key(d)? {
+        match key {
+            "type" => strict::literal(d, DeviceProofFrame::TYPE)?,
+            "hub" => strict::set_once(&mut hub, strict::text_value(d)?)?,
+            "identity-key" => strict::set_once(&mut identity_key, identity_key_from(d)?)?,
+            "signature" => strict::set_once(&mut signature, strict::bytes_value(d)?)?,
+            other => return Err(DecodeError::UnknownKey(other.to_owned())),
+        }
+    }
+    Ok(DeviceProofFrame {
+        hub: hub.ok_or(DecodeError::MissingField("hub"))?,
+        identity_key: identity_key.ok_or(DecodeError::MissingField("identity-key"))?,
+        signature: signature.ok_or(DecodeError::MissingField("signature"))?,
+    })
+}
+
 /// `observed-address-frame = { type, address }`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservedAddressFrame {
@@ -1134,6 +1270,47 @@ mod tests {
             source_device: DeviceId([3; 32]),
             target_device: Some(DeviceId([7; 32])),
         });
+    }
+
+    #[test]
+    fn device_proof_frames_round_trip() {
+        round_trip(DeviceChallengeFrame {
+            nonce: [7; DEVICE_CHALLENGE_BYTES],
+        });
+        round_trip(DeviceProofFrame {
+            hub: "hub.example.com".to_owned(),
+            identity_key: IdentityKey {
+                alg: -8,
+                public_key: vec![1; 32],
+            },
+            signature: vec![2; 64],
+        });
+    }
+
+    #[test]
+    fn a_challenge_of_another_length_is_refused() {
+        for length in [
+            0,
+            16,
+            DEVICE_CHALLENGE_BYTES - 1,
+            DEVICE_CHALLENGE_BYTES + 1,
+        ] {
+            let mut bytes = Vec::new();
+            let mut e = Encoder::new(&mut bytes);
+            e.map(2).expect("map");
+            e.str("type")
+                .expect("key")
+                .str(DeviceChallengeFrame::TYPE)
+                .expect("type");
+            e.str("nonce")
+                .expect("key")
+                .bytes(&vec![0; length])
+                .expect("nonce");
+            assert!(
+                crate::decode_exact::<DeviceChallengeFrame>(&bytes).is_err(),
+                "{length}"
+            );
+        }
     }
 
     #[test]

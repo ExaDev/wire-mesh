@@ -7,6 +7,7 @@ pub mod capability_request;
 pub mod coordinator_election;
 pub mod cose;
 pub mod data_sync;
+pub mod device_proof;
 #[cfg(feature = "net")]
 pub mod direct_paths;
 pub mod erasure_coding;
@@ -22,6 +23,7 @@ pub mod mint;
 pub mod path_trace;
 pub mod peer_advert;
 pub mod predicates;
+pub mod proven_devices;
 pub mod relay_channels;
 pub mod relay_client;
 pub mod relay_hub;
@@ -75,6 +77,7 @@ pub use capability_request::{
 pub use coordinator_election::{
     is_supersedable_term, ClaimRefusal, CoordinatorClaim, CoordinatorElection, EvaluationOutcome,
 };
+pub use device_proof::{hub_name, prove_device, verify_device_proof, DeviceProofRejection};
 #[cfg(feature = "net")]
 pub use direct_paths::{DirectOptions, PeerPolicy, MAX_CANDIDATES};
 pub use handshake::{negotiate, NegotiationResult, SUPPORTED_PROTOCOL_VERSION};
@@ -82,9 +85,11 @@ pub use hub_mailbox::{is_data_frame, HubMailbox, MailboxLimits, MailboxRefusalRe
 pub use peer_advert::{
     sign_peer_advert, verify_peer_advert, PeerAdvertRejection, PeerAdvertVerdict,
 };
+pub use proven_devices::ProvenDevices;
 pub use relay_hub::{
-    AdvertLimits, AdvertRefusal, AdvertRefusalReason, HubConnection, MailboxRefusal,
-    RelayConnectionRestore, RelayConnectionState, RelayHub, RelayHubOptions,
+    AdvertLimits, AdvertRefusal, AdvertRefusalReason, DeviceProofOptions, HubConnection,
+    MailboxRefusal, ProofRefusalReason, RelayConnectionRestore, RelayConnectionState, RelayHub,
+    RelayHubOptions,
 };
 pub use revocation::{
     RevocationCheck, RevocationError, RevocationStore, RevocationUnavailable, RevocationView,

@@ -6,8 +6,8 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use serde::Serialize;
-use wire_mesh_core::domain::HubMailbox;
-use wire_mesh_core::ports::{Clock, CoreError};
+use wire_mesh_core::domain::{DeviceProofOptions, HubMailbox, ProvenDevices};
+use wire_mesh_core::ports::{Clock, CoreError, KeyValueStorage};
 use wire_mesh_wire::value::CborValue;
 use worker::js_sys::Map;
 use worker::wasm_bindgen::JsValue;
@@ -21,12 +21,16 @@ use worker::{
 use crate::durable_storage::DurableStorage;
 use crate::hibernating_hub::{HibernatingHub, HubSocket, Kept, Message, SocketId, Surroundings};
 use crate::js_value::{from_js, to_js};
-use crate::mailbox_limits::MAILBOX_LIMITS;
+use crate::mailbox_limits::{MAILBOX_LIMITS, MAX_PROVEN_DEVICES};
 use crate::state_store::SqlStateStore;
 
 /// The binding of the hub's Durable Object, and the name of the one object behind it. Its stored logs are found by this name.
 const HUB_BINDING: &str = "HUB";
 const HUB_NAME: &str = "relay-hub";
+
+/// The variables of `wrangler.toml` that name the hub to its clients and say whether every log needs a proof.
+const HUB_NAME_VARIABLE: &str = "HUB_NAME";
+const REQUIRE_PROOF_VARIABLE: &str = "REQUIRE_PROOF_FOR_WRITES";
 
 /// Where the Worker itself answers for its health, and where the hub's object does. The two differ while a rollout moves the object to a new version.
 const HEALTH_PATH: &str = "/health";
@@ -69,6 +73,24 @@ async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response
         return health(&env);
     }
     env.assets("ASSETS")?.fetch_request(request).await
+}
+
+/// How this hub has its clients prove their devices, or why the variables do not say.
+fn device_proof(env: &Env, storage: Arc<dyn KeyValueStorage>) -> Result<DeviceProofOptions> {
+    let required = env.var(REQUIRE_PROOF_VARIABLE)?.to_string();
+    Ok(DeviceProofOptions {
+        hub_names: vec![env.var(HUB_NAME_VARIABLE)?.to_string()],
+        proven: ProvenDevices::new(storage, MAX_PROVEN_DEVICES),
+        required_for_writes: match required.as_str() {
+            "yes" => true,
+            "no" => false,
+            other => {
+                return Err(Error::from(format!(
+                    "{REQUIRE_PROOF_VARIABLE} is {other:?}, not \"yes\" or \"no\""
+                )))
+            }
+        },
+    })
 }
 
 struct ServerSocket(WebSocket);
@@ -176,14 +198,15 @@ impl DurableObject for RelayHubDurableObject {
             .into_iter()
             .map(|socket| (ids.assign(&socket), ServerSocket(socket)))
             .collect();
-        let mailbox = HubMailbox::new(
-            Arc::new(DurableStorage::new(state.storage())),
-            MAILBOX_LIMITS,
-        );
+        let storage: Arc<dyn KeyValueStorage> = Arc::new(DurableStorage::new(state.storage()));
+        // The runtime reports the panic, and the rollout sees the hub's health fail and puts the previous version back.
+        let device_proof = device_proof(&env, Arc::clone(&storage))
+            .unwrap_or_else(|error| panic!("the hub's variables: {error}"));
         let hub = HibernatingHub::new(
             survivors,
             Surroundings {
-                mailbox,
+                mailbox: HubMailbox::new(storage, MAILBOX_LIMITS),
+                device_proof,
                 states: Arc::new(SqlStateStore::new(state.storage().sql())),
                 clock: Arc::new(RuntimeClock),
                 report: Arc::new(|line: &str| console_warn!("{line}")),
@@ -204,7 +227,9 @@ impl DurableObject for RelayHubDurableObject {
         let WebSocketPair { client, server } = WebSocketPair::new()?;
         self.state.accept_web_socket(&server);
         self.hub
-            .accept(self.ids.assign(&server), ServerSocket(server));
+            .open(self.ids.assign(&server), ServerSocket(server))
+            .await
+            .map_err(|error| Error::from(error.to_string()))?;
         Response::from_websocket(client)
     }
 

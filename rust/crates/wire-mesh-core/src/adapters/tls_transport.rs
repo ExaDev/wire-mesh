@@ -396,12 +396,10 @@ impl Transport for TlsTransport {
             .map(|cert| derive_peer_device_id(cert.as_ref()))
             .transpose()?;
         let (read_half, write_half) = tokio::io::split(tls_stream);
-        Ok(Box::new(FramedConnection::from_split(
-            read_half,
-            write_half,
-            peer_device_id,
-            "tls",
-        )))
+        Ok(Box::new(
+            FramedConnection::from_split(read_half, write_half, peer_device_id, "tls")
+                .dialled(address),
+        ))
     }
 
     async fn listen(
