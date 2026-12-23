@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use futures_core::Stream;
 use wire_mesh_core::domain::{
-    AdvertRefusalReason, HubConnection, HubMailbox, RelayConnectionRestore, RelayConnectionState,
-    RelayHub, RelayHubOptions,
+    AdvertRefusalReason, DeviceProofOptions, DeviceProofRejection, HubConnection, HubMailbox,
+    ProofRefusalReason, RelayConnectionRestore, RelayConnectionState, RelayHub, RelayHubOptions,
 };
 use wire_mesh_core::ports::{Clock, Connection, CoreError};
 use wire_mesh_wire::value::CborValue;
@@ -60,7 +60,7 @@ pub trait HubSocket: Send + Sync + 'static {
 /// What a socket was found to keep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kept {
-    /// Nothing: its client has yet to say which device it is.
+    /// Nothing: it was accepted by a version that kept nothing until its client said which device it is.
     Nothing,
     Value(CborValue),
     /// Something no hub this one knows of kept.
@@ -129,6 +129,8 @@ struct Sockets<S> {
 pub struct Surroundings {
     /// The store of other devices' logs.
     pub mailbox: HubMailbox,
+    /// How clients prove which devices they speak for.
+    pub device_proof: DeviceProofOptions,
     /// Where the state of a connection goes that its socket cannot hold.
     pub states: Arc<dyn StateStore>,
     /// The time.
@@ -159,6 +161,7 @@ impl<S: HubSocket> HibernatingHub<S> {
     pub fn new(survivors: Vec<(SocketId, S)>, surroundings: Surroundings) -> Self {
         let Surroundings {
             mailbox,
+            device_proof,
             states,
             clock,
             report,
@@ -173,6 +176,25 @@ impl<S: HubSocket> HibernatingHub<S> {
             let mut options = RelayHubOptions::new(Arc::new(Verifier::new()), clock);
             options.extension_policy = Some(public_hub_advert_policy());
             options.mailbox = Some(mailbox);
+            options.device_proof = Some(device_proof);
+            let refused = Arc::clone(&report);
+            options.on_proof_refused = Some(Arc::new(move |reason| {
+                refused(match reason {
+                    ProofRefusalReason::NotChallenged => "refused a proof nobody asked for",
+                    ProofRefusalReason::OverLimit => {
+                        "ignored a proof beyond what a connection may send"
+                    }
+                    ProofRefusalReason::Rejected(DeviceProofRejection::OtherHub) => {
+                        "refused a proof made for another hub"
+                    }
+                    ProofRefusalReason::Rejected(DeviceProofRejection::BadSignature) => {
+                        "refused a proof whose signature does not verify"
+                    }
+                    ProofRefusalReason::NotRemembered => {
+                        "the record of proven devices is full, so one was not added"
+                    }
+                });
+            }));
             let refused = Arc::clone(&report);
             options.on_advert_refused = Some(Arc::new(move |refusal| {
                 refused(&match refusal.reason {
@@ -182,6 +204,9 @@ impl<S: HubSocket> HibernatingHub<S> {
                     AdvertRefusalReason::TooLong => "refused an advert for its length".to_owned(),
                     AdvertRefusalReason::OverLimit { adverts } => {
                         format!("ignored {adverts} adverts beyond what a connection may send")
+                    }
+                    AdvertRefusalReason::Unproven => {
+                        "refused an advert of a device its connection has not proven".to_owned()
                     }
                 });
             }));
@@ -281,8 +306,17 @@ impl<S: HubSocket> HibernatingHub<S> {
         }
     }
 
-    /// Takes on a socket the runtime has just accepted, under a number no other socket of this hub has had.
-    pub fn accept(&self, id: SocketId, socket: S) -> HubConnection {
+    /// Takes on a socket the runtime has just accepted, under a number no other socket of this hub has had, and asks its client which devices it speaks for.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the storage of proven devices.
+    pub async fn open(&self, id: SocketId, socket: S) -> Result<(), CoreError> {
+        let connection = self.accept(id, socket);
+        self.hub.challenge(&connection).await
+    }
+
+    fn accept(&self, id: SocketId, socket: S) -> HubConnection {
         let socket = Arc::new(socket);
         let connection = self
             .hub

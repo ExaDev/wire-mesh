@@ -157,12 +157,9 @@ impl Transport for WsTransport {
                 let (mut reader, mut writer) = tokio::io::split(tls_stream);
                 client_handshake(&mut reader, &mut writer, &parsed.host_header, &parsed.path)
                     .await?;
-                return Ok(Box::new(WsConnection::from_split(
-                    reader,
-                    writer,
-                    true,
-                    peer_device_id,
-                )));
+                return Ok(Box::new(
+                    WsConnection::from_split(reader, writer, true, peer_device_id).dialled(address),
+                ));
             }
             #[cfg(not(feature = "tls"))]
             {
@@ -174,9 +171,9 @@ impl Transport for WsTransport {
 
         let (mut reader, mut writer) = tcp.into_split();
         client_handshake(&mut reader, &mut writer, &parsed.host_header, &parsed.path).await?;
-        Ok(Box::new(WsConnection::from_split(
-            reader, writer, true, None,
-        )))
+        Ok(Box::new(
+            WsConnection::from_split(reader, writer, true, None).dialled(address),
+        ))
     }
 
     async fn listen(
@@ -530,9 +527,16 @@ struct WsConnection {
     closed: Arc<AtomicBool>,
     reader_abort: AbortHandle,
     peer_device_id: Option<DeviceId>,
+    dialled_address: Option<String>,
 }
 
 impl WsConnection {
+    /// Says that this connection was made to `address`.
+    fn dialled(mut self, address: &str) -> Self {
+        self.dialled_address = Some(address.to_owned());
+        self
+    }
+
     fn from_split<R, W>(
         mut reader: R,
         mut writer: W,
@@ -682,6 +686,7 @@ impl WsConnection {
             closed,
             reader_abort: reader_task.abort_handle(),
             peer_device_id,
+            dialled_address: None,
         }
     }
 }
@@ -741,6 +746,10 @@ impl Connection for WsConnection {
 
     fn peer_device_id(&self) -> Option<DeviceId> {
         self.peer_device_id
+    }
+
+    fn dialled_address(&self) -> Option<&str> {
+        self.dialled_address.as_deref()
     }
 }
 
@@ -1203,10 +1212,18 @@ mod tests {
             .expect("connect to wss://mesh.exadev.io/");
         let mut frames = conn.receive().expect("receive");
         conn.send(Frame::Ping(PingFrame)).await.expect("send ping");
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(10), frames.next())
+        // The hub first asks which device this is, and may tell of others.
+        let ponged = async {
+            while let Some(frame) = frames.next().await {
+                if frame == Frame::Pong(PongFrame) {
+                    return;
+                }
+            }
+            panic!("wss://mesh.exadev.io/ closed the connection");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), ponged)
             .await
             .expect("timed out waiting for Pong from wss://mesh.exadev.io/");
-        assert_eq!(reply, Some(Frame::Pong(PongFrame)));
         conn.close().await.expect("close");
     }
 

@@ -44,6 +44,7 @@ use wire_mesh_wire::{Extra, Frame};
 
 use wire_mesh_wire::identity::DeviceId;
 
+use crate::domain::device_proof::prove_device;
 use crate::domain::direct_paths::{DirectInput, DirectOptions, DirectPaths, INPUT_QUEUE};
 use crate::domain::gossip_directory::{AdvertOutcome, GossipDirectory};
 use crate::domain::handshake::{negotiate, SUPPORTED_PROTOCOL_VERSION};
@@ -299,6 +300,7 @@ pub struct SessionOptions {
     gossip: Option<GossipConfig>,
     max_concurrent_requests: usize,
     hub_address: Option<String>,
+    proving: Option<Arc<dyn Identity>>,
     direct: Option<DirectOptions>,
 }
 
@@ -309,6 +311,7 @@ impl Default for SessionOptions {
             gossip: None,
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
             hub_address: None,
+            proving: None,
             direct: None,
         }
     }
@@ -347,10 +350,17 @@ impl SessionOptions {
     }
 
     /// The hub address this session dialled, reported in `path.trace` replies
-    /// when incoming requests arrive via a relay pairing.
+    /// when incoming requests arrive via a relay pairing. It is also the hub the session proves its device to when the connection does not say what it dialled ([`Connection::dialled_address`]).
     #[must_use]
     pub fn hub_address(mut self, address: impl Into<String>) -> Self {
         self.hub_address = Some(address.into());
+        self
+    }
+
+    /// The identity that answers when a hub asks the session to prove which device it speaks for. A session that gossips over a connection it dialled answers for its own identity without this; one that announces itself with [`Session::announce`] needs it.
+    #[must_use]
+    pub fn proving(mut self, identity: Arc<dyn Identity>) -> Self {
+        self.proving = Some(identity);
         self
     }
 
@@ -360,6 +370,12 @@ impl SessionOptions {
         self.direct = Some(direct);
         self
     }
+}
+
+/// What a session answers a hub's challenge with.
+struct Prover {
+    identity: Arc<dyn Identity>,
+    address: String,
 }
 
 /// The gossip state of a session: its configuration, the directory it builds, and the first peer an advert named.
@@ -759,6 +775,7 @@ async fn run_dispatch_loop(
     streams: Arc<StreamTable>,
     direct_paths: Option<Arc<DirectPaths>>,
     mut direct_input: mpsc::Receiver<DirectInput>,
+    prover: Option<Prover>,
 ) {
     let direct: Arc<dyn StreamRoute> = Arc::new(ConnectionLink(Arc::clone(&connection)));
     let refusals = Arc::new(Semaphore::new(MAX_PENDING_REFUSALS));
@@ -984,6 +1001,16 @@ async fn run_dispatch_loop(
                     }
                 }
             }
+            // Every one of them: a hub that has lost what it knew of the connection asks again.
+            Frame::DeviceChallenge(challenge) => {
+                let Some(Prover { identity, address }) = &prover else {
+                    continue;
+                };
+                // Without an answer the hub serves the session as one that never proves itself.
+                if let Ok(proof) = prove_device(&**identity, &challenge, address).await {
+                    let _ = send_frame(&connection, Frame::DeviceProof(proof)).await;
+                }
+            }
             // Out of scope for this runtime (ping/pong, close, unsealed candidates)
             // -- observed so the stream keeps advancing, never acted on.
             _ => {}
@@ -1103,6 +1130,7 @@ impl Session {
             gossip,
             max_concurrent_requests,
             hub_address,
+            proving,
             direct,
         } = options;
         if direct.is_some() && relay.is_none() {
@@ -1112,6 +1140,18 @@ impl Session {
         }
         let mut connection = connection;
         let authenticated_peer = connection.peer_device_id();
+        let prover = proving
+            .or_else(|| {
+                let gossip = gossip.as_ref().filter(|gossip| !gossip.accepted)?;
+                Some(Arc::clone(&gossip.identity))
+            })
+            .zip(
+                connection
+                    .dialled_address()
+                    .map(str::to_owned)
+                    .or_else(|| hub_address.clone()),
+            )
+            .map(|(identity, address)| Prover { identity, address });
         let inbound = connection.receive()?;
         let shared: SharedConnection = Arc::new(AsyncMutex::new(connection));
         let relay = relay.map(|make| make(Arc::new(ConnectionLink(Arc::clone(&shared)))));
@@ -1206,6 +1246,7 @@ impl Session {
             Arc::clone(&streams),
             direct_paths.clone(),
             direct_input,
+            prover,
         ));
 
         Ok((

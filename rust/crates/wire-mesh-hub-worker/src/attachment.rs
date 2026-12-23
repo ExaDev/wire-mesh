@@ -2,7 +2,7 @@
 //!
 //! It is kept on the socket rather than in storage because the runtime discards it with its socket, which is exactly when the state stops meaning anything: nothing has to be swept, and a client that leaves while no object is running leaves nothing behind. The runtime keeps no more than 16 KiB on a socket, which a gateway with many devices needs more than. The state of such a connection goes to storage ([`crate::state_store`]), where each new hub sweeps what no socket refers to.
 //!
-//! A version of the Worker reads what another wrote. An object that has hibernated keeps its sockets through a deployment and wakes on the new version, and neither client is told, so a state that could not be read would leave a pairing broken with both ends still connected. The layout is therefore a contract with every version that has run, the TypeScript one included: an object with the connection's `device`, its `adverts` as they are on the wire, its `pairedDevices`, and the `mostRecentDevice` when there is one. A version that does not know a stored state's number finds no state it can read and closes the socket, so its client connects again.
+//! A version of the Worker reads what another wrote. An object that has hibernated keeps its sockets through a deployment and wakes on the new version, and neither client is told, so a state that could not be read would leave a pairing broken with both ends still connected. The layout is therefore a contract with every version that has run, the TypeScript one included: an object with the connection's `device`, its `adverts` as they are on the wire, its `pairedDevices`, and the `mostRecentDevice` when there is one. The `challenge` it was sent and the `provenDevices` it has answered for are left out when there are none, and a version that does not know them passes over them. A connection that has announced no device has neither `device`, `adverts` nor `pairedDevices`, which a version that does not know a challenge cannot read, so it closes the socket. A version that does not know a stored state's number finds no state it can read and closes the socket, so its client connects again.
 
 use wire_mesh_core::domain::RelayConnectionState;
 use wire_mesh_wire::identity::DeviceId;
@@ -16,6 +16,8 @@ const DEVICE: &str = "device";
 const ADVERTS: &str = "adverts";
 const PAIRED_DEVICES: &str = "pairedDevices";
 const MOST_RECENT_DEVICE: &str = "mostRecentDevice";
+const CHALLENGE: &str = "challenge";
+const PROVEN_DEVICES: &str = "provenDevices";
 const STORED_STATE: &str = "storedState";
 
 /// `wire` as the value its canonical encoding spells.
@@ -32,11 +34,20 @@ fn list_of<T: Encode<()>>(wire: &[T]) -> CborValue {
 /// `state` in the layout kept on a socket.
 #[must_use]
 pub fn state_to_value(state: &RelayConnectionState) -> CborValue {
-    let mut fields = vec![
-        (DEVICE, value_of(&state.device)),
-        (ADVERTS, list_of(&state.adverts)),
-        (PAIRED_DEVICES, list_of(&state.paired_devices)),
-    ];
+    let mut fields = Vec::new();
+    if let Some(device) = &state.device {
+        fields.extend([
+            (DEVICE, value_of(device)),
+            (ADVERTS, list_of(&state.adverts)),
+            (PAIRED_DEVICES, list_of(&state.paired_devices)),
+        ]);
+    }
+    if let Some(challenge) = &state.challenge {
+        fields.push((CHALLENGE, CborValue::Bytes(challenge.to_vec())));
+    }
+    if !state.proven_devices.is_empty() {
+        fields.push((PROVEN_DEVICES, list_of(&state.proven_devices)));
+    }
     if let Some(device) = &state.most_recent_device {
         fields.push((MOST_RECENT_DEVICE, value_of(device)));
     }
@@ -66,10 +77,29 @@ pub fn state_from_value(value: &CborValue) -> Option<RelayConnectionState> {
         return None;
     };
     let field = |name: &str| map.get(&CborValue::Text(name.to_owned()));
+    let challenge = match field(CHALLENGE) {
+        Some(CborValue::Bytes(bytes)) => Some(bytes.as_slice().try_into().ok()?),
+        Some(_) => return None,
+        None => None,
+    };
+    let (device, adverts, paired_devices) = match field(DEVICE) {
+        Some(device) => (
+            Some(wire_of(device)?),
+            list_from(field(ADVERTS)?)?,
+            list_from(field(PAIRED_DEVICES)?)?,
+        ),
+        // Only a challenge is kept for a connection that has announced no device.
+        None => {
+            challenge?;
+            (None, Vec::new(), Vec::new())
+        }
+    };
     Some(RelayConnectionState {
-        device: wire_of(field(DEVICE)?)?,
-        adverts: list_from(field(ADVERTS)?)?,
-        paired_devices: list_from(field(PAIRED_DEVICES)?)?,
+        device,
+        adverts,
+        paired_devices,
+        challenge,
+        proven_devices: field(PROVEN_DEVICES).map_or(Some(Vec::new()), list_from)?,
         most_recent_device: match field(MOST_RECENT_DEVICE) {
             Some(device) => Some(wire_of::<DeviceId>(device)?),
             None => None,
@@ -144,10 +174,12 @@ mod tests {
         let advert = advert().await;
         let peer = DeviceId([2; 32]);
         let mut state = RelayConnectionState {
-            device: advert.device,
+            device: Some(advert.device),
             adverts: vec![advert.clone()],
             paired_devices: vec![peer],
             most_recent_device: Some(peer),
+            challenge: None,
+            proven_devices: Vec::new(),
         };
         let device = CborValue::Bytes(advert.device.0.to_vec());
         let peer = CborValue::Bytes(vec![2; 32]);
@@ -183,8 +215,27 @@ mod tests {
         assert_eq!(state_from_value(&map(fields.clone())), Some(state.clone()));
 
         state.most_recent_device = Some(DeviceId([2; 32]));
-        fields.push(("mostRecentDevice", peer));
+        fields.push(("mostRecentDevice", peer.clone()));
         assert_eq!(state_to_value(&state), map(fields.clone()));
+
+        let proofs = [
+            ("challenge", CborValue::Bytes(vec![3; 32])),
+            ("provenDevices", CborValue::Array(vec![peer])),
+        ];
+        state.challenge = Some([3; 32]);
+        state.proven_devices = vec![DeviceId([2; 32])];
+        fields.extend(proofs.clone());
+        assert_eq!(state_to_value(&state), map(fields.clone()));
+        let silent = RelayConnectionState {
+            device: None,
+            adverts: Vec::new(),
+            paired_devices: Vec::new(),
+            most_recent_device: None,
+            ..state.clone()
+        };
+        assert_eq!(state_to_value(&silent), map(proofs.to_vec()));
+        assert_eq!(state_from_value(&map(proofs.to_vec())), Some(silent));
+
         fields.push(("fromALaterVersion", CborValue::Bool(true)));
         assert_eq!(state_from_value(&map(fields)), Some(state));
     }
@@ -214,6 +265,9 @@ mod tests {
             CborValue::Bytes(vec![1]),
             map(vec![]),
             map(vec![("device", device()), ("adverts", none())]),
+            map(vec![("challenge", CborValue::Bytes(vec![1; 31]))]),
+            map(vec![("challenge", text("a"))]),
+            map(vec![("provenDevices", none())]),
             map(vec![
                 ("device", CborValue::Bytes(vec![1; 31])),
                 ("adverts", none()),

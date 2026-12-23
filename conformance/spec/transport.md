@@ -25,7 +25,7 @@ Validity is two checks, both verifier obligations rather than CDDL constraints. 
 
 The signing input is the domain-separation string "wire-mesh/peer-advert/ v1" followed by one zero byte, concatenated with the canonical CDE encoding of this map with the `signature` entry removed and nothing else changed. Every other entry is therefore covered, extension tail included, so no gossiped fact can be altered, added, or dropped without invalidating the signature. Deliberately NOT tokens.md's COSE Sig_structure, despite that being the reused construction everywhere else a signature appears here: an advert's extension tail is an open `* tstr => any` map, so an attacker can craft an advert whose encoding also satisfies token-claims, and a Sig_structure over it would then be replayable as a capability token's own signed payload. The prefix makes the two byte strings disjoint by construction — a Sig_structure always begins with the CBOR encoding of a 4-element array whose first element is "Signature1", never the ASCII "w" this input starts with.
 
-Signatures alone do not stop a connection replaying a victim's genuine, correctly-signed advert to draw that device's routed traffic to itself, so a hub applies one further receiver obligation when registering which connection a device is reachable over. An advert naming a device currently registered to a DIFFERENT live connection takes that registration over only when its `snapshot-seconds` is strictly greater than the registered advert's; an advert from the connection that already holds the registration updates it when `snapshot-seconds` is greater than or equal. The known limitation this leaves, stated rather than papered over: a device that reconnects within the same second while its previous connection is still open does not displace that connection until its next gossip carries a later second.
+Signatures alone do not stop a connection replaying a victim's genuine, correctly-signed advert to draw that device's routed traffic to itself, so a hub applies one further receiver obligation when registering which connection a device is reachable over. An advert naming a device currently registered to a DIFFERENT live connection takes that registration over only when its `snapshot-seconds` is strictly greater than the registered advert's; an advert from the connection that already holds the registration updates it when `snapshot-seconds` is greater than or equal. The known limitation this leaves, stated rather than papered over: a device that reconnects within the same second while its previous connection is still open does not displace that connection until its next gossip carries a later second. A device that has proven itself to the hub, below, is registered only to a connection that has too.
 
 ```cddl
 peer-advert = {
@@ -44,6 +44,30 @@ candidates-frame = { type: "candidates", candidates: [* wire-candidate] }
 
 sync-punch-frame = { type: "sync-punch", nonce: uint, deadline-unix-ms: uint }
 observed-address-frame = { type: "observed-address", address: tstr }
+```
+
+Proving a device: an advert says who a device is and not who sent it, so a hub that has to know asks. It sends a connection it accepts one `device-challenge` holding 32 random bytes made for that connection, before any other frame. It MAY send another later if it has lost what it knew of the connection, and then takes answers to that one only. A client answers each with a `device-proof` for its own device, signed over the domain-separation string "wire-mesh/device-proof/v1" followed by one zero byte, the 32 bytes of `nonce`, the 32 bytes of the device-id that `identity-key` hashes to, and the UTF-8 bytes of `hub`. A connection may send a proof for each of several devices whose keys it holds. A transport that authenticates the device at the far end, as mutual TLS does, has proven that device already, and a hub sends no challenge over it.
+
+`hub` is the host of the address the client dialled, in lower case and followed by its port unless that is the one its scheme stands for (443 for `wss`, 80 for `ws`), as the `host` of a URL is. A client MUST take it from the address it really dialled, MUST NOT take it from anything the hub says, and answers no challenge on a connection it accepted. A hub MUST refuse a proof whose `hub` is not a name of its own. This is what keeps a hub from answering another hub's challenge with a proof its own client made.
+
+From the first proof of a device on, a hub that sends challenges:
+
+1. MUST remember that the device has proven itself, also after it leaves and across a restart. A hub that bounds what it remembers MUST NOT forget a device to make room for another.
+2. MUST NOT register the device to a connection that has not proven it, forward its advert from one, or take a `data-have` or `data-entries` for its log from one. A connection that had the device registered without proof loses it, and its pairings with it.
+3. MUST serve such a connection for the other devices it speaks for as if the refused advert had not been there. An uplink of the hub's own is excepted from obligation 2 while no connection here has proven the device: it announces the devices of another hub.
+
+A client sends its first frames before it has seen the challenge. A hub therefore holds, up to a bound, the frames it would refuse only for want of a proof, and handles them in their order once the proof has come.
+
+A device that has never proven itself is served as before, so a client that does not know the challenge keeps working: it passes over the frame, as it does any frame outside its schema. A hub MAY require a proof for every write to a log, and then takes none from such a client. A hub does not send challenges over a transport whose clients end the connection on a frame they do not know. A gateway cannot prove the devices behind it, so a device that has proven itself to a hub is reached there over a connection of its own.
+
+```cddl
+device-challenge-frame = { type: "device-challenge", nonce: bstr .size 32 }
+device-proof-frame = {
+  type: "device-proof",
+  hub: tstr,                    ; the host the sender dialled
+  identity-key: identity-key,   ; the key of the device it proves
+  signature: bstr,              ; over the signing input described above, under identity-key
+}
 ```
 
 Direct paths: two devices paired through a relay may move what they exchange onto a path of their own. Each sends the other one `candidates` and then one `sync-punch`, sealed in their secure channel (secure-channel.md) and carried by the relay: the addresses it might be reached at, and a random nonce made for this attempt. A device that receives the pair with no attempt under way answers with its own pair; one that has already sent its pair does not send another. A device that does not know of direct paths, or does not want one with this peer, sends nothing back, and the relay goes on carrying everything. The nonces are secret to the two devices, so the exchange MUST NOT take place unsealed, and a pair that arrives any other way MUST be ignored. Candidates tell a peer where a device is and have it send packets to where the peer says, so an implementation asks its application which peers may have a path. `deadline-unix-ms` is when the sender gives the attempt up, on its own clock. Clocks differ, so a receiver MUST NOT refuse an attempt because of it.

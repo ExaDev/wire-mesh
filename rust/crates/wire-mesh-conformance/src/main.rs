@@ -49,6 +49,7 @@ use wire_mesh_wire::{decode_frame, encode_frame, minicbor, DecodeError};
 mod bulk;
 mod coordinator_election;
 mod data_sync;
+mod device_proof;
 mod file_storage;
 mod gossip_directory;
 mod introspection;
@@ -61,7 +62,7 @@ mod secure_channel;
 mod specification;
 
 /// The vector files this binary checks, each with the top-level keys it reads.
-const CONSUMED: [&str; 14] = [
+const CONSUMED: [&str; 15] = [
     "frames.v1.json",
     "handshake.v1.json",
     "tokens.v1.json",
@@ -76,6 +77,7 @@ const CONSUMED: [&str; 14] = [
     ROOM_PARAMS_FILE,
     INTROSPECTION_FILE,
     GOSSIP_DIRECTORY_FILE,
+    DEVICE_PROOF_FILE,
 ];
 
 /// The vector file whose `bulk` section [`bulk`] checks.
@@ -108,11 +110,14 @@ const GOSSIP_DIRECTORY_FILE: &str = "gossip-directory.v1.json";
 /// The vector file whose `introspection` section [`introspection`] checks.
 const INTROSPECTION_FILE: &str = "introspection.v1.json";
 
+/// The vector file whose `device_proof` section [`device_proof`] checks.
+const DEVICE_PROOF_FILE: &str = "device-proof.v1.json";
+
 /// The top-level keys every consumed file may carry: the ones `validate_vector_file` reads.
 const CONSUMED_KEYS: [&str; 3] = ["protocol_version", "description", "vectors"];
 
 /// The top-level section a file carries besides the shared keys, with the file that carries it.
-const SECTIONS: [(&str, &str); 10] = [
+const SECTIONS: [(&str, &str); 11] = [
     (BULK_FILE, "bulk"),
     (SECURE_CHANNEL_FILE, "secure_channel"),
     (SECURE_CHANNEL_FILE, "handshake_scenarios"),
@@ -123,6 +128,7 @@ const SECTIONS: [(&str, &str); 10] = [
     (ROOM_PARAMS_FILE, "room_params"),
     (GOSSIP_DIRECTORY_FILE, "gossip_directory"),
     (INTROSPECTION_FILE, "introspection"),
+    (DEVICE_PROOF_FILE, "device_proof"),
 ];
 
 /// Vector files this binary does not check yet, each with the issue that tracks checking it. The run reports them as not consumed and fails if a file is missing from here and from [`CONSUMED`].
@@ -274,6 +280,7 @@ async fn main() {
                 (GOSSIP_DIRECTORY_FILE, _) => {
                     gossip_directory::check_section(section, &wires).await
                 }
+                (DEVICE_PROOF_FILE, _) => device_proof::check_section(section, &wires).await,
                 (INTROSPECTION_FILE, _) => introspection::check_section(section, &wires).await,
                 (_, RELAY_SCENARIOS_SECTION) => {
                     relay_scenarios::check_section(section, &wires).await
@@ -468,7 +475,8 @@ async fn check_vector(file: &str, vector: Vector, verifier: &NodeIdentity) -> Re
         | FILE_STORAGE_FILE
         | ROOM_PARAMS_FILE
         | INTROSPECTION_FILE
-        | GOSSIP_DIRECTORY_FILE => {
+        | GOSSIP_DIRECTORY_FILE
+        | DEVICE_PROOF_FILE => {
             let frame = decode_frame(&expected).map_err(|e| format!("typed decode failed: {e}"))?;
             frame
                 .validate()

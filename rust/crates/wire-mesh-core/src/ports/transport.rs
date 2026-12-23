@@ -41,6 +41,11 @@ pub trait Connection: Send + Sync {
     fn peer_device_id(&self) -> Option<DeviceId> {
         None
     }
+
+    /// The address this connection was made to, or `None` for one that was accepted and for a transport that does not say. A device names the hub at this address when it proves itself to it, so it must be what was really dialled. A connection that wraps another passes this on.
+    fn dialled_address(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Callback invoked with each accepted inbound connection.

@@ -4,18 +4,21 @@ use super::*;
 
 use tokio::sync::Semaphore;
 use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity, SystemClock};
-use wire_mesh_core::domain::sign_peer_advert;
+use wire_mesh_core::domain::{prove_device, sign_peer_advert, ProvenDevices};
 use wire_mesh_core::ports::{Identity, KeyValueStorage};
 use wire_mesh_wire::data::{DataEntriesFrame, DataHaveFrame, DataRequestFrame};
 use wire_mesh_wire::decode_frame;
 use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::transport::{
-    GossipFrame, PeerAdvert, PingFrame, PongFrame, RelayConnectFrame, RelayDataFrame,
-    RelayInboundFrame,
+    DeviceChallengeFrame, GossipFrame, PeerAdvert, PingFrame, PongFrame, RelayConnectFrame,
+    RelayDataFrame, RelayInboundFrame,
 };
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
 
-use crate::mailbox_limits::MAILBOX_LIMITS;
+use crate::mailbox_limits::{MAILBOX_LIMITS, MAX_PROVEN_DEVICES};
+
+const HUB: &str = "hub.example.com";
+const HUB_ADDRESS: &str = "wss://hub.example.com/";
 
 /// The most the runtime keeps on a socket (<https://developers.cloudflare.com/durable-objects/api/websockets/>).
 const MAX_ATTACHMENT_BYTES: usize = 16 * 1024;
@@ -23,6 +26,7 @@ const MAX_ATTACHMENT_BYTES: usize = 16 * 1024;
 #[derive(Default)]
 struct Wire {
     sent: Vec<Vec<u8>>,
+    challenges: Vec<DeviceChallengeFrame>,
     closed: Option<u16>,
     kept: Option<Kept>,
     refuses_state: bool,
@@ -36,12 +40,23 @@ impl FakeSocket {
         self.0.lock().expect("wire")
     }
 
-    /// The frames sent since this was last asked.
+    /// The frames sent since this was last asked, without the hub's challenge.
     fn frames(&self) -> Vec<Frame> {
-        std::mem::take(&mut self.wire().sent)
-            .iter()
-            .map(|message| decode_frame(message).expect("a frame"))
-            .collect()
+        let mut wire = self.wire();
+        let mut frames = Vec::new();
+        for message in std::mem::take(&mut wire.sent) {
+            match decode_frame(&message).expect("a frame") {
+                Frame::DeviceChallenge(challenge) => wire.challenges.push(challenge),
+                frame => frames.push(frame),
+            }
+        }
+        frames
+    }
+
+    /// Every challenge sent to it. The other frames sent since they were last asked for are gone.
+    fn challenges(&self) -> Vec<DeviceChallengeFrame> {
+        self.frames();
+        self.wire().challenges.clone()
     }
 }
 
@@ -90,11 +105,27 @@ impl Peer {
         *self.identity.device_id()
     }
 
+    /// Its answer to the challenge sent to `at`, over a connection that dialled `address`.
+    async fn proof(&self, at: &FakeSocket, address: &str) -> Frame {
+        let challenges = at.challenges();
+        let challenge = challenges.last().expect("a challenge");
+        let proof = prove_device(&self.identity, challenge, address).await;
+        Frame::DeviceProof(proof.expect("prove"))
+    }
+
     async fn advert(&self, extra: CanonicalMap<String, CborValue>) -> Frame {
+        self.advert_at(1_861_833_600, extra).await
+    }
+
+    async fn advert_at(
+        &self,
+        snapshot_seconds: i64,
+        extra: CanonicalMap<String, CborValue>,
+    ) -> Frame {
         let mut advert = PeerAdvert {
             device: self.device(),
             addresses: vec!["203.0.113.5:4433".to_owned()],
-            snapshot_seconds: 1_861_833_600,
+            snapshot_seconds,
             identity_key: self.identity.identity_key().clone(),
             signature: Vec::new(),
             extra,
@@ -138,11 +169,13 @@ struct Host {
     storage: Arc<dyn KeyValueStorage>,
     states: Arc<States>,
     lines: Lines,
+    required_for_writes: bool,
 }
 
 impl Host {
     fn new() -> Self {
         Self {
+            required_for_writes: false,
             storage: Arc::new(MemoryStorage::new()),
             states: Arc::default(),
             lines: Lines::default(),
@@ -159,6 +192,11 @@ impl Host {
                 .collect(),
             Surroundings {
                 mailbox: HubMailbox::new(Arc::clone(&self.storage), MAILBOX_LIMITS),
+                device_proof: DeviceProofOptions {
+                    hub_names: vec![HUB.to_owned()],
+                    proven: ProvenDevices::new(Arc::clone(&self.storage), MAX_PROVEN_DEVICES),
+                    required_for_writes: self.required_for_writes,
+                },
                 states: self.states.clone(),
                 clock: Arc::new(SystemClock),
                 report: Arc::new(move |line: &str| {
@@ -307,7 +345,7 @@ async fn a_socket_keeps_its_state_up_to_date() {
         Kept::Value(value) => state_from_value(&value).expect("known layout"),
         other => panic!("{other:?}"),
     };
-    assert_eq!(state().device, a.device());
+    assert_eq!(state().device, Some(a.device()));
     assert_eq!(state().adverts.len(), 1);
     assert_eq!(state().paired_devices, [b.device()]);
     assert_eq!(state().most_recent_device, Some(b.device()));
@@ -347,9 +385,10 @@ async fn a_connection_whose_state_cannot_be_kept_is_still_served() {
     let hub = host.wake(&[&a, &b]);
     gossip(&hub, &[&a]).await;
     assert_eq!(b.socket.frames().len(), 1);
+    // Once for its challenge and once for its advert.
     assert_eq!(
         host.lines(),
-        ["a connection's state was not kept: transport: too large"]
+        ["a connection's state was not kept: transport: too large"; 2]
     );
 }
 
@@ -485,7 +524,7 @@ impl KeyValueStorage for Gated {
 
 /// Runs `a`'s frame that waits on storage and its ping behind it, doing `meanwhile` once both are waiting, and gives the frames `a` was sent.
 async fn overlapping(meanwhile: impl FnOnce(&HibernatingHub<FakeSocket>, &Peer)) -> Vec<Frame> {
-    let gate = Arc::new(Semaphore::new(0));
+    let gate = Arc::new(Semaphore::new(1));
     let host = Host {
         storage: Arc::new(Gated {
             inner: MemoryStorage::new(),
@@ -493,10 +532,13 @@ async fn overlapping(meanwhile: impl FnOnce(&HibernatingHub<FakeSocket>, &Peer))
         }),
         states: Arc::default(),
         lines: Lines::default(),
+        required_for_writes: false,
     };
     let a = Peer::new(0);
     let hub = host.wake(&[&a]);
     gossip(&hub, &[&a]).await;
+    a.socket.frames();
+    gate.forget_permits(1);
     let have = Frame::DataHave(DataHaveFrame {
         peer: a.device(),
         head_seq: 1,
@@ -592,4 +634,305 @@ async fn each_connection_with_much_state_has_its_own() {
     assert_eq!(second.socket.kept(), Kept::Value(stored_to_value(1)));
     hub.forget(first.id);
     assert_eq!(host.states.ids().expect("ids"), [1]);
+}
+
+/// Connects `peer` as the runtime does, so that it is challenged.
+async fn open(hub: &HibernatingHub<FakeSocket>, peer: &Peer) {
+    hub.open(peer.id, peer.socket.clone()).await.expect("open");
+}
+
+async fn prove(hub: &HibernatingHub<FakeSocket>, peer: &Peer) {
+    let proof = peer.proof(&peer.socket, HUB_ADDRESS).await;
+    deliver(hub, peer, &proof).await;
+}
+
+fn have(of: &Peer) -> Frame {
+    Frame::DataHave(DataHaveFrame {
+        peer: of.device(),
+        head_seq: 1,
+    })
+}
+
+fn request(of: &Peer) -> Frame {
+    Frame::DataRequest(DataRequestFrame {
+        peer: of.device(),
+        from_seq: 0,
+    })
+}
+
+fn entry(of: &Peer, entry: &[u8]) -> Frame {
+    Frame::DataEntries(DataEntriesFrame {
+        peer: of.device(),
+        from_seq: 0,
+        entries: vec![entry.to_vec()],
+    })
+}
+
+#[tokio::test]
+async fn a_proven_device_is_taken_from_no_connection_that_has_not_proven_it() {
+    for (left, evicted) in [(false, false), (true, false), (true, true), (false, true)] {
+        let host = Host::new();
+        let (owner, other, reader) = (Peer::new(0), Peer::new(1), Peer::new(2));
+        let hub = host.wake(&[]);
+        for peer in [&owner, &other, &reader] {
+            open(&hub, peer).await;
+        }
+        let advert = owner.advert(CanonicalMap::new()).await;
+        deliver(&hub, &owner, &advert).await;
+        prove(&hub, &owner).await;
+        gossip(&hub, &[&reader]).await;
+        if left {
+            hub.forget(owner.id);
+        }
+        let hub = match (evicted, left) {
+            (false, _) => hub,
+            (true, false) => host.wake(&[&owner, &other, &reader]),
+            (true, true) => host.wake(&[&other, &reader]),
+        };
+        // An answer to the challenge of another connection proves nothing on this one.
+        let elsewhere = owner.proof(&owner.socket, HUB_ADDRESS).await;
+        other.socket.frames();
+        reader.socket.frames();
+        for frame in [
+            &elsewhere,
+            &advert,
+            &have(&owner),
+            &entry(&owner, b"not the owner's"),
+            &connect(&reader),
+            &data(Some(&reader), None),
+        ] {
+            deliver(&hub, &other, frame).await;
+        }
+        assert!(other.socket.frames().is_empty(), "{left} {evicted}");
+        assert!(reader.socket.frames().is_empty(), "{left} {evicted}");
+        deliver(&hub, &reader, &request(&owner)).await;
+        assert!(reader.socket.frames().is_empty(), "{left} {evicted}");
+        assert_eq!(
+            host.lines(),
+            ["refused a proof whose signature does not verify"]
+        );
+        // It is reported once it is clear that no answer is coming.
+        deliver(&hub, &other, &advert).await;
+        assert_eq!(
+            host.lines(),
+            ["refused an advert of a device its connection has not proven"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn what_a_proven_device_sends_before_its_answer_takes_effect_with_it() {
+    let host = Host::new();
+    let (owner, peer) = (Peer::new(0), Peer::new(1));
+    let hub = host.wake(&[]);
+    for each in [&owner, &peer] {
+        open(&hub, each).await;
+    }
+    gossip(&hub, &[&owner, &peer]).await;
+    prove(&hub, &owner).await;
+    hub.forget(owner.id);
+    let back = Peer {
+        identity: owner.identity,
+        ..Peer::new(2)
+    };
+    open(&hub, &back).await;
+    quiet(&[&peer]);
+    // A client does not wait for the challenge before it says all this.
+    gossip(&hub, &[&back]).await;
+    for frame in [connect(&peer), data(None, None), have(&back)] {
+        deliver(&hub, &back, &frame).await;
+    }
+    assert!(back.socket.frames().is_empty());
+    assert!(peer.socket.frames().is_empty());
+    prove(&hub, &back).await;
+    assert!(matches!(
+        peer.socket.frames()[..],
+        [
+            Frame::Gossip(_),
+            Frame::RelayInbound(_),
+            Frame::RelayData(_)
+        ]
+    ));
+    assert!(matches!(
+        &back.socket.frames()[..],
+        [Frame::Gossip(_), asked] if *asked == request(&back)
+    ));
+    assert!(host.lines().is_empty());
+}
+
+#[tokio::test]
+async fn a_device_that_proves_itself_is_taken_from_a_connection_that_had_it() {
+    let host = Host::new();
+    let (owner, other, peer) = (Peer::new(0), Peer::new(1), Peer::new(2));
+    let hub = host.wake(&[]);
+    for each in [&owner, &other, &peer] {
+        open(&hub, each).await;
+    }
+    let advert = owner.advert(CanonicalMap::new()).await;
+    // Nobody has proven anything, so the first to announce the device has it.
+    deliver(&hub, &other, &advert).await;
+    gossip(&hub, &[&peer]).await;
+    deliver(&hub, &other, &connect(&peer)).await;
+    other.socket.frames();
+    deliver(&hub, &peer, &data(Some(&owner), None)).await;
+    assert_eq!(other.socket.frames(), [data(Some(&owner), Some(&peer))]);
+    deliver(&hub, &owner, &advert).await;
+    peer.socket.frames();
+
+    prove(&hub, &owner).await;
+    // Its advert, sent before, counts after all.
+    assert_eq!(peer.socket.frames(), std::slice::from_ref(&advert));
+    assert_eq!(other.socket.frames(), [advert]);
+    for hub in [hub, host.wake(&[&owner, &other, &peer])] {
+        for frame in [&data(None, None), &have(&owner), &entry(&owner, b"late")] {
+            deliver(&hub, &other, frame).await;
+        }
+        assert!(peer.socket.frames().is_empty());
+        assert!(other.socket.frames().is_empty());
+        owner.socket.frames();
+        deliver(&hub, &owner, &have(&owner)).await;
+        assert_eq!(owner.socket.frames(), [request(&owner)]);
+        // Pairings with the device go to its own connection now.
+        deliver(&hub, &peer, &connect(&owner)).await;
+        deliver(&hub, &peer, &data(Some(&owner), None)).await;
+        assert!(matches!(
+            owner.socket.frames()[..],
+            [Frame::RelayInbound(_), Frame::RelayData(_)]
+        ));
+        assert!(other.socket.frames().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_pairing_with_a_proven_device_ends_at_a_connection_that_had_lost_it() {
+    let host = Host::new();
+    let (owner, other, peer) = (Peer::new(0), Peer::new(1), Peer::new(2));
+    let hub = host.wake(&[]);
+    for each in [&owner, &other, &peer] {
+        open(&hub, each).await;
+    }
+    // The other connection goes by a device of its own, and announces this one besides.
+    gossip(&hub, &[&other, &peer]).await;
+    deliver(&hub, &other, &owner.advert(CanonicalMap::new()).await).await;
+    deliver(&hub, &peer, &connect(&owner)).await;
+    // The later advert moves the device before anything is proven.
+    let later = owner.advert_at(1_861_833_601, CanonicalMap::new()).await;
+    deliver(&hub, &owner, &later).await;
+    prove(&hub, &owner).await;
+    other.socket.frames();
+    for hub in [hub, host.wake(&[&owner, &other, &peer])] {
+        deliver(&hub, &peer, &data(Some(&owner), None)).await;
+        assert!(other.socket.frames().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_connection_that_proves_nothing_is_served_for_its_other_devices() {
+    let host = Host::new();
+    let (owner, peer) = (Peer::new(0), Peer::new(1));
+    let hub = host.wake(&[]);
+    for each in [&owner, &peer] {
+        open(&hub, each).await;
+    }
+    gossip(&hub, &[&owner, &peer]).await;
+    prove(&hub, &owner).await;
+    hub.forget(owner.id);
+    let (fronting, fronted) = (Peer::new(2), Peer::new(3));
+    open(&hub, &fronting).await;
+    let mut peers = Vec::new();
+    for device in [&owner, &fronted] {
+        if let Frame::Gossip(gossip) = device.advert(CanonicalMap::new()).await {
+            peers.extend(gossip.peers);
+        }
+    }
+    let passed_on = Frame::Gossip(GossipFrame {
+        peers: vec![peers[1].clone()],
+    });
+    quiet(&[&peer]);
+    deliver(&hub, &fronting, &Frame::Gossip(GossipFrame { peers })).await;
+    assert_eq!(peer.socket.frames(), [passed_on]);
+    fronting.socket.frames();
+    deliver(&hub, &fronting, &connect(&peer)).await;
+    assert!(matches!(
+        peer.socket.frames()[..],
+        [Frame::RelayInbound(ref inbound)] if inbound.source_device == fronted.device()
+    ));
+    deliver(&hub, &fronting, &have(&fronted)).await;
+    assert_eq!(fronting.socket.frames(), [request(&fronted)]);
+}
+
+#[tokio::test]
+async fn a_proof_made_for_another_hub_is_refused() {
+    let host = Host::new();
+    let owner = Peer::new(0);
+    let hub = host.wake(&[]);
+    open(&hub, &owner).await;
+    let proof = owner.proof(&owner.socket, "wss://other.example.com/").await;
+    deliver(&hub, &owner, &proof).await;
+    assert_eq!(host.lines(), ["refused a proof made for another hub"]);
+    // It is served as a client that has not answered.
+    gossip(&hub, &[&owner]).await;
+    deliver(&hub, &owner, &have(&owner)).await;
+    assert_eq!(owner.socket.frames(), [request(&owner)]);
+}
+
+#[tokio::test]
+async fn every_log_needs_a_proof_when_the_setting_says_so() {
+    let host = Host {
+        required_for_writes: true,
+        ..Host::new()
+    };
+    let (updated, released, reader) = (Peer::new(0), Peer::new(1), Peer::new(2));
+    let hub = host.wake(&[]);
+    for peer in [&updated, &released, &reader] {
+        open(&hub, peer).await;
+    }
+    gossip(&hub, &[&updated, &released, &reader]).await;
+    reader.socket.frames();
+    for peer in [&updated, &released] {
+        peer.socket.frames();
+        deliver(&hub, peer, &have(peer)).await;
+        assert!(peer.socket.frames().is_empty());
+    }
+    prove(&hub, &updated).await;
+    assert_eq!(updated.socket.frames(), [request(&updated)]);
+    deliver(&hub, &updated, &entry(&updated, b"mine")).await;
+    deliver(&hub, &reader, &request(&updated)).await;
+    assert_eq!(reader.socket.frames(), [entry(&updated, b"mine")]);
+    assert!(host.lines().is_empty());
+    deliver(&hub, &released, &have(&released)).await;
+    assert!(released.socket.frames().is_empty());
+    assert_eq!(host.lines(), ["refused a data frame: unproven"]);
+    // All else is as it was.
+    deliver(&hub, &released, &connect(&updated)).await;
+    assert!(matches!(
+        updated.socket.frames()[..],
+        [Frame::RelayInbound(_)]
+    ));
+}
+
+#[tokio::test]
+async fn a_connection_is_challenged_once_whichever_version_accepted_it() {
+    let host = Host::new();
+    let (new, silent, old) = (Peer::new(0), Peer::new(1), Peer::new(2));
+    let hub = host.wake(&[]);
+    open(&hub, &new).await;
+    open(&hub, &silent).await;
+    gossip(&hub, &[&new]).await;
+    // A version that sent no challenges kept nothing for a client it had not heard from.
+    assert_eq!(old.socket.kept(), Kept::Nothing);
+    let all = [&new, &silent, &old];
+    for _ in 0..2 {
+        let hub = host.wake(&all);
+        for peer in all {
+            deliver(&hub, peer, &Frame::Ping(PingFrame)).await;
+            assert_eq!(peer.socket.challenges().len(), 1);
+        }
+    }
+    assert_ne!(new.socket.challenges(), silent.socket.challenges());
+    let hub = host.wake(&all);
+    for peer in all {
+        prove(&hub, peer).await;
+    }
+    assert!(host.lines().is_empty());
 }

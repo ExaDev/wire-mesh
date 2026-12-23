@@ -80,6 +80,10 @@ impl Connection for Tapped {
     fn peer_device_id(&self) -> Option<DeviceId> {
         self.inner.peer_device_id()
     }
+
+    fn dialled_address(&self) -> Option<&str> {
+        self.inner.dialled_address()
+    }
 }
 
 struct Audit {

@@ -48,9 +48,9 @@ impl Transport for TcpTransport {
             .await
             .map_err(|e| CoreError::Transport(format!("connect to {addr} failed: {e}")))?;
         let (read_half, write_half) = stream.into_split();
-        Ok(Box::new(FramedConnection::from_split(
-            read_half, write_half, None, "tcp",
-        )))
+        Ok(Box::new(
+            FramedConnection::from_split(read_half, write_half, None, "tcp").dialled(address),
+        ))
     }
 
     async fn listen(
