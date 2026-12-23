@@ -201,7 +201,7 @@ impl TlsTransport {
         self
     }
 
-    fn client_config(
+    pub(crate) fn client_config(
         &self,
         expected_peer: Option<DeviceId>,
         versions: &[&'static SupportedProtocolVersion],
@@ -223,7 +223,7 @@ impl TlsTransport {
             .map_err(|e| CoreError::Crypto(format!("invalid client TLS identity: {e}")))
     }
 
-    fn server_config(
+    pub(crate) fn server_config(
         &self,
         require_client_cert: bool,
         versions: &[&'static SupportedProtocolVersion],
@@ -277,7 +277,7 @@ impl TlsTransport {
 }
 
 /// The versions [`AuthenticatedStream`] uses. A key exported from TLS 1.2 is bound to its connection only with an extension the peer may leave out.
-const AUTHENTICATED_VERSIONS: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
+pub(crate) const AUTHENTICATED_VERSIONS: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
 
 /// Accepts connections from peers that prove an identity.
 #[derive(Clone)]

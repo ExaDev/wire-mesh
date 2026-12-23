@@ -18,6 +18,7 @@ fs = ["wire-mesh-core/fs"]
 tls = ["wire-mesh-core/tls"]
 websocket = ["wire-mesh-core/websocket"]
 lan-discovery = ["wire-mesh-core/lan-discovery"]
+hole-punching = ["wire-mesh-core/hole-punching"]
 threshold = ["dep:wire-mesh-threshold"]
 
 [dependencies]

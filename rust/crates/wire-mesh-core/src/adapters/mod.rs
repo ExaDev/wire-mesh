@@ -4,6 +4,8 @@
 mod framing;
 #[cfg(feature = "fs")]
 pub mod fs_storage;
+#[cfg(feature = "hole-punching")]
+pub mod hole_punch;
 #[cfg(feature = "lan-discovery")]
 pub mod lan_discovery;
 #[cfg(feature = "net")]
@@ -11,6 +13,8 @@ pub mod listener;
 pub mod memory_storage;
 pub mod monotonic_clock;
 pub mod node_identity;
+#[cfg(feature = "hole-punching")]
+pub mod stun;
 pub mod system_clock;
 #[cfg(feature = "net")]
 pub mod tcp_transport;
@@ -21,6 +25,8 @@ pub mod ws_transport;
 
 #[cfg(feature = "fs")]
 pub use fs_storage::FsStorage;
+#[cfg(feature = "hole-punching")]
+pub use hole_punch::{HolePunchConfig, HolePuncher};
 #[cfg(feature = "lan-discovery")]
 pub use lan_discovery::{
     LanDiscoveredPeer, LanDiscovery, LanDiscoveryConfig, DEFAULT_ANNOUNCE_INTERVAL,
@@ -29,6 +35,8 @@ pub use lan_discovery::{
 pub use memory_storage::MemoryStorage;
 pub use monotonic_clock::MonotonicClock;
 pub use node_identity::NodeIdentity;
+#[cfg(feature = "hole-punching")]
+pub use stun::StunResponder;
 pub use system_clock::SystemClock;
 #[cfg(feature = "net")]
 pub use tcp_transport::TcpTransport;
