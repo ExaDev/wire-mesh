@@ -5,13 +5,18 @@
 //! - 3-lane HoL-isolated TCP framing per peer (`Lane 0: P0UrgentControl`, `Lane 1: P1/P2`, `Lane 2: P3–P5`)
 //! - Mutual TLS on every lane: a peer is the host id its certificate's key hashes to, and may act only on its own streams
 //! - A signed capability token, issued by a host this one trusts, for every stream a peer opens
+//! - Limits on what a peer can make this host hold and how long it can make it wait
 //! - Wire-level 1-RTT `0x0A STREAM_RESUME` reconnection after simulated NAT drops
 //! - Physical-underlay-only `PSK_*` transport guard refusing `"wg-*"` interfaces
 //! - UDP hole-punch candidate exchange & loopback echo probing + HRW blind relay fallback
 //! - Implementation of `fabric_traits::MeshTransport`
 
 pub mod cluster_rpc;
+mod events;
 mod lane;
+#[cfg(test)]
+mod limit_tests;
+mod patience;
 pub mod psk_oob;
 pub mod stream_token;
 
@@ -21,6 +26,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
+use events::Events;
 use fabric_schema::cose::{CapabilityVerifier, CoseSign1Envelope, VerificationContext};
 use fabric_schema::identity::HostId;
 use fabric_schema::otel::W3cTraceContext;
@@ -28,6 +34,7 @@ use fabric_traits::{
     FabricError, FabricResult, MeshTransport, QosClass, StreamHandle, TransportEvent,
 };
 use lane::Lane;
+use patience::{read_body, write_frame, Limits, Probation, STRANGER_FRAME_LEN};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -37,7 +44,7 @@ use wire_mesh_core::adapters::{
 };
 use wire_mesh_core::ports::Stopped;
 use wire_mesh_core::ports::{Clock, CoreError};
-use wire_mesh_domains::{DomainEnvelope, DomainMux};
+use wire_mesh_domains::DomainMux;
 use wire_mesh_kernel::frame::{
     BinaryFrameHeader, FramePayload, GossipSubFrame, Opcode, RelaySubFrame, FRAME_HEADER_LEN,
 };
@@ -52,6 +59,9 @@ const CLOSE_REFUSED: u16 = 1;
 
 /// The exporter label of a stream's resume key.
 const RESUME_KEY_LABEL: &[u8] = b"EXPORTER-wire-mesh-stream-resume";
+
+/// The most connections kept from one peer. It needs one for each lane, and those it has replaced may not have been seen to end.
+const MAX_CONNECTIONS_PER_PEER: usize = 16;
 
 /// How many leading bytes of a stream id are its opener's host id, so no peer can take an id another would use.
 const STREAM_ID_OPENER_LEN: usize = 8;
@@ -98,7 +108,7 @@ fn qos_to_u8(qos: QosClass) -> u8 {
     }
 }
 
-/// Write a single fixed-binary `wire-mesh-kernel` frame over any async stream.
+/// Write a single fixed-binary `wire-mesh-kernel` frame over any async stream. Fails when the far end takes no byte of it for 30 seconds.
 pub async fn write_kernel_frame<S: AsyncWrite + Unpin>(
     stream: &mut S,
     frame: &FramePayload,
@@ -106,18 +116,19 @@ pub async fn write_kernel_frame<S: AsyncWrite + Unpin>(
     let encoded = frame
         .encode_frame()
         .map_err(|e| FabricError::InvalidState(format!("frame encode: {e}")))?;
-    stream
-        .write_all(&encoded)
-        .await
-        .map_err(|e| FabricError::Transport(format!("tcp write: {e}")))?;
-    stream
-        .flush()
-        .await
-        .map_err(|e| FabricError::Transport(format!("tcp flush: {e}")))
+    write_frame(stream, &encoded).await
 }
 
-/// Read one complete fixed-binary `wire-mesh-kernel` frame from an async stream.
+/// Read one complete fixed-binary `wire-mesh-kernel` frame from an async stream. Waits as long as it takes for one to start, and fails when no byte of its body comes for 30 seconds.
 pub async fn read_kernel_frame<S: AsyncRead + Unpin>(stream: &mut S) -> FabricResult<FramePayload> {
+    read_kernel_frame_if(stream, |_| Ok(())).await
+}
+
+/// [`read_kernel_frame`], taking the body only once `admit` has allowed the header.
+async fn read_kernel_frame_if<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    admit: impl FnOnce(&BinaryFrameHeader) -> FabricResult<()>,
+) -> FabricResult<FramePayload> {
     let mut hdr_buf = [0u8; FRAME_HEADER_LEN];
     stream
         .read_exact(&mut hdr_buf)
@@ -125,16 +136,9 @@ pub async fn read_kernel_frame<S: AsyncRead + Unpin>(stream: &mut S) -> FabricRe
         .map_err(|e| FabricError::Transport(format!("tcp header read: {e}")))?;
     let hdr = BinaryFrameHeader::from_bytes(&hdr_buf)
         .map_err(|e| FabricError::InvalidState(format!("header decode: {e}")))?;
-    let body_len = hdr.body_len as usize;
-    let mut full = Vec::with_capacity(FRAME_HEADER_LEN + body_len);
-    full.extend_from_slice(&hdr_buf);
-    full.resize(FRAME_HEADER_LEN + body_len, 0);
-    if body_len > 0 {
-        stream
-            .read_exact(&mut full[FRAME_HEADER_LEN..])
-            .await
-            .map_err(|e| FabricError::Transport(format!("tcp body read: {e}")))?;
-    }
+    admit(&hdr)?;
+    let mut full = hdr_buf.to_vec();
+    read_body(stream, &mut full, hdr.body_len as usize).await?;
     let (frame, consumed) = FramePayload::decode_frame(&full)
         .map_err(|e| FabricError::InvalidState(format!("body decode: {e}")))?;
     if consumed != full.len() {
@@ -154,55 +158,77 @@ struct StreamMeta {
 }
 
 type Streams = Arc<StdMutex<BTreeMap<[u8; 16], StreamMeta>>>;
-type Events = Arc<StdMutex<VecDeque<TransportEvent>>>;
 
 /// Where what arrives on a dialled lane goes.
 #[derive(Debug)]
 struct Inbox {
+    kernel: Arc<StdMutex<MeshKernel>>,
     streams: Streams,
-    events: Events,
+    events: Arc<Events>,
 }
 
 impl Inbox {
-    fn stream_is_with(&self, stream_id: &[u8; 16], peer: HostId) -> bool {
-        self.streams.lock().is_ok_and(|streams| {
-            streams
-                .get(stream_id)
-                .is_some_and(|stream| stream.peer_id == peer)
-        })
-    }
-
-    fn push(&self, event: TransportEvent) {
-        if let Ok(mut events) = self.events.lock() {
-            events.push_back(event);
+    /// Acts on a frame from `peer` about a stream, waiting for room for its data. Fails when the stream is not `peer`'s.
+    async fn take(&self, peer: HostId, frame: FramePayload) -> FabricResult<()> {
+        let actions = lock_kernel(&self.kernel)?.handle_event(KernelEvent::FrameReceived {
+            from_peer: peer.0,
+            frame,
+        });
+        for action in actions {
+            match action {
+                KernelAction::DeliverStreamData {
+                    stream_id,
+                    seq,
+                    payload,
+                } => self.events.data(stream_id, seq, payload).await,
+                KernelAction::StreamClosed { stream_id, .. } => {
+                    lock_streams(&self.streams)?.remove(&stream_id);
+                }
+                KernelAction::StreamRejected { reason, .. } => {
+                    return Err(FabricError::Denied(reason));
+                }
+                _ => {}
+            }
         }
+        Ok(())
     }
 }
+
+fn lock_kernel(
+    kernel: &StdMutex<MeshKernel>,
+) -> FabricResult<std::sync::MutexGuard<'_, MeshKernel>> {
+    kernel
+        .lock()
+        .map_err(|_| FabricError::InvalidState("kernel mutex poisoned".into()))
+}
+
+fn lock_streams(
+    streams: &StdMutex<BTreeMap<[u8; 16], StreamMeta>>,
+) -> FabricResult<std::sync::MutexGuard<'_, BTreeMap<[u8; 16], StreamMeta>>> {
+    streams
+        .lock()
+        .map_err(|_| FabricError::InvalidState("streams mutex poisoned".into()))
+}
+
+/// One lane's connection, if it has one. It is locked for as long as a dial takes, so that callers share the connection it makes.
+type LaneSlot = Arc<AsyncMutex<Option<Arc<Lane>>>>;
 
 #[derive(Debug)]
 struct PeerLanes {
     addr: SocketAddr,
-    lane0: Option<Arc<Lane>>,
-    lane1: Option<Arc<Lane>>,
-    lane2: Option<Arc<Lane>>,
+    lanes: [LaneSlot; 3],
 }
 
 impl PeerLanes {
     fn new(addr: SocketAddr) -> Self {
         Self {
             addr,
-            lane0: None,
-            lane1: None,
-            lane2: None,
+            lanes: Default::default(),
         }
     }
 
-    fn slot_mut(&mut self, lane: TrafficLane) -> &mut Option<Arc<Lane>> {
-        match lane {
-            TrafficLane::Lane0Control => &mut self.lane0,
-            TrafficLane::Lane1Interactive => &mut self.lane1,
-            TrafficLane::Lane2Bulk => &mut self.lane2,
-        }
+    fn slot(&self, lane: TrafficLane) -> LaneSlot {
+        Arc::clone(&self.lanes[lane as usize])
     }
 }
 
@@ -218,6 +244,9 @@ fn core_error(error: CoreError) -> FabricError {
     FabricError::Transport(error.to_string())
 }
 
+/// The connections being served from each peer, oldest first, and how to end each.
+type Connections = Arc<StdMutex<BTreeMap<HostId, VecDeque<Arc<Notify>>>>>;
+
 type OobPskQueue = Arc<StdMutex<VecDeque<(HostId, Vec<u8>)>>>;
 
 /// Async Tokio transport wrapper around `MeshKernel` and `DomainMux`.
@@ -229,17 +258,19 @@ pub struct TokioMeshTransport {
     admission: Arc<StdMutex<StreamAdmission>>,
     kernel: Arc<StdMutex<MeshKernel>>,
     domains: Arc<StdMutex<DomainMux>>,
-    peers: Arc<AsyncMutex<BTreeMap<HostId, PeerLanes>>>,
+    peers: Arc<StdMutex<BTreeMap<HostId, PeerLanes>>>,
+    connections: Connections,
     streams: Streams,
-    events: Events,
+    events: Arc<Events>,
     inbound_psk_oob: OobPskQueue,
     udp_socket: Arc<AsyncMutex<Option<Arc<UdpSocket>>>>,
     notify: Arc<Notify>,
     listening: ListenerStatus,
+    limits: Limits,
 }
 
 impl TokioMeshTransport {
-    /// Construct a new transport driving a sans-I/O `MeshKernel` + `DomainMux`. This host's id is the device-id of `identity`, which it proves to every peer. No peer can open a stream here until [`Self::trust_issuer`] names whose tokens to accept. Fails when `identity` holds no readable certificate.
+    /// Construct a new transport driving a sans-I/O `MeshKernel` + `DomainMux`. This host's id is the device-id of `identity`, which it proves to every peer. No peer can open a stream here until [`Self::trust_issuer`] names whose tokens to accept, nor advertise itself, offer to relay or stand for election until [`Self::trust_peer`] names it. Fails when `identity` holds no readable certificate.
     pub fn new(
         identity: TlsIdentity,
         local_region: impl Into<String>,
@@ -255,14 +286,22 @@ impl TokioMeshTransport {
             admission: Arc::default(),
             kernel: Arc::new(StdMutex::new(kernel)),
             domains: Arc::new(StdMutex::new(DomainMux::with_standard_domains())),
-            peers: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            peers: Arc::default(),
+            connections: Arc::default(),
             streams: Arc::new(StdMutex::new(BTreeMap::new())),
-            events: Arc::new(StdMutex::new(VecDeque::new())),
+            events: Arc::default(),
             inbound_psk_oob: Arc::new(StdMutex::new(VecDeque::new())),
             udp_socket: Arc::new(AsyncMutex::new(None)),
             notify: Arc::new(Notify::new()),
             listening: ListenerStatus::default(),
+            limits: Limits::default(),
         })
+    }
+
+    /// Lets `peer` change what this host shares with others: advertise itself, offer to relay and stand for election. Such frames from any other peer are ignored.
+    pub fn trust_peer(&self, peer: HostId) -> FabricResult<()> {
+        self.kernel()?.trust_peer(peer.0);
+        Ok(())
     }
 
     /// Accepts capability tokens `issuer` signs with `key` for opening streams here.
@@ -284,9 +323,53 @@ impl TokioMeshTransport {
     }
 
     fn kernel(&self) -> FabricResult<std::sync::MutexGuard<'_, MeshKernel>> {
-        self.kernel
+        lock_kernel(&self.kernel)
+    }
+
+    fn peers(&self) -> std::sync::MutexGuard<'_, BTreeMap<HostId, PeerLanes>> {
+        // No code panics while it holds this.
+        self.peers
             .lock()
-            .map_err(|_| FabricError::InvalidState("kernel mutex poisoned".into()))
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether this host has a reason to keep a connection from `peer`: it was told of the peer, or has a stream with it.
+    fn knows(&self, peer: HostId) -> bool {
+        self.peers().contains_key(&peer)
+            || self
+                .kernel()
+                .is_ok_and(|k| k.is_trusted(&peer.0) || k.has_stream_with(&peer.0))
+    }
+
+    fn connections(&self) -> std::sync::MutexGuard<'_, BTreeMap<HostId, VecDeque<Arc<Notify>>>> {
+        // No code panics while it holds this.
+        self.connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Counts a connection from `peer`, ending its oldest if it now has too many. Resolving the result means that this one is to end.
+    fn connection_started(&self, peer: HostId) -> Arc<Notify> {
+        let ended = Arc::new(Notify::new());
+        let mut connections = self.connections();
+        let from_peer = connections.entry(peer).or_default();
+        from_peer.push_back(Arc::clone(&ended));
+        if from_peer.len() > MAX_CONNECTIONS_PER_PEER {
+            if let Some(oldest) = from_peer.pop_front() {
+                oldest.notify_one();
+            }
+        }
+        ended
+    }
+
+    fn connection_ended(&self, peer: HostId, connection: &Arc<Notify>) {
+        let mut connections = self.connections();
+        if let Some(from_peer) = connections.get_mut(&peer) {
+            from_peer.retain(|open| !Arc::ptr_eq(open, connection));
+            if from_peer.is_empty() {
+                connections.remove(&peer);
+            }
+        }
     }
 
     pub fn local_host_id(&self) -> HostId {
@@ -333,7 +416,17 @@ impl TokioMeshTransport {
     ) -> FabricResult<()> {
         let mut stream = acceptor.accept(socket).await.map_err(core_error)?;
         let peer_id = HostId(stream.peer_device_id().0);
-        let served = self.serve_peer(&mut stream, peer_id).await;
+        let replaced = self.connection_started(peer_id);
+        let mut known = false;
+        let served = tokio::select! {
+            served = self.serve_peer(&mut stream, peer_id, &mut known) => Some(served),
+            () = replaced.notified() => None,
+        };
+        self.connection_ended(peer_id, &replaced);
+        let Some(served) = served else {
+            // It may have been stopped inside a frame, so nothing can be written after it.
+            return Err(FabricError::Denied("too many connections".into()));
+        };
         let reason = match &served {
             Ok(()) => "tcp peer eof/nat reset".to_owned(),
             Err(refusal) => {
@@ -347,28 +440,44 @@ impl TokioMeshTransport {
                 refusal.to_string()
             }
         };
-        if let Ok(mut ev) = self.events.lock() {
-            ev.push_back(TransportEvent::PeerDisconnected { peer_id, reason });
+        if known {
+            self.events.disconnected(peer_id, reason);
         }
         self.notify.notify_waiters();
         served
     }
 
-    /// Handles frames from `from_id` until the connection ends, or until one is refused, which is the error.
+    /// Handles frames from `from_id` until the connection ends, or until one is refused, which is the error. A peer this host does not [know](Self::knows) is refused large frames, and refused altogether once its time is up. Sets `known` if it knew the peer at any point.
     async fn serve_peer(
         &self,
         socket: &mut AuthenticatedStream,
         from_id: HostId,
+        known: &mut bool,
     ) -> FabricResult<()> {
         let mut greeted = false;
+        let mut probation = Probation::new(self.limits.probation);
         loop {
-            let Ok(frame) = read_kernel_frame(socket).await else {
-                return Ok(());
+            // Even a peer this host knows has to greet it in time.
+            let is_known = || greeted && self.knows(from_id);
+            *known |= is_known();
+            let reading = read_kernel_frame_if(socket, |header| {
+                if !greeted && header.opcode != Opcode::Hello {
+                    return Err(FabricError::Denied("HELLO must come first".into()));
+                }
+                if header.body_len as usize > STRANGER_FRAME_LEN && !is_known() {
+                    return Err(FabricError::Denied(
+                        "a frame this long needs an open stream".into(),
+                    ));
+                }
+                Ok(())
+            });
+            let frame = match probation.wait(reading, is_known).await {
+                Ok(frame) => frame,
+                // The connection failed or ended.
+                Err(FabricError::Transport(_)) => return Ok(()),
+                Err(refusal) => return Err(refusal),
             };
-            greeted |= frame.opcode() == Opcode::Hello;
-            if !greeted {
-                return Err(FabricError::Denied("HELLO must come first".into()));
-            }
+            greeted = true;
 
             if let FramePayload::Gossip(GossipSubFrame::Advert { signed_advert_cbor }) = &frame {
                 if let Some(body) = signed_advert_cbor.strip_prefix(psk_oob::PSK_OOB_WIRE_MAGIC) {
@@ -421,7 +530,7 @@ impl TokioMeshTransport {
                 }
                 k.handle_event(KernelEvent::FrameReceived {
                     from_peer: from_id.0,
-                    frame: frame.clone(),
+                    frame,
                 })
             };
 
@@ -443,32 +552,32 @@ impl TokioMeshTransport {
                             4 => QosClass::P4TelemetryBatch,
                             _ => QosClass::P5BackgroundScrub,
                         };
-                        if let Ok(mut st) = self.streams.lock() {
-                            st.entry(stream_id).or_insert(StreamMeta {
+                        self.streams()?.entry(stream_id).or_insert(StreamMeta {
+                            peer_id: from_id,
+                            domain_id: domain_id.clone(),
+                            qos_class: qos,
+                            next_seq: 1,
+                        });
+                        let trace = open_trace.clone().unwrap_or(W3cTraceContext {
+                            trace_id: [1u8; 16],
+                            span_id: [1u8; 8],
+                            trace_flags: 1,
+                            tracestate: None,
+                            baggage: Vec::new(),
+                        });
+                        let opened = TransportEvent::StreamOpened {
+                            stream: StreamHandle {
+                                stream_id,
                                 peer_id: from_id,
-                                domain_id: domain_id.clone(),
+                                domain_id,
                                 qos_class: qos,
-                                next_seq: 1,
-                            });
-                        }
-                        if let Ok(mut ev) = self.events.lock() {
-                            let trace = open_trace.clone().unwrap_or(W3cTraceContext {
-                                trace_id: [1u8; 16],
-                                span_id: [1u8; 8],
-                                trace_flags: 1,
-                                tracestate: None,
-                                baggage: Vec::new(),
-                            });
-                            ev.push_back(TransportEvent::StreamOpened {
-                                stream: StreamHandle {
-                                    stream_id,
-                                    peer_id: from_id,
-                                    domain_id,
-                                    qos_class: qos,
-                                },
-                                trace,
-                            });
-                        }
+                            },
+                            trace,
+                        };
+                        self.events.opened(from_id, opened).await;
+                    }
+                    KernelAction::StreamClosed { stream_id, .. } => {
+                        self.streams()?.remove(&stream_id);
                     }
                     KernelAction::DeliverStreamData {
                         stream_id,
@@ -481,21 +590,10 @@ impl TokioMeshTransport {
                             .ok()
                             .and_then(|s| s.get(&stream_id).map(|m| m.domain_id.clone()));
                         if let (Some(domain_id), Ok(mut d)) = (domain_id, self.domains.lock()) {
-                            let _ = d.deliver(DomainEnvelope {
-                                domain_id,
-                                stream_id,
-                                qos_class: 1,
-                                seq,
-                                payload: payload.clone(),
-                            });
+                            // The payload goes to the events, so the domain only counts it. One it does not know has no count to keep.
+                            let _ = d.record(&domain_id, payload.len());
                         }
-                        if let Ok(mut ev) = self.events.lock() {
-                            ev.push_back(TransportEvent::StreamData {
-                                stream_id,
-                                seq,
-                                payload,
-                            });
-                        }
+                        self.events.data(stream_id, seq, payload).await;
                     }
                     KernelAction::StreamRejected { stream_id, reason } => {
                         return Err(FabricError::Denied(format!(
@@ -510,6 +608,10 @@ impl TokioMeshTransport {
             }
             self.notify.notify_waiters();
         }
+    }
+
+    fn streams(&self) -> FabricResult<std::sync::MutexGuard<'_, BTreeMap<[u8; 16], StreamMeta>>> {
+        lock_streams(&self.streams)
     }
 
     /// Refuses `peer` a stream in `domain_id` unless `cap_token` is a capability token a trusted issuer signed for `peer` with that domain as its audience, valid now, not revoked, allowed in this host's region and not used before.
@@ -561,31 +663,42 @@ impl TokioMeshTransport {
 
     /// Connect or register a peer socket address for lazy 3-lane establishment. A lane opens only to a host that proves it is `peer_id`.
     pub async fn register_peer_addr(&self, peer_id: HostId, addr: SocketAddr) {
-        let mut peers = self.peers.lock().await;
-        peers.insert(peer_id, PeerLanes::new(addr));
+        self.peers().insert(peer_id, PeerLanes::new(addr));
     }
 
-    /// The connection to `peer_id` for `lane`, dialled now if there is none or the last one has ended.
+    /// The connection to `peer_id` for `lane`, dialled now if there is none or the last one has ended. Only callers wanting the same lane wait for the dial.
     async fn get_or_connect_lane(
         &self,
         peer_id: HostId,
         lane: TrafficLane,
     ) -> FabricResult<Arc<Lane>> {
-        let mut peers = self.peers.lock().await;
-        let entry = peers.get_mut(&peer_id).ok_or_else(|| {
-            FabricError::NotFound(format!("unknown peer address for {peer_id:?}"))
-        })?;
-        if let Some(existing) = entry
-            .slot_mut(lane)
-            .as_ref()
-            .filter(|open| !open.has_ended())
-        {
+        let (addr, slot) = self
+            .peers()
+            .get(&peer_id)
+            .map(|peer| (peer.addr, peer.slot(lane)))
+            .ok_or_else(|| {
+                FabricError::NotFound(format!("unknown peer address for {peer_id:?}"))
+            })?;
+        tokio::time::timeout(self.limits.dial, self.fill(&slot, peer_id, addr))
+            .await
+            .map_err(|_| FabricError::Transport(format!("no answer from {addr} in time")))?
+    }
+
+    /// The connection in `slot`, dialling `addr` if it holds none that is open.
+    async fn fill(
+        &self,
+        slot: &AsyncMutex<Option<Arc<Lane>>>,
+        peer_id: HostId,
+        addr: SocketAddr,
+    ) -> FabricResult<Arc<Lane>> {
+        let mut slot = slot.lock().await;
+        if let Some(existing) = slot.as_ref().filter(|open| !open.has_ended()) {
             return Ok(Arc::clone(existing));
         }
 
         let mut connection = self
             .tls
-            .connect_authenticated(entry.addr, DeviceId(peer_id.0))
+            .connect_authenticated(addr, DeviceId(peer_id.0))
             .await
             .map_err(core_error)?;
         let hello = FramePayload::Hello {
@@ -599,25 +712,49 @@ impl TokioMeshTransport {
         write_kernel_frame(&mut connection, &hello).await?;
 
         let inbox = Inbox {
+            kernel: Arc::clone(&self.kernel),
             streams: Arc::clone(&self.streams),
             events: Arc::clone(&self.events),
         };
-        let arc = Arc::new(Lane::new(connection, peer_id, inbox));
-        *entry.slot_mut(lane) = Some(Arc::clone(&arc));
+        let arc = Arc::new(Lane::new(connection, peer_id, inbox, self.limits.silence));
+        *slot = Some(Arc::clone(&arc));
         Ok(arc)
     }
 
     /// Drop the cached TCP lane socket to simulate an abrupt NAT timeout / connection reset
     /// so subsequent `resume_stream` opens a new TCP socket and executes 1-RTT `STREAM_RESUME`.
     pub async fn simulate_nat_drop_lane(&self, peer_id: HostId, lane: TrafficLane) {
-        let mut peers = self.peers.lock().await;
-        if let Some(entry) = peers.get_mut(&peer_id) {
-            *entry.slot_mut(lane) = None;
+        let slot = self.peers().get(&peer_id).map(|peer| peer.slot(lane));
+        if let Some(slot) = slot {
+            *slot.lock().await = None;
         }
     }
 
+    /// Forgets a stream here without telling its peer.
+    fn forget_stream(&self, stream_id: [u8; 16]) -> FabricResult<()> {
+        self.kernel()?
+            .handle_event(KernelEvent::CloseStream { stream_id });
+        self.streams()?.remove(&stream_id);
+        Ok(())
+    }
+
+    /// Closes a stream at both ends, which frees its place among those open with its peer. It is closed here even when this fails because the peer could not be told.
+    pub async fn close_stream(&self, stream_id: [u8; 16]) -> FabricResult<()> {
+        let meta = self
+            .streams()?
+            .get(&stream_id)
+            .cloned()
+            .ok_or_else(|| FabricError::NotFound("stream_id not open".into()))?;
+        self.forget_stream(stream_id)?;
+        self.get_or_connect_lane(meta.peer_id, TrafficLane::from_qos(meta.qos_class))
+            .await?
+            .write(&FramePayload::StreamClose { stream_id, code: 0 })
+            .await
+    }
+
     /// Queue & transmit a `StreamData` frame while retaining it in `MeshKernel` unacked buffer
-    /// for 1-RTT `STREAM_RESUME` replay on NAT drop.
+    /// for 1-RTT `STREAM_RESUME` replay on NAT drop. A frame that is not transmitted is kept until the peer
+    /// has it, so this fails once a stream's buffer is full of those; transmitted ones make way for newer ones.
     pub async fn send_stream_data(
         &self,
         stream_id: [u8; 16],
@@ -625,26 +762,15 @@ impl TokioMeshTransport {
         transmit_over_wire: bool,
     ) -> FabricResult<u64> {
         let (peer_id, qos, seq) = {
-            let mut streams = self
-                .streams
-                .lock()
-                .map_err(|_| FabricError::InvalidState("streams mutex poisoned".into()))?;
+            let mut streams = self.streams()?;
             let meta = streams
                 .get_mut(&stream_id)
                 .ok_or_else(|| FabricError::NotFound("stream_id not open".into()))?;
             let seq = meta.next_seq;
-            meta.next_seq = meta.next_seq.saturating_add(1);
+            self.keep_outbound(stream_id, seq, payload.clone(), transmit_over_wire)?;
+            meta.next_seq = seq.saturating_add(1);
             (meta.peer_id, meta.qos_class, seq)
         };
-
-        {
-            let mut k = self.kernel()?;
-            k.handle_event(KernelEvent::QueueOutboundData {
-                stream_id,
-                seq,
-                payload: payload.clone(),
-            });
-        }
 
         if transmit_over_wire {
             let lane = TrafficLane::from_qos(qos);
@@ -662,20 +788,36 @@ impl TokioMeshTransport {
     }
 
     /// Queue unacked data directly in server-side `MeshKernel` so a client reconnect with
-    /// `STREAM_RESUME` recovers queued server-originated frames in 1 RTT!
+    /// `STREAM_RESUME` recovers queued server-originated frames in 1 RTT! Fails when the stream is not open
+    /// or its buffer is full.
     pub fn queue_kernel_outbound(
         &self,
         stream_id: [u8; 16],
         seq: u64,
         payload: Vec<u8>,
     ) -> FabricResult<()> {
-        let mut k = self.kernel()?;
-        k.handle_event(KernelEvent::QueueOutboundData {
+        self.keep_outbound(stream_id, seq, payload, false)
+    }
+
+    fn keep_outbound(
+        &self,
+        stream_id: [u8; 16],
+        seq: u64,
+        payload: Vec<u8>,
+        sent: bool,
+    ) -> FabricResult<()> {
+        let refused = self.kernel()?.handle_event(KernelEvent::QueueOutboundData {
             stream_id,
             seq,
             payload,
+            sent,
         });
-        Ok(())
+        match refused.into_iter().next() {
+            Some(KernelAction::OutboundRefused { reason, .. }) => {
+                Err(FabricError::InvalidState(reason))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The code [`MeshTransport::resume_stream`] takes for a stream this host has open, acknowledging up to `ack_seq`.
@@ -824,7 +966,8 @@ impl MeshTransport for TokioMeshTransport {
         let lane = TrafficLane::from_qos(qos_class);
         let sock = self.get_or_connect_lane(peer, lane).await?;
         let session_key = sock.export_key(RESUME_KEY_LABEL, &stream_id)?;
-        self.kernel()?
+        let refused = self
+            .kernel()?
             .handle_event(KernelEvent::RegisterStreamSession {
                 peer: peer.0,
                 stream_id,
@@ -832,21 +975,18 @@ impl MeshTransport for TokioMeshTransport {
                 domain_id: domain_id.to_string(),
                 session_key,
             });
-        {
-            let mut st = self
-                .streams
-                .lock()
-                .map_err(|_| FabricError::InvalidState("streams mutex poisoned".into()))?;
-            st.insert(
-                stream_id,
-                StreamMeta {
-                    peer_id: peer,
-                    domain_id: domain_id.to_string(),
-                    qos_class,
-                    next_seq: 1,
-                },
-            );
+        if let Some(KernelAction::StreamRejected { reason, .. }) = refused.into_iter().next() {
+            return Err(FabricError::InvalidState(reason));
         }
+        self.streams()?.insert(
+            stream_id,
+            StreamMeta {
+                peer_id: peer,
+                domain_id: domain_id.to_string(),
+                qos_class,
+                next_seq: 1,
+            },
+        );
 
         let frame = FramePayload::StreamOpen {
             stream_id,
@@ -855,7 +995,10 @@ impl MeshTransport for TokioMeshTransport {
             cap_cose1_cbor,
             traceparent: Some(traceparent),
         };
-        sock.write(&frame).await?;
+        if let Err(error) = sock.write(&frame).await {
+            self.forget_stream(stream_id)?;
+            return Err(error);
+        }
 
         Ok(StreamHandle {
             stream_id,
@@ -871,17 +1014,14 @@ impl MeshTransport for TokioMeshTransport {
         resume_mac: &[u8; 32],
         ack_seq: u64,
     ) -> FabricResult<StreamHandle> {
-        let meta = {
-            let st = self
-                .streams
-                .lock()
-                .map_err(|_| FabricError::InvalidState("streams mutex poisoned".into()))?;
-            st.get(&stream_id)
-                .cloned()
-                .ok_or_else(|| FabricError::NotFound("stream_id unknown for resume".into()))?
-        };
+        let meta = self
+            .streams()?
+            .get(&stream_id)
+            .cloned()
+            .ok_or_else(|| FabricError::NotFound("stream_id unknown for resume".into()))?;
         let lane = TrafficLane::from_qos(meta.qos_class);
         let sock = self.get_or_connect_lane(meta.peer_id, lane).await?;
+        let _room_for_the_replay = self.events.resuming(stream_id);
         sock.write(&FramePayload::StreamResume {
             stream_id,
             resume_mac: *resume_mac,
@@ -918,11 +1058,7 @@ impl MeshTransport for TokioMeshTransport {
     }
 
     async fn poll_events(&self) -> FabricResult<Vec<TransportEvent>> {
-        let mut ev = self
-            .events
-            .lock()
-            .map_err(|_| FabricError::InvalidState("events mutex poisoned".into()))?;
-        Ok(ev.drain(..).collect())
+        Ok(self.events.take())
     }
 
     async fn promote_emergency_relay(&self, peer: HostId, relay: HostId) -> FabricResult<()> {
@@ -951,12 +1087,7 @@ impl MeshTransport for TokioMeshTransport {
             let _ = sock.write(&frame).await;
         }
 
-        if let Ok(mut ev) = self.events.lock() {
-            ev.push_back(TransportEvent::RelayPromoted {
-                peer_id: peer,
-                relay_id: relay,
-            });
-        }
+        self.events.relay_promoted(peer, relay);
         Ok(())
     }
 }

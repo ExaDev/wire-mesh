@@ -102,6 +102,12 @@ A host opens a stream by presenting a capability token (`sign_stream_token`) tha
 
 A lane is one dialled connection. Once it ends, as when the peer refuses a frame and closes it, the next send dials a new one; a frame written before the close arrived is lost with it. A resume follows `STREAM_RESUME` with a `PING`, so it returns once the `PONG` shows that everything replayed, if anything, has arrived.
 
+A stream keeps the frames its peer has not acknowledged, up to `STREAM_BUFFER_BYTES`. Frames already sent make way for newer ones, and a resume that would need one of those is refused rather than leaving a gap. Queueing fails when only frames never sent are left. `close_stream` ends a stream at both ends; each peer has a limited number open (`MAX_STREAMS_PER_PEER`), so close those that are finished, one the peer refused included.
+
+Any host can connect with a key of its own, so a connection is limited until its peer is known: a host this one registered (`register_peer_addr`) or trusts (`trust_peer`), or one with a stream open here. Until then its frames must be short, and it is closed after 30 seconds. `PeerDisconnected` is reported only for known peers. Adverts, relay offers and election messages change nothing unless `trust_peer` named their sender.
+
+Data waits in the transport until `poll_events` takes it. Once a stream's unread data reaches `STREAM_BUFFER_BYTES`, the connection it comes on is not read until there is room, which slows the sender down and loses nothing. A sender gives up on a peer that takes nothing for 30 seconds.
+
 ## A relay of your own
 
 `wire-mesh-relay` is `RelayHub` behind mutual TLS and an admission check, for a peer that others can reach to carry traffic for the devices its owner chooses. It needs no other service. A device is served only while it holds a `relay:use` token whose chain starts at the relay: a grant the relay's owner made for it, or a ticket that the holder of a grant made for another device, which cannot be passed on and expires no later than the grant. Any other connection is closed before it learns or reaches anything. The rules are in [`transport.md`](../conformance/spec/transport.md). The hosted hub makes no such check and stays open to its clients.

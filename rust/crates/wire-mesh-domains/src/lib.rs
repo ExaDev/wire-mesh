@@ -151,6 +151,17 @@ impl DomainMux {
         Ok(kind)
     }
 
+    /// Counts a payload of `len` bytes that its receiver takes some other way, without queueing it.
+    pub fn record(&mut self, domain_id: &str, len: usize) -> Result<(), DomainMuxError> {
+        let ch = self
+            .channels
+            .get_mut(domain_id)
+            .ok_or_else(|| DomainMuxError::UnknownDomain(domain_id.to_string()))?;
+        ch.stats.rx_frames = ch.stats.rx_frames.saturating_add(1);
+        ch.stats.rx_bytes = ch.stats.rx_bytes.saturating_add(len as u64);
+        Ok(())
+    }
+
     pub fn pop_domain(&mut self, domain_id: &str) -> Option<DomainEnvelope> {
         self.channels.get_mut(domain_id)?.inbox.pop_front()
     }
@@ -164,6 +175,19 @@ impl DomainMux {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn a_recorded_payload_is_counted_and_not_queued() {
+        let mut mux = DomainMux::with_standard_domains();
+        mux.record(DOMAIN_CORE_DATA, 3).unwrap();
+        let counted = DomainStats {
+            rx_frames: 1,
+            rx_bytes: 3,
+        };
+        assert_eq!(mux.stats(DOMAIN_CORE_DATA), Some(counted));
+        assert_eq!(mux.pop_domain(DOMAIN_CORE_DATA), None);
+        assert!(mux.record("fabric/unregistered", 3).is_err());
+    }
 
     #[test]
     fn routes_core_and_opaque_fabric_domains_independently() {
