@@ -163,7 +163,8 @@ pub fn decode_shard_manifest(entry: &[u8]) -> Result<ShardManifest, ManifestErro
                     .ok_or_else(|| {
                         ManifestError::Malformed("indefinite-length shards".to_owned())
                     })?;
-                let mut locations = Vec::with_capacity(array_len as usize);
+                // Grown as locations arrive: the length is only what the entry claims.
+                let mut locations = Vec::new();
                 for _ in 0..array_len {
                     let location_map = decoder
                         .map()
@@ -374,5 +375,17 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex digit"))
             .collect()
+    }
+
+    #[test]
+    fn a_manifest_claiming_more_shards_than_it_holds_is_refused() {
+        let mut entry = vec![0xa5, 0x66];
+        entry.extend_from_slice(b"shards");
+        entry.push(0x9b);
+        entry.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert!(matches!(
+            decode_shard_manifest(&entry),
+            Err(ManifestError::Malformed(_))
+        ));
     }
 }
