@@ -6,8 +6,8 @@
 //! are offline so peers reconnecting later can catch up from the hub. Only the
 //! device that owns a log (verified via its gossiped advert on the connection)
 //! may append to it (`data-have` / `data-entries`), while any registered peer
-//! may read from it (`data-request`). Three configurable bounds prevent
-//! unbounded growth: max log count, max total bytes per log, and max single
+//! may read from it (`data-request`). Configurable bounds prevent unbounded
+//! growth: max log count, max total bytes and entries per log, and max single
 //! entry size.
 
 use std::sync::Arc;
@@ -49,6 +49,8 @@ pub struct MailboxLimits {
     pub max_logs: usize,
     /// How many bytes of entries one log may hold in total.
     pub max_log_bytes: usize,
+    /// How many entries one log may hold. Each takes storage of its own besides its bytes, even when it has none.
+    pub max_log_entries: u64,
     /// How large one entry may be.
     pub max_entry_bytes: usize,
     /// Maximum number of entries returned per `data-entries` response.
@@ -60,6 +62,7 @@ impl Default for MailboxLimits {
         Self {
             max_logs: 1_000,
             max_log_bytes: 16 * 1024 * 1024,
+            max_log_entries: 256 * 1024,
             max_entry_bytes: 1024 * 1024,
             read_batch: 64,
         }
@@ -73,6 +76,7 @@ pub enum MailboxRefusalReason {
     UnregisteredSender,
     LogLimit,
     SizeLimit,
+    /// The log would hold more bytes or more entries than it may.
     EntryLimit,
     Gap,
 }
@@ -106,6 +110,8 @@ pub fn is_data_frame(frame: &Frame) -> bool {
 pub struct HubMailbox {
     storage: Arc<dyn KeyValueStorage>,
     limits: MailboxLimits,
+    /// Held while a log is written, by every clone: what a write is checked against must still hold when it is recorded.
+    writing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl core::fmt::Debug for HubMailbox {
@@ -120,7 +126,11 @@ impl HubMailbox {
     /// Creates a new mailbox backed by `storage` enforcing `limits`.
     #[must_use]
     pub fn new(storage: Arc<dyn KeyValueStorage>, limits: MailboxLimits) -> Self {
-        Self { storage, limits }
+        Self {
+            storage,
+            limits,
+            writing: Arc::default(),
+        }
     }
 
     /// Handles one incoming `core/data` frame (`DataHave`, `DataRequest`, or
@@ -195,13 +205,23 @@ impl HubMailbox {
             on_refused(MailboxRefusalReason::SizeLimit);
             return Ok(None);
         }
+        if frame.entries.is_empty() {
+            return Ok(None);
+        }
+        let _writing = self.writing.lock().await;
         let held = read_count(self.storage.as_ref(), &log_bytes_key(&frame.peer)).await?;
         let added: usize = frame.entries.iter().map(Vec::len).sum();
         if held.saturating_add(added) > self.limits.max_log_bytes {
             on_refused(MailboxRefusalReason::EntryLimit);
             return Ok(None);
         }
-        let is_new_log = head_seq_for(self.storage.as_ref(), &frame.peer).await? == 0;
+        let head = head_seq_for(self.storage.as_ref(), &frame.peer).await?;
+        // The head counts the entries, since a log starts at one and has no gaps.
+        if head.saturating_add(frame.entries.len() as u64) > self.limits.max_log_entries {
+            on_refused(MailboxRefusalReason::EntryLimit);
+            return Ok(None);
+        }
+        let is_new_log = head == 0;
         if is_new_log
             && read_count(self.storage.as_ref(), LOG_COUNT_KEY).await? >= self.limits.max_logs
         {
@@ -219,7 +239,7 @@ impl HubMailbox {
                 encode_count(held.saturating_add(added)),
             )
             .await?;
-        if is_new_log && !frame.entries.is_empty() {
+        if is_new_log {
             let count = read_count(self.storage.as_ref(), LOG_COUNT_KEY).await?;
             self.storage
                 .set(LOG_COUNT_KEY, encode_count(count + 1))
@@ -247,6 +267,7 @@ mod tests {
             MailboxLimits {
                 max_logs: 1,
                 max_log_bytes: 10,
+                max_log_entries: 10,
                 max_entry_bytes: 6,
                 read_batch: 4,
             },
@@ -368,5 +389,100 @@ mod tests {
                 entries: vec![b"hello".to_vec(), b"world".to_vec()],
             }))
         );
+    }
+
+    fn entries(peer: DeviceId, from_seq: u64, entries: Vec<Vec<u8>>) -> Frame {
+        Frame::DataEntries(DataEntriesFrame {
+            peer,
+            from_seq,
+            entries,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_log_holds_a_bounded_number_of_entries_however_small() {
+        let mailbox = HubMailbox::new(
+            Arc::new(MemoryStorage::new()),
+            MailboxLimits {
+                max_log_entries: 20,
+                ..MailboxLimits::default()
+            },
+        );
+        let mut refused = Vec::new();
+        for from_seq in [0, 10, 20] {
+            mailbox
+                .handle(
+                    Some(&dev(1)),
+                    &entries(dev(1), from_seq, vec![Vec::new(); 10]),
+                    |r| refused.push(r),
+                )
+                .await
+                .expect("handle");
+        }
+        assert_eq!(refused, [MailboxRefusalReason::EntryLimit]);
+    }
+
+    #[tokio::test]
+    async fn a_frame_without_entries_takes_no_storage() {
+        let storage = Arc::new(MemoryStorage::new());
+        let mailbox = HubMailbox::new(storage.clone(), MailboxLimits::default());
+        mailbox
+            .handle(Some(&dev(1)), &entries(dev(1), 0, Vec::new()), |_| ())
+            .await
+            .expect("handle");
+        assert!(storage.keys("").await.expect("keys").is_empty());
+    }
+
+    /// Storage that lets other tasks run before each operation, as one that does I/O does.
+    struct Yielding(MemoryStorage);
+
+    #[async_trait::async_trait]
+    impl KeyValueStorage for Yielding {
+        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, CoreError> {
+            tokio::task::yield_now().await;
+            self.0.get(key).await
+        }
+
+        async fn set(&self, key: &str, value: Vec<u8>) -> Result<(), CoreError> {
+            tokio::task::yield_now().await;
+            self.0.set(key, value).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), CoreError> {
+            tokio::task::yield_now().await;
+            self.0.delete(key).await
+        }
+
+        async fn keys(&self, prefix: &str) -> Result<Vec<String>, CoreError> {
+            self.0.keys(prefix).await
+        }
+    }
+
+    #[tokio::test]
+    async fn logs_started_at_once_are_counted_one_by_one() {
+        let mailbox = HubMailbox::new(
+            Arc::new(Yielding(MemoryStorage::new())),
+            MailboxLimits {
+                max_logs: 1,
+                ..MailboxLimits::default()
+            },
+        );
+        let start = |byte: u8| {
+            let mailbox = mailbox.clone();
+            async move {
+                let mut refused = 0;
+                mailbox
+                    .handle(
+                        Some(&dev(byte)),
+                        &entries(dev(byte), 0, vec![vec![byte]]),
+                        |_| refused += 1,
+                    )
+                    .await
+                    .expect("handle");
+                refused
+            }
+        };
+        let (a, b, c) = tokio::join!(start(1), start(2), start(3));
+        assert_eq!(a + b + c, 2);
     }
 }
