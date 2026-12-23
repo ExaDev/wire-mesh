@@ -36,6 +36,7 @@ use wire_mesh_wire::management::{
     ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams, ManageRequestFrame,
     ManageResponseFrame, RevocationAnnounceFrame,
 };
+use wire_mesh_wire::streaming::StreamSession;
 use wire_mesh_wire::tokens::{CapabilityScope, CoseSign1};
 use wire_mesh_wire::transport::CoordinatorFrame;
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
@@ -52,6 +53,7 @@ use crate::domain::relay_client::{HubLink, RelayClient, RelayEvent};
 use crate::domain::self_advert::{
     build_self_advert, compute_topology_peers, SelfAdvertError, TopologyInputs, OWN_VERSION,
 };
+use crate::domain::stream::{ByteStream, StreamError, StreamHost, StreamRoute, StreamTable};
 use crate::domain::topology::DirectoryEntry;
 use crate::ports::{Clock, Connection, CoreError, Identity, Transport};
 
@@ -95,6 +97,8 @@ pub struct IncomingManageRequest {
     /// The local fronted device-id addressed by `relay-data.to-device` when
     /// relayed, or `None`.
     pub to_device: Option<DeviceId>,
+    /// Opens a stream to the peer that sent this request, for an answer that starts one.
+    pub streams: StreamHost,
 }
 
 /// A handler for every manage-request whose command carries one specific
@@ -438,6 +442,29 @@ impl HubLink for ConnectionLink {
     }
 }
 
+#[async_trait::async_trait]
+impl StreamRoute for ConnectionLink {
+    async fn send(&self, frame: Frame) -> Result<(), CoreError> {
+        send_frame(&self.0, frame).await
+    }
+}
+
+/// The way back to a peer reached through a relay pairing that sent this side a request.
+struct RelayedReplies {
+    relay: Arc<RelayClient>,
+    peer: DeviceId,
+}
+
+#[async_trait::async_trait]
+impl StreamRoute for RelayedReplies {
+    async fn send(&self, frame: Frame) -> Result<(), CoreError> {
+        self.relay
+            .send_to(self.peer, &frame, SealPurpose::Reply)
+            .await
+            .map_err(|error| CoreError::Transport(error.to_string()))
+    }
+}
+
 /// The params verb of the core/version domain's version-get command.
 const VERSION_GET_VERB: &str = "version.get";
 
@@ -455,6 +482,7 @@ async fn answer(
     authenticated_peer: Option<DeviceId>,
     relay: Option<&Arc<RelayClient>>,
     gossip: Option<&Arc<GossipState>>,
+    streams: StreamHost,
 ) -> ManageOutcome {
     // The core/version domain's version-get is answered by every session and bypasses the registry, as in the TypeScript: it is deliberately unauthenticated and carries nothing but this crate's own version.
     if let ManageParams::Json(params) = &command.params {
@@ -481,6 +509,7 @@ async fn answer(
                     token,
                     from_device,
                     to_device,
+                    streams,
                 })
                 .await
         }
@@ -530,7 +559,9 @@ async fn run_dispatch_loop(
     request_semaphore: Arc<Semaphore>,
     hub_address: Option<String>,
     authenticated_peer: Option<DeviceId>,
+    streams: Arc<StreamTable>,
 ) {
+    let direct: Arc<dyn StreamRoute> = Arc::new(ConnectionLink(Arc::clone(&connection)));
     let mut handshake_settled = false;
     while let Some(frame) = next_frame(&mut inbound).await {
         match frame {
@@ -581,6 +612,7 @@ async fn run_dispatch_loop(
                 let hub_address = hub_address.clone();
                 let relay = relay.clone();
                 let gossip = gossip.clone();
+                let host = StreamHost::new(Arc::clone(&streams), None, Arc::clone(&direct));
                 tokio::spawn(async move {
                     let _permit = permit;
                     let outcome = answer(
@@ -595,6 +627,7 @@ async fn run_dispatch_loop(
                         authenticated_peer,
                         relay.as_ref(),
                         gossip.as_ref(),
+                        host,
                     )
                     .await;
                     let response = Frame::ManageResponse(ManageResponseFrame {
@@ -639,6 +672,9 @@ async fn run_dispatch_loop(
                     to_device: None,
                     frame: BulkFrame::End(f),
                 });
+            }
+            Frame::StreamData(_) | Frame::StreamAck(_) | Frame::StreamEnd(_) => {
+                streams.on_frame(None, frame);
             }
             Frame::RevocationAnnounce(RevocationAnnounceFrame { entries }) => {
                 let _ = events_tx.send(SessionEvent::RevocationAnnounced { entries });
@@ -732,6 +768,11 @@ async fn run_dispatch_loop(
                             let relay_for_task = Arc::clone(relay);
                             let hub_address = hub_address.clone();
                             let gossip = gossip.clone();
+                            let route = Arc::new(RelayedReplies {
+                                relay: Arc::clone(relay),
+                                peer: from,
+                            });
+                            let host = StreamHost::new(Arc::clone(&streams), Some(from), route);
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 let outcome = answer(
@@ -746,6 +787,7 @@ async fn run_dispatch_loop(
                                     authenticated_peer,
                                     Some(&relay_for_task),
                                     gossip.as_ref(),
+                                    host,
                                 )
                                 .await;
                                 let response = Frame::ManageResponse(ManageResponseFrame {
@@ -804,13 +846,14 @@ async fn run_dispatch_loop(
                     }
                 }
             }
-            // Out of scope for this runtime (ping/pong, close, candidates,
-            // streaming) -- observed so the stream keeps advancing, never acted on.
+            // Out of scope for this runtime (ping/pong, close, candidates)
+            // -- observed so the stream keeps advancing, never acted on.
             _ => {}
         }
     }
     closed.store(true, Ordering::SeqCst);
     reject_all_pending(&pending, "connection closed before a response arrived");
+    streams.disconnect("the connection ended");
     if let Some(relay) = &relay {
         relay.reset("the connection ended");
     }
@@ -835,7 +878,37 @@ pub struct Session {
     relay: Option<Arc<RelayClient>>,
     gossip: Option<Arc<GossipState>>,
     authenticated_peer: Option<DeviceId>,
+    streams: Arc<StreamTable>,
 }
+
+/// Why [`Session::open_stream`] opened nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenStreamError {
+    /// The request could not be sent, or the connection ended before its answer.
+    Request(CoreError),
+    /// The peer refused the request.
+    Refused(ManageError),
+    /// The peer accepted the request and its answer names no stream.
+    NoSession,
+    /// The stream could not be attached to.
+    Stream(StreamError),
+}
+
+impl std::fmt::Display for OpenStreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenStreamError::Request(error) => write!(f, "{error}"),
+            OpenStreamError::Refused(error) => match &error.message {
+                Some(message) => write!(f, "{}: {message}", error.code),
+                None => f.write_str(&error.code),
+            },
+            OpenStreamError::NoSession => f.write_str("the answer names no stream"),
+            OpenStreamError::Stream(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenStreamError {}
 
 impl Session {
     /// Wires up an already-established connection: sends this side's own
@@ -929,6 +1002,7 @@ impl Session {
         let closed = Arc::new(AtomicBool::new(false));
         let handshake_settled = Arc::new(AtomicBool::new(false));
         let request_semaphore = Arc::new(Semaphore::new(max_concurrent_requests));
+        let streams = Arc::new(StreamTable::default());
 
         if let Some(gossip) = &gossip {
             // A relay-only hub never sends a handshake: that is a state to report, not an error.
@@ -958,6 +1032,7 @@ impl Session {
             request_semaphore,
             hub_address,
             authenticated_peer,
+            Arc::clone(&streams),
         ));
 
         Ok((
@@ -971,6 +1046,7 @@ impl Session {
                 relay,
                 gossip,
                 authenticated_peer,
+                streams,
             },
             events_rx,
         ))
@@ -1057,6 +1133,38 @@ impl Session {
     ) -> Result<ManageOutcome, CoreError> {
         self.request(Some(target), command, scope, token, timeout)
             .await
+    }
+
+    /// Sends a manage-request whose answer opens a stream (the answer names it as `session`), and attaches to that stream, giving the peer `window` bytes of credit. Returns the answer with the stream. A stream lasts no longer than the connection.
+    ///
+    /// # Errors
+    ///
+    /// [`OpenStreamError`]. A timeout is a refusal with the code `timeout`.
+    pub async fn open_stream(
+        &self,
+        command: ManageCommand,
+        scope: CapabilityScope,
+        token: Option<CoseSign1>,
+        timeout: Option<Duration>,
+        window: u64,
+    ) -> Result<(ManageOk, ByteStream), OpenStreamError> {
+        let answer = self
+            .send_manage_request(command, scope, token, timeout)
+            .await
+            .map_err(OpenStreamError::Request)?;
+        let ok = match answer {
+            ManageOutcome::Ok(ok) => ok,
+            ManageOutcome::Error(error) => return Err(OpenStreamError::Refused(error)),
+        };
+        let Some(CborValue::UInt(session)) = ok.extra.get(&"session".to_owned()) else {
+            return Err(OpenStreamError::NoSession);
+        };
+        let route = Arc::new(ConnectionLink(Arc::clone(&self.connection)));
+        let stream = self
+            .streams
+            .attach(None, StreamSession(*session), route, window)
+            .map_err(OpenStreamError::Stream)?;
+        Ok((ok, stream))
     }
 
     async fn request(
@@ -1274,6 +1382,7 @@ impl Session {
         }
         self.dispatch_abort.abort();
         reject_all_pending(&self.pending, "connection closed before a response arrived");
+        self.streams.disconnect("the session was closed");
         if let Some(relay) = &self.relay {
             relay.reset("the session closed before the channel was ready");
         }

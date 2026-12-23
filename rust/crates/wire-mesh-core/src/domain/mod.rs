@@ -32,6 +32,8 @@ pub mod self_advert;
 #[cfg(feature = "net")]
 pub mod session;
 pub mod shard_manifest;
+#[cfg(feature = "net")]
+pub mod stream;
 pub mod tokens;
 pub mod topology;
 
@@ -99,5 +101,9 @@ pub use room_token_verification::{
 pub use session::{
     dial_with_reconnect, BulkFrame, DataFrame, HandlerRegistry, IncomingManageRequest,
     ManageRequestHandler, ReconnectPolicy, Session, SessionEvent, SessionOptions,
+};
+#[cfg(feature = "net")]
+pub use stream::{
+    ByteStream, StreamError, StreamEvent, StreamExit, StreamHost, DEFAULT_STREAM_WINDOW,
 };
 pub use tokens::{verify_capability_token, TokenRejection, TokenVerdict};
