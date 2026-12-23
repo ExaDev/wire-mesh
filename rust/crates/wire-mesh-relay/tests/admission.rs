@@ -18,9 +18,9 @@ use wire_mesh_core::domain::path_trace::{build_path_trace_command, path_trace_sc
 use wire_mesh_core::domain::{sign_peer_advert, HandlerRegistry, RevocationStore, SessionEvent};
 use wire_mesh_core::ports::{Clock, Connection, Identity, KeyValueStorage, Transport};
 use wire_mesh_relay::{
-    join_relay, mint_relay_grant, mint_relay_ticket, AdmissionRefusal, EndReason, JoinError,
-    JoinRelay, Membership, Relay, RelayEvent, RelayOptions, RelaySettings, RELAY_USE_CAPABILITY,
-    RELAY_USE_VERB,
+    hand_on_relay_ticket, join_relay, mint_relay_grant, mint_relay_ticket, AdmissionRefusal,
+    EndReason, JoinError, JoinRelay, Membership, RefusedToken, Relay, RelayEvent, RelayOptions,
+    RelaySettings, RELAY_USE_CAPABILITY, RELAY_USE_VERB,
 };
 use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::management::{ManageCommand, ManageOutcome, ManageParams, ManageRequestFrame};
@@ -114,7 +114,7 @@ impl Running {
             &SystemClock,
             *bearer.device_id(),
             in_an_hour(),
-            true,
+            2,
         )
         .await
         .expect("grant")
@@ -134,16 +134,40 @@ impl Running {
         token: Option<CoseSign1>,
         direct: Option<DirectOptions>,
     ) -> Result<Membership, JoinError> {
-        join_relay(JoinRelay {
+        let join = self.joining(identity, token);
+        join_relay(JoinRelay { direct, ..join }).await
+    }
+
+    fn joining(&self, identity: &Arc<NodeIdentity>, token: Option<CoseSign1>) -> JoinRelay {
+        JoinRelay {
             address: self.relay.address().to_owned(),
             relay: *self.identity.device_id(),
             identity: Arc::clone(identity),
             token,
             domains: vec!["core/management".to_owned()],
             registry: HandlerRegistry::new(),
-            direct,
+            on_token_refused: None,
+            direct: None,
+        }
+    }
+
+    /// Joins as `identity` and collects what the relay says it refused.
+    async fn join_told(
+        &self,
+        identity: &Arc<NodeIdentity>,
+        token: CoseSign1,
+    ) -> (Membership, mpsc::UnboundedReceiver<RefusedToken>) {
+        let (tell, told) = mpsc::unbounded_channel();
+        let join = self.joining(identity, Some(token));
+        let membership = join_relay(JoinRelay {
+            on_token_refused: Some(Arc::new(move |refused| {
+                let _ = tell.send(refused);
+            })),
+            ..join
         })
         .await
+        .expect("admitted");
+        (membership, told)
     }
 
     /// The code `token` is refused with when `identity` presents it.
@@ -231,6 +255,7 @@ async fn ticket(holder: &NodeIdentity, grant: &CoseSign1, bearer: &NodeIdentity)
         grant,
         *bearer.device_id(),
         in_half_an_hour(),
+        0,
     )
     .await
     .expect("ticket")
@@ -343,7 +368,7 @@ async fn a_device_without_a_token_of_this_relay_is_refused() {
     let grant = relay.grant(&member).await;
 
     assert_eq!(relay.refusal(&stranger, None).await, "token_required");
-    let self_made = mint_relay_grant(&*stranger, &SystemClock, own, in_an_hour(), true)
+    let self_made = mint_relay_grant(&*stranger, &SystemClock, own, in_an_hour(), 1)
         .await
         .expect("mint");
     assert_eq!(
@@ -407,11 +432,11 @@ async fn a_ticket_cannot_be_passed_on_or_exceed_its_grant() {
     // The ticket's own expiry, since a later reading of the clock would outlive it and be refused for that instead.
     let expires = given.decode_claims().expect("claims").expires;
     assert_eq!(
-        refused(mint_relay_ticket(&*guest, &SystemClock, &given, to, expires).await),
+        refused(mint_relay_ticket(&*guest, &SystemClock, &given, to, expires, 0).await),
         MintRefusal::DelegationExceedsParent
     );
     assert_eq!(
-        refused(mint_relay_ticket(&*member, &SystemClock, &grant, to, 2 * in_an_hour()).await),
+        refused(mint_relay_ticket(&*member, &SystemClock, &grant, to, 2 * in_an_hour(), 0).await),
         MintRefusal::ExpiresExceedsParent
     );
 
@@ -435,6 +460,104 @@ async fn a_ticket_cannot_be_passed_on_or_exceed_its_grant() {
             "delegation_exceeds_parent"
         );
     }
+}
+
+/// Mints a ticket that its bearer, a key nobody knows a device for yet, can hand on once.
+async fn open_ticket(holder: &NodeIdentity, grant: &CoseSign1, to: &NodeIdentity) -> CoseSign1 {
+    mint_relay_ticket(
+        holder,
+        &SystemClock,
+        grant,
+        *to.device_id(),
+        in_half_an_hour(),
+        1,
+    )
+    .await
+    .expect("ticket")
+}
+
+#[tokio::test]
+async fn a_ticket_handed_on_admits_the_device_it_was_handed_to_and_no_further_one() {
+    let relay = start(RelayOptions::default()).await;
+    let (member, carrier, guest, third) = (peer(), peer(), peer(), peer());
+    let grant = relay.grant(&member).await;
+    let ticket = open_ticket(&member, &grant, &carrier).await;
+    let on_grant = relay.join(&member, Some(grant)).await.expect("grant");
+    let handed_on = hand_on_relay_ticket(&*carrier, &ticket, *guest.device_id())
+        .await
+        .expect("handed on");
+    let _on_ticket = relay
+        .join(&guest, Some(handed_on.clone()))
+        .await
+        .expect("ticket");
+    reach(&on_grant, &guest).await;
+
+    let again = hand_on_relay_ticket(&*guest, &handed_on, *third.device_id())
+        .await
+        .expect("signed");
+    assert_eq!(
+        relay.refusal(&third, Some(again)).await,
+        "delegation_exceeds_parent"
+    );
+}
+
+#[tokio::test]
+async fn the_member_that_signed_a_ticket_is_told_when_it_is_refused() {
+    let relay = start(RelayOptions::default()).await;
+    let (member, bystander, carrier, guest) = (peer(), peer(), peer(), peer());
+    let grant = relay.grant(&member).await;
+    let ticket = open_ticket(&member, &grant, &carrier).await;
+    let handed_on = hand_on_relay_ticket(&*carrier, &ticket, *guest.device_id())
+        .await
+        .expect("handed on");
+    let (_member, mut told) = relay.join_told(&member, grant.clone()).await;
+    let (_bystander, mut overheard) = relay
+        .join_told(&bystander, relay.grant(&bystander).await)
+        .await;
+
+    // Two tokens of the guest's own making come first: one names the member as its signer and one is signed under the member's grant by a key it was not given to. Neither tells the member anything, so the first notice is about the ticket.
+    let forged_name = forged(&guest, &handed_on, |claims| {
+        claims.issuer = *member.device_id();
+        claims.issuer_key = member.identity_key().clone();
+    })
+    .await;
+    assert_eq!(
+        relay.refusal(&guest, Some(forged_name)).await,
+        "bad_signature"
+    );
+    let not_the_bearer = hand_on_relay_ticket(&*guest, &grant, *guest.device_id())
+        .await
+        .expect("signed");
+    assert_eq!(
+        relay.refusal(&guest, Some(not_the_bearer)).await,
+        "delegation_exceeds_parent"
+    );
+
+    let wider = forged(&carrier, &handed_on, |claims| {
+        claims.delegations_remaining = Some(5);
+    })
+    .await;
+    assert_eq!(
+        relay.refusal(&guest, Some(wider)).await,
+        "delegation_exceeds_parent"
+    );
+    // Past the ticket's end and not the grant's, which the member is still served under.
+    relay.clock.0.store(3 * HOUR_MS / 4, Ordering::SeqCst);
+    assert_eq!(relay.refusal(&guest, Some(handed_on)).await, "expired");
+    for code in ["delegation_exceeds_parent", "expired"] {
+        let refused = tokio::time::timeout(STEP, told.recv())
+            .await
+            .expect("told")
+            .expect("joined");
+        assert_eq!(
+            refused,
+            RefusedToken {
+                device: *guest.device_id(),
+                code: code.to_owned(),
+            }
+        );
+    }
+    assert!(overheard.try_recv().is_err());
 }
 
 #[tokio::test]

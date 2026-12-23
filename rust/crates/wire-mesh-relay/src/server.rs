@@ -1,8 +1,10 @@
 //! The relay: core's `RelayHub`, reached only through [`verify_relay_admission`].
 
+use std::collections::HashMap;
 use std::future::poll_fn;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures_core::Stream;
@@ -27,7 +29,10 @@ use wire_mesh_wire::transport::{GossipFrame, PeerAdvert, PingFrame};
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
 use wire_mesh_wire::Frame;
 
-use crate::admission::{is_relay_use, verify_relay_admission, Admission, AdmissionRefusal};
+use crate::admission::{
+    is_relay_use, relay_refused_command, relay_scope, signers, verify_relay_admission, Admission,
+    AdmissionRefusal, RefusedToken,
+};
 use crate::link::Link;
 use crate::tls_identity;
 
@@ -180,6 +185,9 @@ fn answer(request_id: u64, verdict: &Result<Admission, AdmissionRefusal>) -> Fra
 
 struct Shared {
     hub: RelayHub,
+    /// The connections of the devices being served, by device.
+    members: Mutex<HashMap<DeviceId, Arc<Link>>>,
+    notices: AtomicU64,
     identity: Arc<NodeIdentity>,
     clock: Arc<dyn Clock>,
     revocations: Revocations,
@@ -202,6 +210,36 @@ impl Shared {
             device,
         )
         .await
+    }
+
+    fn members(&self) -> MutexGuard<'_, HashMap<DeviceId, Arc<Link>>> {
+        // Every change is one insert or one remove, so a panic elsewhere leaves the map whole.
+        self.members.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tells the members who signed part of `token` that `device` was refused with it. The device cannot reach them to say so, and the relay's own log is its owner's.
+    async fn tell_signers(&self, token: &CoseSign1, device: DeviceId, refusal: &AdmissionRefusal) {
+        let Ok(command) = relay_refused_command(&RefusedToken {
+            device,
+            code: refusal.code().to_owned(),
+        }) else {
+            return;
+        };
+        for signer in signers(&*self.identity, token).await {
+            let member = self.members().get(&signer).cloned();
+            let Some(member) = member.filter(|_| signer != device) else {
+                continue;
+            };
+            // A member that has just left misses the notice, as one that was not there does.
+            let _ = member
+                .send(Frame::ManageRequest(Box::new(ManageRequestFrame {
+                    request_id: self.notices.fetch_add(1, Ordering::Relaxed),
+                    command: command.clone(),
+                    scope: relay_scope(),
+                    token: None,
+                })))
+                .await;
+        }
     }
 
     /// When to check a token next: at the next recheck, or as it expires if that comes first.
@@ -266,6 +304,9 @@ impl Shared {
             // The device may have gone already, which changes nothing here.
             let _ = link.send(answer(request.request_id, &verdict)).await;
             if let Err(refusal) = verdict {
+                if let Some(token) = &request.token {
+                    self.tell_signers(token, device, &refusal).await;
+                }
                 (self.log)(RelayEvent::Refused { device, refusal });
             }
             return;
@@ -274,6 +315,7 @@ impl Shared {
         let handle = self
             .hub
             .register_connection(Arc::clone(link) as Arc<dyn Connection>);
+        self.members().insert(device, Arc::clone(link));
         let mut member = Member {
             shared: self,
             device,
@@ -297,6 +339,16 @@ impl Shared {
             reason = member.run(frames) => reason,
         };
         self.hub.on_disconnect(&handle);
+        {
+            let mut members = self.members();
+            // A device that connected again has a newer link there.
+            if members
+                .get(&device)
+                .is_some_and(|current| Arc::ptr_eq(current, link))
+            {
+                members.remove(&device);
+            }
+        }
         (self.log)(RelayEvent::Ended { device, reason });
     }
 }
@@ -354,12 +406,20 @@ impl Member<'_> {
                     .shared
                     .verify(request.token.as_ref(), self.device)
                     .await;
-                if let (Ok(admission), Some(token)) = (&verdict, request.token) {
-                    self.token = token;
-                    self.check_at = self.shared.next_check(*admission);
+                match (&verdict, request.token) {
+                    (Ok(admission), Some(token)) => {
+                        self.token = token;
+                        self.check_at = self.shared.next_check(*admission);
+                    }
+                    (Err(refusal), Some(token)) => {
+                        self.shared.tell_signers(&token, self.device, refusal).await;
+                    }
+                    (_, None) => {}
                 }
                 let _ = self.link.send(answer(request.request_id, &verdict)).await;
             }
+            // What a member answers a notice with.
+            Frame::ManageResponse(_) => {}
             other => self.pass(&other).await,
         }
     }
@@ -401,6 +461,8 @@ impl Relay {
                 Arc::clone(&identity) as Arc<dyn Identity>,
                 Arc::clone(&clock),
             )),
+            members: Mutex::default(),
+            notices: AtomicU64::new(0),
             identity,
             clock,
             revocations: Revocations(RwLock::new(Ok(revocations))),

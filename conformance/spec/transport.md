@@ -61,7 +61,7 @@ relay-offer-frame   = { type: "relay-offer", addresses: [* tstr] }
 A relay that is gated this way is asked with `relay-use`, carried by a manage-request-frame whose command verb is `relay:use` (registry/core-capabilities.md), whose scope is `{ kind: "node" }` and whose `token` field holds the capability-token being presented. The relay's obligations:
 
 1. The connection MUST authenticate the device at its far end, as mutual TLS does, and the token's bearer MUST be that device. An advert authenticates nobody: it is signed by the device it names, but anyone who has seen it can send it.
-2. The token MUST pass every ordinary verifier obligation of tokens.md, its capability MUST be `relay:use`, its scope MUST cover the scope asked for, and its chain MUST start at the relay's own device, as tokens.md requires of a `node` scope. A token the relay issued itself is a grant, and one delegated from a grant is a ticket. A stranger can sign a well-formed `relay:use` token for itself, and only this last check refuses it.
+2. The token MUST pass every ordinary verifier obligation of tokens.md, its capability MUST be `relay:use`, its scope MUST cover the scope asked for, and its chain MUST start at the relay's own device, as tokens.md requires of a `node` scope. A token the relay issued itself is a grant, and one delegated from a grant is a ticket. `delegations-remaining` says how many tickets in a row may follow: a ticket for a device whose key is not known yet is borne by a key made for the purpose and permits one more, by which that key hands it on to the device ([`invitations.md`](invitations.md)). A stranger can sign a well-formed `relay:use` token for itself, and only this last check refuses it.
 3. Until it has admitted a connection, a relay MUST NOT act on a relay frame from it, register its adverts, send it another device's advert or let another device pair with it.
 4. A connection is admitted for as long as its token stays valid. When the token expires or is revoked the relay ends the connection, and with it every pairing it held. A newer token presented on the same connection takes the place of the earlier one.
 5. A connection admitted for one device speaks for that device alone, so a relay registers no advert from it that names another. A gateway that fronts devices has a token for none of them.
@@ -72,6 +72,13 @@ The answer to a token that is accepted gives, in Unix milliseconds, the earliest
 $manage-command-params /= relay-use
 relay-use = { verb: "relay.use" }
 relay-use-ok = { result: "ok", expires: uint, * tstr => any }
+```
+
+The device that gave a ticket is seldom the relay's owner, and a device that is refused cannot reach it to say so. So when a relay refuses a token it SHOULD send `relay-refused`, in a manage-request-frame whose command verb is `relay:use`, to each device it is serving that signed a link of that token, other than the device that presented it. `code` is the code of the refusal. A relay MUST NOT send one for a token unless every link's signature verifies, each link is signed by the bearer of the one above it and the first is signed by the relay; otherwise anyone could have a member told of a token it never signed. The notice is lost on a member that is not connected. A receiver MUST take one only from the relay itself, never through a pairing.
+
+```cddl
+$manage-command-params /= relay-refused
+relay-refused = { verb: "relay.refused", device: device-id, code: tstr }
 ```
 
 Fronting: a connection may speak for more than one device (a gateway carrying the clients behind it over one uplink to an upstream hub, whose adverts it forwarded so the upstream hub registered each to that connection). `source-device` on a relay-connect names which of those devices is the initiator; absent, the initiator is the device the hub attributes to the connection itself, which is what every non-gateway peer sends. A hub honours it only when the device it names is registered to the sending connection, and ignores the frame otherwise, so a connection can never initiate on behalf of a device it does not front.

@@ -35,7 +35,7 @@ use wire_mesh_core::domain::{
 use wire_mesh_core::ports::{Clock, Identity};
 use wire_mesh_relay::{
     join_relay, mint_relay_grant, mint_relay_ticket, relay_of, EndReason, JoinRelay, Membership,
-    Relay, RelayEvent, RelayOptions, RelaySettings,
+    RefusedToken, Relay, RelayEvent, RelayOptions, RelaySettings,
 };
 use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::management::ManageOutcome;
@@ -45,6 +45,9 @@ use crate::home::Home;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 type Outcome<T> = Result<T, Failure>;
+
+/// A ticket, and a ticket handed on from it: what inviting a device whose key is not known yet takes.
+const GRANT_DELEGATIONS: u64 = 2;
 
 /// How long another member has to answer through the relay.
 const REACH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -236,6 +239,13 @@ async fn join(home: &Home, address: String, token: &PathBuf) -> Outcome<Membersh
         token: Some(token),
         domains: vec!["core/management".to_owned()],
         registry: HandlerRegistry::new(),
+        on_token_refused: Some(Arc::new(|refused: RefusedToken| {
+            println!(
+                "TICKET REFUSED {} {}",
+                device_id_to_hex(&refused.device),
+                refused.code
+            );
+        })),
         direct: None,
     })
     .await?)
@@ -299,7 +309,7 @@ async fn execute(cli: Cli) -> Outcome<()> {
                 &SystemClock,
                 device,
                 expiry(lifetime)?,
-                !no_tickets,
+                if no_tickets { 0 } else { GRANT_DELEGATIONS },
             )
             .await?,
         ),
@@ -314,6 +324,7 @@ async fn execute(cli: Cli) -> Outcome<()> {
                 &read_token(&grant)?,
                 device,
                 expiry(lifetime)?,
+                0,
             )
             .await?,
         ),
