@@ -6,6 +6,8 @@ mod framing;
 pub mod fs_storage;
 #[cfg(feature = "lan-discovery")]
 pub mod lan_discovery;
+#[cfg(feature = "net")]
+pub mod listener;
 pub mod memory_storage;
 pub mod monotonic_clock;
 pub mod node_identity;

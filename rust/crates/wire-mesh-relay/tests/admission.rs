@@ -592,6 +592,16 @@ async fn a_member_that_stops_reading_is_dropped_and_the_others_carry_on() {
 }
 
 #[tokio::test]
+async fn a_relay_reports_that_it_has_stopped_listening() {
+    let running = start(RelayOptions::default()).await;
+    let mut stopped = running.relay.stopped();
+    let brief = std::time::Duration::from_millis(50);
+    assert!(tokio::time::timeout(brief, &mut stopped).await.is_err());
+    drop(running);
+    tokio::time::timeout(STEP, stopped).await.expect("told");
+}
+
+#[tokio::test]
 async fn a_relay_is_off_until_it_is_switched_on_and_leaves_nothing_behind_when_dropped() {
     let settings: RelaySettings = serde_json::from_str("{}").expect("settings");
     let off = Relay::start(

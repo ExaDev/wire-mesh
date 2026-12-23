@@ -20,6 +20,7 @@ use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::{decode_frame, encode_frame, Frame};
 
 use crate::adapters::framing::MAX_FRAME_BYTES;
+use crate::adapters::listener::{accept_until_fatal, ListenerStatus};
 use crate::adapters::tcp_transport::parse_host_port;
 use crate::ports::{Connection, CoreError, ListenGuard, OnConnection, Transport};
 
@@ -30,9 +31,6 @@ use crate::adapters::tls_transport::{extract_spki_public_key_bytes, TlsIdentity}
 
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
-const ACCEPT_ERROR_LIMIT: u32 = 32;
-const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
-
 const OP_CONT: u8 = 0x0;
 const OP_TEXT: u8 = 0x1;
 const OP_BINARY: u8 = 0x2;
@@ -203,54 +201,47 @@ impl Transport for WsTransport {
             None => None,
         };
 
-        let task = tokio::spawn(async move {
-            let mut consecutive_errors = 0u32;
-            loop {
-                let (stream, _peer) = match listener.accept().await {
-                    Ok(accepted) => accepted,
-                    Err(e) => {
-                        consecutive_errors += 1;
-                        if consecutive_errors >= ACCEPT_ERROR_LIMIT {
-                            eprintln!("ws accept failed {consecutive_errors} times in a row ({e}); listener stopping");
+        let status = ListenerStatus::default();
+        let task = status.spawn(async move {
+            accept_until_fatal(
+                "ws",
+                || listener.accept(),
+                move |(stream, _peer)| {
+                    let on_connection = Arc::clone(&on_connection);
+                    #[cfg(feature = "tls")]
+                    let tls_acceptor = tls_acceptor.clone();
+                    tokio::spawn(async move {
+                        #[cfg(feature = "tls")]
+                        if let Some(acceptor) = tls_acceptor {
+                            let Ok(tls_stream) = acceptor.accept(stream).await else {
+                                return;
+                            };
+                            let (mut reader, mut writer) = tokio::io::split(tls_stream);
+                            if server_handshake(&mut reader, &mut writer).await.is_err() {
+                                return;
+                            }
+                            on_connection(Box::new(WsConnection::from_split(
+                                reader, writer, false, None,
+                            )));
                             return;
                         }
-                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
-                        continue;
-                    }
-                };
-                consecutive_errors = 0;
-                let on_connection = Arc::clone(&on_connection);
-                #[cfg(feature = "tls")]
-                let tls_acceptor = tls_acceptor.clone();
-                tokio::spawn(async move {
-                    #[cfg(feature = "tls")]
-                    if let Some(acceptor) = tls_acceptor {
-                        let Ok(tls_stream) = acceptor.accept(stream).await else {
-                            return;
-                        };
-                        let (mut reader, mut writer) = tokio::io::split(tls_stream);
+                        let (mut reader, mut writer) = stream.into_split();
                         if server_handshake(&mut reader, &mut writer).await.is_err() {
                             return;
                         }
                         on_connection(Box::new(WsConnection::from_split(
                             reader, writer, false, None,
                         )));
-                        return;
-                    }
-                    let (mut reader, mut writer) = stream.into_split();
-                    if server_handshake(&mut reader, &mut writer).await.is_err() {
-                        return;
-                    }
-                    on_connection(Box::new(WsConnection::from_split(
-                        reader, writer, false, None,
-                    )));
-                });
-            }
+                    });
+                },
+            )
+            .await
         });
 
         Ok(Box::new(WsListenGuard {
             local,
-            abort: task.abort_handle(),
+            abort: task,
+            status,
         }))
     }
 }
@@ -258,9 +249,14 @@ impl Transport for WsTransport {
 pub struct WsListenGuard {
     local: SocketAddr,
     abort: AbortHandle,
+    status: ListenerStatus,
 }
 
 impl ListenGuard for WsListenGuard {
+    fn stopped(&self) -> crate::ports::Stopped {
+        self.status.stopped()
+    }
+
     fn address(&self) -> String {
         self.local.to_string()
     }
@@ -1212,5 +1208,20 @@ mod tests {
             .expect("timed out waiting for Pong from wss://mesh.exadev.io/");
         assert_eq!(reply, Some(Frame::Pong(PongFrame)));
         conn.close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn the_guard_reports_its_listener_stopped_only_once_it_is() {
+        let guard = WsTransport::new()
+            .listen("127.0.0.1:0", std::sync::Arc::new(|_| {}))
+            .await
+            .expect("listen");
+        let mut stopped = guard.stopped();
+        let running = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(running, &mut stopped).await.is_err());
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(10), stopped)
+            .await
+            .expect("told");
     }
 }

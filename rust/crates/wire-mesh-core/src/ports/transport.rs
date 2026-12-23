@@ -46,6 +46,9 @@ pub trait Connection: Send + Sync {
 /// Callback invoked with each accepted inbound connection.
 pub type OnConnection = std::sync::Arc<dyn Fn(Box<dyn Connection>) + Send + Sync>;
 
+/// Why a listener stopped, once it has.
+pub type Stopped = Pin<Box<dyn core::future::Future<Output = CoreError> + Send>>;
+
 /// Keeps a listener alive; dropping it stops listening.
 pub trait ListenGuard: Send {
     /// The address actually listening on, in the adapter's own address
@@ -54,6 +57,9 @@ pub trait ListenGuard: Send {
     /// handed back; socket-shaped accessors stay on the adapter's own
     /// guard type, not on this provider-neutral port.
     fn address(&self) -> String;
+
+    /// Resolves with the reason once this listener no longer accepts connections, and never while it does. A listener retries errors that can pass, so a resolved future means its owner must listen again or give up. The future is independent of the guard and also resolves after the guard is dropped.
+    fn stopped(&self) -> Stopped;
 }
 
 /// The transport port.

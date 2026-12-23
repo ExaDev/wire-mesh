@@ -16,7 +16,7 @@ use wire_mesh_core::domain::{
     RevocationView,
 };
 use wire_mesh_core::ports::{
-    Clock, Connection, CoreError, Identity, KeyValueStorage, ListenGuard, Transport,
+    Clock, Connection, CoreError, Identity, KeyValueStorage, ListenGuard, Stopped, Transport,
 };
 use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::management::{
@@ -371,7 +371,7 @@ impl Member<'_> {
 /// A running relay. Dropping it switches the relay off: it stops listening and ends every member's connection.
 pub struct Relay {
     address: String,
-    _listening: Box<dyn ListenGuard>,
+    listening: Box<dyn ListenGuard>,
     _switch: watch::Sender<()>,
 }
 
@@ -436,7 +436,7 @@ impl Relay {
         });
         Ok(Some(Self {
             address: listening.address(),
-            _listening: listening,
+            listening,
             _switch: switch,
         }))
     }
@@ -445,5 +445,10 @@ impl Relay {
     #[must_use]
     pub fn address(&self) -> &str {
         &self.address
+    }
+
+    /// Resolves with the reason once the relay can no longer accept members, and never while it can. Members already on it are still served until it is dropped.
+    pub fn stopped(&self) -> Stopped {
+        self.listening.stopped()
     }
 }

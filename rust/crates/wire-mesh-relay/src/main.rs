@@ -202,8 +202,7 @@ async fn run(home: &Home) -> Outcome<()> {
         device_id_to_hex(identity.device_id()),
         relay.address()
     );
-    std::future::pending::<()>().await;
-    Ok(())
+    Err(relay.stopped().await.into())
 }
 
 async fn revoke(home: &Home, grant: &PathBuf) -> Outcome<()> {

@@ -147,7 +147,7 @@ pub async fn run(listen: &str) -> Outcome<()> {
     let hub = Arc::new(RelayHub::new(options));
 
     let tap = Arc::clone(&seen);
-    let _relaying = TcpTransport::new()
+    let relaying = TcpTransport::new()
         .listen(
             listen,
             Arc::new(move |connection| {
@@ -166,7 +166,7 @@ pub async fn run(listen: &str) -> Outcome<()> {
         .await?;
 
     let audit = Arc::new(Audit { seen, refusals });
-    let _auditing = TcpTransport::new()
+    let auditing = TcpTransport::new()
         .listen(
             &shifted(listen, AUDIT_OFFSET)?,
             Arc::new(move |connection| {
@@ -183,6 +183,9 @@ pub async fn run(listen: &str) -> Outcome<()> {
         )
         .await?;
     println!("READY hub {listen}");
-    std::future::pending::<()>().await;
-    Ok(())
+    let reason = tokio::select! {
+        reason = relaying.stopped() => reason,
+        reason = auditing.stopped() => reason,
+    };
+    Err(reason.into())
 }
