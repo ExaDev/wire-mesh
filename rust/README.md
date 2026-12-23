@@ -99,7 +99,7 @@ just hub-test                          # serve and check in one go, as CI does
 
 `hub-deploy rollout` puts a build into service. It uploads the build without traffic and checks it by name, gives it a tenth of the traffic, then all of it, and then relays through it as a client. `/health` names the Worker version that answered and `/health/hub` the version the Durable Object runs, so an answer from the old version is never taken for the new one. If any step fails the previous version is put back. Promoting a version restarts a running object, which closes its sockets, and clients reconnect; one that has hibernated keeps them and wakes on the new version.
 
-A new entry under `migrations` in `wrangler.toml` can be neither staged nor rolled back.
+The `Deploy hub` workflow (`.github/workflows/deploy-hub.yml`) does this when the hub, or a crate it is made of, changes on `main`. A new entry under `migrations` in `wrangler.toml` can be neither staged nor rolled back, and needs the workflow run by hand with `mode: direct`.
 
 ## Publishing
 
