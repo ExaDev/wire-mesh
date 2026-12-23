@@ -59,6 +59,30 @@ pub fn decode_frame(bytes: &[u8]) -> Result<Frame, DecodeError> {
     Frame::decode_bytes(bytes)
 }
 
+/// Why the bytes of one message are not a [`Frame`], told apart because a connection survives the second and not the first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageFault {
+    /// The bytes are not one canonical CBOR item, so nothing else from their sender can be trusted to be framed properly.
+    Undecodable(DecodeError),
+    /// The bytes are canonical CBOR that the schema does not describe, such as a frame a newer peer knows. A receiver drops it and carries on.
+    NotInSchema(DecodeError),
+}
+
+/// Decodes the one frame a self-delimiting message carries, saying which kind of fault a refusal is.
+///
+/// # Errors
+///
+/// A [`MessageFault`] holding the first rule the bytes break.
+pub fn decode_message(bytes: &[u8]) -> Result<Frame, MessageFault> {
+    decode_frame(bytes).map_err(|error| {
+        if value::is_one_canonical_item(bytes) {
+            MessageFault::NotInSchema(error)
+        } else {
+            MessageFault::Undecodable(error)
+        }
+    })
+}
+
 /// Encode a frame to canonical CBOR bytes.
 pub fn encode_frame(frame: &Frame) -> Vec<u8> {
     frame.encode_to_vec()
