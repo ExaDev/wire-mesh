@@ -173,7 +173,7 @@ Each connection has its own flow control, so one that is read slowly holds up no
 - `Group::effect_of` shows whose membership a change would end or bring back, before anyone signs it.
 - `read_membership_request` reads the grant from a redeemed invitation whose group was the group's id. The invitee is a member once enough admins admit them.
 
-Watch `Group::conflict` and `Group::forks`: a conflict ends the group, and a fork means that an admin's key is in other hands. Keep an admin's key and store on one device, and never put back an old copy of the store. `accept` stores what it is given; sending records to other hosts is the application's to do, for which `Group::records` lists them in an order any host can take them.
+Watch `Group::conflict` and `Group::forks`: a conflict ends the group, and a fork means that an admin's key is in other hands. Keep an admin's key and store on one device, and never put back an old copy of the store. `accept` stores what it is given; sending records to other hosts is the application's to do, for which `Group::records` lists them. A host that is sent several takes them with `accept_all`, so that it never shows a member whom one of them removes.
 
 ## The hosted hub
 

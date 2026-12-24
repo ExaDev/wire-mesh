@@ -648,7 +648,7 @@ impl Group {
             .or_else(|| self.entries.get(hash).map(|entry| &entry.record))
     }
 
-    /// Every record held, each after the one it follows and an entry after the records of the admin chain, so that another host can take them in this order.
+    /// Every record held, each after the one it follows and an entry after the records of the admin chain, so that another host can take them in this order. It takes them in one step with [`GroupStore::accept_all`](crate::GroupStore::accept_all), because a record of the chain can void a removal that a later entry makes again.
     #[must_use]
     pub fn records(&self) -> Vec<&Record> {
         let mut chain: Vec<&Link> = self.chain.values().collect();

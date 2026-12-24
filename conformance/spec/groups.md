@@ -83,7 +83,7 @@ A receiver MUST refuse an entry that its admin did not sign, whose admin is in n
 Which entries count depends on the record of the admin chain that holds:
 
 1. Every entry of an admin counts, on every branch if the log is forked.
-2. Of a removed admin's log, the entry named as `last-entry` counts, with those before it that its `previous` links lead to. Every other entry is void, a removal included. The remaining admins SHOULD therefore remove again, before they sign, whoever such a removal kept out.
+2. Of a removed admin's log, the entry named as `last-entry` counts, with those before it that its `previous` links lead to. Every other entry is void, a removal included. The remaining admins SHOULD therefore remove again, before they sign, whoever such a removal kept out, and a host that receives several records SHOULD take them all before it answers who is a member.
 3. A host that does not hold the `last-entry` cannot tell which entries are void. Until it does, that log's removals count and its admissions do not, and it SHOULD ask for the entry.
 
 An admission counts only if it names every counting removal of its member. A **member** is someone with counting admissions by K different admins, where K is the one that holds now, also for admissions made before it did. So a removal wins over an admission made at the same time, one admin can remove anyone, and someone removed returns only when K admins have each seen every removal of them.
