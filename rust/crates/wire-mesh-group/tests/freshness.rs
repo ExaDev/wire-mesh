@@ -1203,6 +1203,47 @@ async fn a_statement_names_both_records_of_a_conflict() {
 }
 
 #[tokio::test]
+async fn an_entry_counts_again_when_a_conflict_takes_back_what_voided_it() {
+    let pool = pool(1).await;
+    let desk = &pool.desks[0];
+    let removal = pool.entry(2, None, id(&key()), Action::Remove).await;
+    pool.tell_all(&[&removal]).await;
+    let named = pool.stated(&desk.claims().await, 1).await;
+    pool.host.shown(&named).await.expect("fresh");
+    // One record voids it, and the host accepts a statement without it.
+    let group = pool.host.store.group().await;
+    let mut terms = group.terms().clone();
+    terms.admins.remove(&id(&pool.admins[2]));
+    let undo = group.propose(terms, BTreeMap::from([(id(&pool.admins[2]), None)]));
+    let undo = signed(&[&pool.admins[0], &pool.admins[1]], undo).await;
+    pool.tell_all(&[&undo]).await;
+    pool.clock.advance(HOUR);
+    let without = pool.stated(&desk.claims().await, 1).await;
+    pool.host.shown(&without).await.expect("the chain voids it");
+    // Its rival does not, and neither of them holds.
+    let mut terms = group.terms().clone();
+    terms.member_threshold = 2;
+    let rival = group.propose(terms, BTreeMap::new());
+    let rival = signed(&[&pool.admins[0], &pool.admins[2]], rival).await;
+    pool.tell_all(&[&rival]).await;
+    let claims = desk.claims().await;
+    assert_eq!(claims.heads.entries, hashes(&[&removal]));
+    let mut omits = claims.clone();
+    omits.heads.entries.clear();
+    assert_eq!(
+        desk.signer.sign(&omits).await,
+        Err(SignerError::Lacks(hashes(&[&removal])))
+    );
+    let omits = vouched(&[&pool.signers[0]], omits).await;
+    assert_eq!(
+        pool.host.shown(&omits).await,
+        Err(SignerRefusal::Behind(hashes(&[&removal])))
+    );
+    let names = pool.stated(&claims, 1).await;
+    assert_eq!(pool.host.shown(&names).await, Ok(Accepted::New));
+}
+
+#[tokio::test]
 async fn a_voided_removal_is_neither_complete_nor_waited_for() {
     let pool = pool(1).await;
     let removal = pool.entry(2, None, id(&key()), Action::Remove).await;
