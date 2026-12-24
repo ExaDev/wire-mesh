@@ -83,6 +83,7 @@ async fn echo() -> Echo {
 /// A peer that offers its TCP services by grant, over mutual TLS.
 struct Owner {
     identity: Arc<NodeIdentity>,
+    host: Arc<ForwardHost>,
     listening: Box<dyn ListenGuard>,
 }
 
@@ -113,12 +114,13 @@ impl Owner {
         limits: ForwardLimits,
     ) -> Self {
         let host = ForwardHost::new(target, limits);
+        let serving = Arc::clone(&host);
         let listening = TlsTransport::new(tls_identity(&identity).expect("tls"))
             .require_client_cert(true)
             .listen(
                 "127.0.0.1:0",
                 Arc::new(move |connection| {
-                    let registry = handlers(&host, connection.peer_device_id());
+                    let registry = handlers(&serving, connection.peer_device_id());
                     tokio::spawn(async move {
                         let (_session, mut events) =
                             Session::accept(connection, ["core/management".to_owned()], registry)
@@ -132,6 +134,7 @@ impl Owner {
             .expect("listen");
         Owner {
             identity,
+            host,
             listening,
         }
     }
@@ -453,6 +456,8 @@ async fn a_caller_holds_no_more_than_its_share_over_all_its_sessions() {
     let one = ask(&first, &service, Some(grant.clone())).await;
     let two = ask(&second, &service, Some(grant.clone())).await;
     assert!(one.is_ok() && two.is_ok());
+    assert_eq!(owner.host.held_by(caller.device_id()), 2);
+    assert_eq!(owner.host.held_by(other.device_id()), 0);
     assert_eq!(
         ask(&second, &service, Some(grant.clone()))
             .await
