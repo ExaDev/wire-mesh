@@ -802,6 +802,7 @@ mod tests {
                 .expect("json");
         for name in [
             "manage_request_v1_group_exchange",
+            "manage_request_v1_group_exchange_by_a_grant",
             "manage_request_v1_group_state",
         ] {
             let wire = vectors["vectors"]
@@ -817,6 +818,8 @@ mod tests {
             };
             let (group, ask) = Ask::from_command(&request.command).expect(name);
             assert_eq!(matches!(ask, Ask::State { .. }), name.ends_with("state"));
+            let shows_a_grant = matches!(&ask, Ask::Exchange(message) if message.grant.is_some());
+            assert_eq!(shows_a_grant, name.ends_with("grant"));
             assert_eq!(ask.to_command(group), request.command);
             assert_eq!(request.scope, scope(group));
         }
