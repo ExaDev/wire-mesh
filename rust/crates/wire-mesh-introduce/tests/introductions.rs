@@ -674,6 +674,23 @@ async fn a_record_that_finds_no_room_has_no_signature_checked_but_its_own() {
         .expect("take");
 }
 
+#[tokio::test]
+async fn a_member_with_no_room_left_of_its_own_costs_nobody_else_a_record() {
+    let (mut many, unmarked) = (Person::new(), Person::new());
+    let mut host = Host::new();
+    host.take(&unmarked.passed().await).await.expect("take");
+    for _ in 0..MAX_DEVICES_PER_MEMBER {
+        many.device = NodeIdentity::generate_ed25519();
+        host.take(&many.passed().await).await.expect("take");
+    }
+    many.device = NodeIdentity::generate_ed25519();
+    assert_eq!(host.take(&many.passed().await).await, Err(Refusal::Full));
+    // The host names the other one later, and still has what it passed on.
+    host.rules.direct.insert(unmarked.id(), set(&[May::Models]));
+    let peer = host.peers().await.remove(&unmarked.id()).expect("known");
+    assert_eq!(peer.adverts, vec![unmarked.advert().await]);
+}
+
 /// Fills `host` with as many members as it holds devices of, each passing itself on.
 async fn fill(host: &mut Host, named: bool) {
     for _ in 0..MAX_HELD {
