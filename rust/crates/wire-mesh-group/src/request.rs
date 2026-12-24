@@ -1,16 +1,18 @@
 //! From a redeemed invitation to a request that admins answer.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use wire_mesh_core::domain::RevocationCheck;
 use wire_mesh_core::ports::{Clock, Identity};
-use wire_mesh_invite::{verify_peer_grant, CredentialRefusal};
+use wire_mesh_invite::{verify_peer_grant, CredentialRefusal, Removals};
 use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::tokens::CoseSign1;
 
 use crate::freshness::{Freshness, Standing};
 use crate::group::Group;
 use crate::record::RecordHash;
+use crate::store::GroupStore;
 
 /// Someone who was invited into the group and is not a member until enough admins admit them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +32,21 @@ pub struct VerifiedGroupGrant {
     pub expires: u64,
     /// Whether the records it was judged by are known to be current. While they are not, the peer may have been removed since, and the connection is for passing on the group's records alone.
     pub standing: Standing,
+}
+
+/// The groups this device keeps, for an [`InvitationBook`](wire_mesh_invite::InvitationBook) to ask whom they have removed. An invitation names a group by the text of its [`GroupId`](crate::GroupId).
+pub struct KeptGroups(pub Vec<Arc<GroupStore>>);
+
+#[async_trait::async_trait]
+impl Removals for KeptGroups {
+    async fn is_removed(&self, group: &str, member: DeviceId) -> bool {
+        for store in &self.0 {
+            if store.id().to_string() == group {
+                return store.group().await.is_removed(&member);
+            }
+        }
+        false
+    }
 }
 
 /// Why a grant is no request to join the group, or does not hold in it.
@@ -124,7 +141,7 @@ pub async fn verify_group_grant(
     if !group.terms().admins.contains_key(&granter) && !group.is_member(&granter) {
         return Err(RequestRefusal::Inviter);
     }
-    if !group.is_member(&peer) && !group.removals_of(&peer).is_empty() {
+    if group.is_removed(&peer) {
         return Err(RequestRefusal::Removed);
     }
     Ok(VerifiedGroupGrant {

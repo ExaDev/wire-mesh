@@ -12,9 +12,9 @@ mod member;
 mod server;
 
 pub use admission::{
-    hand_on_relay_ticket, mint_relay_grant, mint_relay_ticket, relay_of, verify_relay_admission,
-    Admission, AdmissionRefusal, RefusedToken, RELAY_REFUSED_VERB, RELAY_USE_CAPABILITY,
-    RELAY_USE_VERB,
+    hand_on_relay_ticket, mint_relay_grant, mint_relay_ticket, mint_relay_ticket_as, relay_of,
+    verify_relay_admission, Admission, AdmissionRefusal, RefusedToken, RELAY_REFUSED_VERB,
+    RELAY_USE_CAPABILITY, RELAY_USE_VERB,
 };
 pub use member::{dial, join_relay, JoinError, JoinRelay, Membership, RefusedTokenHook};
 pub use server::{EndReason, Relay, RelayEvent, RelayLog, RelayOptions, RelaySettings};

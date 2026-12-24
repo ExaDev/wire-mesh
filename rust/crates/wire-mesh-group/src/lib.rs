@@ -43,7 +43,7 @@ pub use record::{
 };
 #[cfg(feature = "invitations")]
 pub use request::{
-    read_membership_request, verify_group_grant, MembershipRequest, RequestRefusal,
+    read_membership_request, verify_group_grant, KeptGroups, MembershipRequest, RequestRefusal,
     VerifiedGroupGrant,
 };
 pub use signer::{Signer, SignerError};

@@ -1069,6 +1069,12 @@ impl Group {
         self.members().contains(member)
     }
 
+    /// Whether `member` was removed and is not a member again. Someone invited whom nobody has admitted yet was not removed.
+    #[must_use]
+    pub fn is_removed(&self, member: &DeviceId) -> bool {
+        !self.removals_of(member).is_empty() && !self.is_member(member)
+    }
+
     /// The removals of `member` that count, which an admission has to name to count itself.
     #[must_use]
     pub fn removals_of(&self, member: &DeviceId) -> BTreeSet<RecordHash> {

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use wire_mesh_core::domain::mint::{mint_revocation_entry, MintError, MintRefusal};
 use wire_mesh_core::domain::session::{IncomingManageRequest, ManageRequestHandler};
@@ -11,7 +12,7 @@ use wire_mesh_core::domain::{
     bytes_from_hex, device_id_from_hex, device_id_to_hex, RevocationError, RevocationStore,
 };
 use wire_mesh_core::ports::{Clock, CoreError, Identity, KeyValueStorage};
-use wire_mesh_relay::mint_relay_ticket;
+use wire_mesh_relay::mint_relay_ticket_as;
 use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::management::{ManageError, ManageOutcome, RevocationEntry};
 use wire_mesh_wire::tokens::CoseSign1;
@@ -28,6 +29,36 @@ const KEY_PREFIX: &str = "invitations/";
 
 /// How long an invitation's relay ticket outlasts its secret, so that a secret presented late is refused by the inviter, who then sees it, and not by the relay on the way.
 const TICKET_MARGIN: Duration = Duration::from_secs(60 * 60);
+
+/// Precedes an invitation's id in what the token-id of its relay tickets is made from.
+const TICKET_ID_DOMAIN: &[u8] = b"wire-mesh invitation relay ticket";
+
+/// The token-id of every relay ticket that the invitation `id` gives, its own and those of the device that redeems it, so that one revocation ends them all.
+fn ticket_id(id: &InvitationId) -> Vec<u8> {
+    let hash = Sha256::new()
+        .chain_update(TICKET_ID_DOMAIN)
+        .chain_update(id.0)
+        .finalize();
+    hash[..16].to_vec()
+}
+
+/// Who was removed from the groups that invitations name.
+#[async_trait::async_trait]
+pub trait Removals: Send + Sync {
+    /// Whether `member` was removed from the group whose name is `group` and is not back in it. Someone invited whom nobody has admitted yet was not removed. A group this does not know has removed nobody.
+    async fn is_removed(&self, group: &str, member: DeviceId) -> bool;
+}
+
+/// For a member whose invitations name no group that keeps records.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoGroups;
+
+#[async_trait::async_trait]
+impl Removals for NoGroups {
+    async fn is_removed(&self, _group: &str, _member: DeviceId) -> bool {
+        false
+    }
+}
 
 /// A relay the inviter's device may use and give tickets for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +83,8 @@ pub struct BookOptions {
     pub clock: Arc<dyn Clock>,
     /// The revocations this member has made and those it has been told of.
     pub revocations: Arc<RevocationStore>,
+    /// Asked before anything is given or renewed for an invitation into a group. A member removed from it is given nothing more.
+    pub removals: Arc<dyn Removals>,
     /// How long a device certificate lasts.
     pub certificate_lifetime: Duration,
     /// How long a peer grant and a relay ticket last. Both are renewed while the device keeps asking.
@@ -103,7 +136,7 @@ pub enum Refusal {
     Expired,
     /// Another device redeemed the invitation.
     AlreadyRedeemed,
-    /// The inviter withdrew the invitation, or what it gave.
+    /// The inviter withdrew the invitation, or what it gave, or the member was removed from the group it was for.
     Withdrawn,
     /// The device brought no certificate where it needs one.
     NoCertificate,
@@ -143,7 +176,9 @@ impl std::fmt::Display for Refusal {
             Refusal::Unknown => f.write_str("no invitation has that secret"),
             Refusal::Expired => f.write_str("the invitation has expired"),
             Refusal::AlreadyRedeemed => f.write_str("another device redeemed the invitation"),
-            Refusal::Withdrawn => f.write_str("the invitation, or what it gave, was withdrawn"),
+            Refusal::Withdrawn => {
+                f.write_str("the invitation, or what it gave, was withdrawn, or the member removed")
+            }
             Refusal::NoCertificate => f.write_str("the device brought no certificate"),
             Refusal::Certificate(refusal) => write!(f, "the device's certificate: {refusal}"),
             Refusal::OwnMember => f.write_str(
@@ -368,9 +403,10 @@ impl InvitationBook {
         Ok(all)
     }
 
-    /// The ways to reach this device, with tickets borne by `bearer` that end `lifetime` from now or with the relay's grant, and permit `delegations` more. A relay whose grant has ended is no way any more, and is left out.
+    /// The ways to reach this device, with tickets of the invitation `id` borne by `bearer` that end `lifetime` from now or with the relay's grant, and permit `delegations` more. A relay whose grant has ended is no way any more, and is left out.
     async fn routes(
         &self,
+        id: &InvitationId,
         bearer: DeviceId,
         lifetime: Duration,
         delegations: u64,
@@ -395,9 +431,10 @@ impl InvitationBook {
             routes.push(Route::Relay {
                 address: held.address.clone(),
                 relay: held.relay,
-                ticket: mint_relay_ticket(
+                ticket: mint_relay_ticket_as(
                     &*options.device,
                     &*options.clock,
+                    ticket_id(id),
                     &held.grant,
                     bearer,
                     after(&*options.clock, lifetime).min(ends),
@@ -438,6 +475,7 @@ impl InvitationBook {
         let expires = after(&*self.options.clock, lifetime);
         let routes = self
             .routes(
+                &secret.id(),
                 *secret.ticket_key()?.device_id(),
                 lifetime.saturating_add(TICKET_MARGIN),
                 1,
@@ -493,38 +531,61 @@ impl InvitationBook {
             .collect()
     }
 
-    /// Withdraws an invitation. If it was redeemed, what it gave is revoked, and the entry that says so is kept with this member's revocations and returned so others can be told.
+    /// Withdraws an invitation, and revokes what it gave: its relay tickets, and once it was redeemed the grant or the certificate. The entries that say so are kept with this member's revocations and returned so others can be told. A relay goes on admitting a ticket until its owner knows of the revocation or the ticket ends.
     ///
     /// # Errors
     ///
     /// [`BookError`].
-    pub async fn withdraw(&self, id: &InvitationId) -> Result<Option<RevocationEntry>, BookError> {
+    pub async fn withdraw(&self, id: &InvitationId) -> Result<Vec<RevocationEntry>, BookError> {
         let _changing = self.changing.lock().await;
         let mut stored = self.read(id).await?.ok_or(BookError::Unknown)?;
-        let entry = match stored.redeemer()? {
-            Some(redeemer) if stored.own_device => Some(self.revoke_device(redeemer.device).await?),
-            Some(_) => Some(self.revoke(id.0.to_vec()).await?),
-            None => None,
-        };
+        // First, so that what fails below is not given out again meanwhile.
         stored.withdrawn = true;
         self.write(id, &stored).await?;
-        Ok(entry)
+        match stored.redeemer()? {
+            Some(redeemer) if stored.own_device => self.revoke_device(redeemer.device).await,
+            Some(_) => Ok(vec![
+                self.revoke(id.0.to_vec()).await?,
+                self.revoke_tickets(id).await?,
+            ]),
+            None => Ok(vec![self.revoke_tickets(id).await?]),
+        }
     }
 
-    /// Revokes the certificate this member gave `device`, and with it every one it could be given later: a device revoked needs a new key to be this member's again.
+    /// Revokes the certificate this member gave `device`, and with it every one it could be given later: a device revoked needs a new key to be this member's again. The relay tickets of the invitations it redeemed as this member's own are revoked with it.
     ///
     /// # Errors
     ///
     /// [`BookError`].
-    pub async fn revoke_device(&self, device: DeviceId) -> Result<RevocationEntry, BookError> {
-        self.revoke(device_certificate_id(&self.member(), &device))
-            .await
+    pub async fn revoke_device(&self, device: DeviceId) -> Result<Vec<RevocationEntry>, BookError> {
+        let certificate = device_certificate_id(&self.member(), &device);
+        let mut entries = vec![self.revoke(certificate).await?];
+        for (id, stored) in self.all().await? {
+            let redeemed = stored.redeemer()?.is_some_and(|by| by.device == device);
+            if stored.own_device && redeemed {
+                entries.push(self.revoke_tickets(&id).await?);
+            }
+        }
+        Ok(entries)
     }
 
+    /// Revokes what the member's key signed.
     async fn revoke(&self, token_id: Vec<u8>) -> Result<RevocationEntry, BookError> {
+        self.revoke_as(&*self.options.member, token_id).await
+    }
+
+    /// Revokes the relay tickets of the invitation `id`. This device's key signed them, and only their signer can.
+    async fn revoke_tickets(&self, id: &InvitationId) -> Result<RevocationEntry, BookError> {
+        self.revoke_as(&*self.options.device, ticket_id(id)).await
+    }
+
+    async fn revoke_as(
+        &self,
+        signer: &dyn Identity,
+        token_id: Vec<u8>,
+    ) -> Result<RevocationEntry, BookError> {
         let options = &self.options;
-        let entry =
-            mint_revocation_entry(&*options.member, token_id, options.clock.now_unix_ms()).await?;
+        let entry = mint_revocation_entry(signer, token_id, options.clock.now_unix_ms()).await?;
         options
             .revocations
             .admit_and_persist(&*options.member, entry.clone())
@@ -569,6 +630,29 @@ impl InvitationBook {
         Ok(certified.member)
     }
 
+    /// The token-id of what the invitation `id` gives `device` of `member`, unless that has ended.
+    async fn stands(
+        &self,
+        id: InvitationId,
+        stored: &Stored,
+        member: DeviceId,
+        device: DeviceId,
+    ) -> Result<Vec<u8>, Refusal> {
+        let token_id = if stored.own_device {
+            device_certificate_id(&self.member(), &device)
+        } else {
+            id.0.to_vec()
+        };
+        let removed = match &stored.group {
+            Some(group) => self.options.removals.is_removed(group, member).await,
+            None => false,
+        };
+        if stored.withdrawn || removed || self.is_revoked(&token_id).await {
+            return Err(Refusal::Withdrawn);
+        }
+        Ok(token_id)
+    }
+
     /// What the invitation `id`, redeemed by `member`, gives `device` now.
     async fn credentials(
         &self,
@@ -578,14 +662,7 @@ impl InvitationBook {
         device: DeviceId,
     ) -> Result<Credentials, Refusal> {
         let options = &self.options;
-        let token_id = if stored.own_device {
-            device_certificate_id(&self.member(), &device)
-        } else {
-            id.0.to_vec()
-        };
-        if stored.withdrawn || self.is_revoked(&token_id).await {
-            return Err(Refusal::Withdrawn);
-        }
+        let token_id = self.stands(id, stored, member, device).await?;
         let certify = |device| {
             issue_device_certificate(
                 &*options.member,
@@ -615,7 +692,7 @@ impl InvitationBook {
                 .map_err(BookError::from)?,
             grant,
             certificate,
-            routes: self.routes(device, options.grant_lifetime, 0).await?,
+            routes: self.routes(&id, device, options.grant_lifetime, 0).await?,
         })
     }
 
@@ -647,6 +724,8 @@ impl InvitationBook {
             Some(_) => return Err(Refusal::AlreadyRedeemed),
             None => Outcome::Redeemed { member },
         };
+        // Before the secret is spent, because a refusal must not use it up.
+        self.stands(id, &stored, member, device).await?;
         if earlier.is_none() {
             stored.redeemed = Some(StoredRedemption {
                 device: device_id_to_hex(&device),
