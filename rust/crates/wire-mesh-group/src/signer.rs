@@ -32,6 +32,8 @@ pub enum SignerError {
     NothingToStopFor,
     /// The statement leaves out these records, which this signer signed or acknowledged, or which it was given to start from, and the chain the statement names does not void them.
     Lacks(BTreeSet<RecordHash>),
+    /// These records of the admin chain are rivals of what this signer signed or acknowledged. Signing for both would let two hosts settle on different ones.
+    Rival(BTreeSet<RecordHash>),
     /// The statement's issue time has not come by this signer's clock.
     NotYetIssued,
     /// The statement lasts longer than the freshness window.
@@ -55,6 +57,9 @@ impl std::fmt::Display for SignerError {
                 "the statement leaves out {} records that this signer promised to name",
                 records.len()
             ),
+            SignerError::Rival(_) => {
+                f.write_str("this signer has promised to name a rival of a record that this names")
+            }
             SignerError::NotYetIssued => f.write_str("the statement is issued in the future"),
             SignerError::LongerThanTheWindow => {
                 f.write_str("the statement lasts longer than the freshness window")
@@ -93,6 +98,13 @@ impl From<FreshnessError> for SignerError {
             FreshnessError::Store(error) => error.into(),
         }
     }
+}
+
+/// The last records of `group` as a signer names them that has `promised` these. Of two rivals it names the one it promised, and both only when it promised both or neither.
+fn last_heads(group: &Group, promised: &Heads) -> Heads {
+    let mut group = group.clone();
+    group.settle(group.unrivalled(&promised.chain));
+    group.heads()
 }
 
 /// One freshness signer of a group, on the one device that signs with its key.
@@ -143,14 +155,14 @@ impl Signer {
             .map_err(|error| StoreError::Corrupt(format!("{key}: {error}")))
     }
 
-    /// The last records this signer signed or acknowledged.
-    async fn promised(&self) -> Result<Heads, StoreError> {
+    /// The last records this signer signed or acknowledged, of those that `group` still holds.
+    async fn promised(&self, group: &Group) -> Result<Heads, StoreError> {
         let key = self.floor_key();
         match self.freshness.store().storage().get(&key).await? {
             None => Ok(Heads::default()),
-            Some(stored) => {
-                heads_from(&stored).map_err(|error| StoreError::Corrupt(format!("{key}: {error}")))
-            }
+            Some(stored) => heads_from(&stored)
+                .map(|heads| heads.still_held(group))
+                .map_err(|error| StoreError::Corrupt(format!("{key}: {error}"))),
         }
     }
 
@@ -193,7 +205,7 @@ impl Signer {
         Ok(StatementClaims {
             group: group.id(),
             term: service.current.record,
-            heads: group.heads(),
+            heads: last_heads(&group, &self.promised(&group).await?),
             issued,
             expires: issued.saturating_add(self.window_ms()),
         })
@@ -220,13 +232,17 @@ impl Signer {
             return Err(SignerError::LongerThanTheWindow);
         }
         let reach = group.reach(&claims.heads).map_err(SignerRefusal::from)?;
-        let mut promised = self.promised().await?;
+        let mut promised = self.promised(&group).await?;
         let mut needed = promised.clone();
         needed.extend(&service.current.start);
         needed.chain.insert(claims.term);
         let lacks = needed.beyond(&reach);
         if !lacks.is_empty() {
             return Err(SignerError::Lacks(lacks));
+        }
+        let rivals = group.at_odds(&claims.heads.chain, &promised.chain);
+        if !rivals.is_empty() {
+            return Err(SignerError::Rival(rivals));
         }
         let record = SignerRecord::sign(&*self.key, claims.clone()).await?;
         // A statement that no host could read is refused before it is promised.
@@ -248,6 +264,14 @@ impl Signer {
         if group.record(&record).is_none() {
             return Err(SignerRefusal::Missing(BTreeSet::from([record])).into());
         }
+        let mut promised = self.promised(&group).await?;
+        let of_the_chain = group.admin_claims(&record).is_some();
+        if of_the_chain {
+            let rivals = group.at_odds(&BTreeSet::from([record]), &promised.chain);
+            if !rivals.is_empty() {
+                return Err(SignerError::Rival(rivals));
+            }
+        }
         let acknowledged = SignerRecord::sign(
             &*self.key,
             AcknowledgementClaims {
@@ -257,8 +281,7 @@ impl Signer {
             },
         )
         .await?;
-        let mut promised = self.promised().await?;
-        if group.admin_claims(&record).is_some() {
+        if of_the_chain {
             promised.chain.insert(record);
         } else {
             promised.entries.insert(record);
@@ -314,8 +337,8 @@ impl Signer {
             .reach(&service.current.start)
             .map_err(SignerRefusal::from)?;
         let replacement = service.change.ok_or(SignerError::NothingToStopFor)?;
-        let mut heads = self.promised().await?;
-        let held = group.heads();
+        let mut heads = self.promised(&group).await?;
+        let held = last_heads(&group, &heads);
         let reach = group.reach(&held).map_err(SignerRefusal::from)?;
         heads.advance(&held, &reach);
         let stop = SignerRecord::sign(

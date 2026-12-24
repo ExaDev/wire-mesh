@@ -67,14 +67,31 @@ A device has a **current** statement while the last to expire of those it accept
 
 A current statement says nothing of what a member may do, which is the owner's own rule. A grant that an owner made outside any group does not depend on one.
 
+## Settling the admin chain
+
+A record of the admin chain is settled ([`groups.md`](groups.md)) for a receiver that has any of these for it, or for a record that follows it:
+
+- an accepted statement whose `chain` leads back to it and to no rival of it or of a record before it,
+- acknowledgements and stops by 2f+1 of the signers in office, counted together, where a stop stands for its `replacement`, or
+- a change of the signers in turn that has taken effect with it.
+
+While the receiver holds rivals, the signers in office are those at the record that the rivals follow, so signers that one of the rivals appoints do not decide for it.
+
+A receiver MUST store what is settled. It MUST refuse a statement that does not cover what is settled for it, or that names a rival of that. What named only a record it has done away with binds nobody any more.
+
+No signer signs for two rivals, below, so while no more than f are dishonest no two receivers settle on different ones by the word of the same signers.
+
 ## Signing
 
 A signer MUST sign a statement only when:
 
 1. it is a signer in office and has not stopped,
 2. it holds every record the statement names,
-3. `issued` is not after the present by its own clock, and `expires` is within the group's freshness window of `issued`, and
-4. the statement covers every record that the signer ever signed for or acknowledged, and all it started from, below.
+3. `issued` is not after the present by its own clock, and `expires` is within the group's freshness window of `issued`,
+4. the statement covers every record that the signer ever signed for or acknowledged, and all it started from, below, and
+5. it names no rival of a record of the admin chain that the signer signed for or acknowledged, unless the signer then named that rival too.
+
+The last holds for an acknowledgement as well, and there without the exception. A signer that holds two rivals and has signed for neither names both. One that has signed for one of them goes on naming that one alone, until the other is settled for it. If the signers are split so that 2f+1 sign for no side, no statement follows, and the group stops within the window until it is founded again.
 
 The window is a decision of the group, a day unless it chooses otherwise. The signers enforce it, since every accepted statement has an honest one among its signatures. Several signers sign one statement at different moments, so `issued` may be past, which only shortens how long the statement lasts.
 
@@ -102,7 +119,7 @@ The new signers are in office for a device once it holds the 2f+1 stops and what
 
 **By force.** When the old signers cannot be reached, the record carries `forced-start`: the last entries of the admins' logs that the admins hold, from which the new signers start. It takes effect at once, also over changes that still wait. A device that holds it MUST go by no statement of the signers before it. A device cut off from it can go by the old signers for longer than the window, so an implementation MUST report the change as not holding the window. A removal that the old signers completed stays complete only if `forced-start` leads back to it.
 
-If the record that changes the signers turns out to have a rival, the group is in conflict from before the change. The old signers have stopped, so no statement follows and the group stops within the window, until it is founded again.
+The stops settle the record that changes the signers, so a rival of it that comes later counts for nothing. One that comes before 2f+1 have stopped is a conflict from before the change, which the old signers settle or do not as above.
 
 ## Passing it on
 
