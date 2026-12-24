@@ -41,6 +41,7 @@ group-admin-claims = {
   freshness-signers: [* device-id],
   grants: [* bstr .size 32],        ; the SHA-256 of each grant in force in the group's name
   removed: [* removed-admin],
+  ? forced-start: [* group-record-hash], ; when it replaces freshness signers who cannot be reached (freshness.md)
 }
 removed-admin = {
   admin: device-id,
@@ -52,7 +53,7 @@ Each record states in full what holds from then on. A receiver MUST refuse one t
 
 1. A group has 1 to 64 admins, with usable keys. With N of them, M is more than half of N and less than N when N is at least 3, and equal to N otherwise. Any two sets of M then share an admin, and with three or more one lost key can be replaced.
 2. K is from 1 to N.
-3. There is one freshness signer, or 3f+1 of them.
+3. There is one freshness signer, or 3f+1 of them up to 64. [`freshness.md`](freshness.md) says what they do and when a change of them takes effect. `forced-start` is only in a record that changes them.
 4. The founding record is signed by M of its own admins, and any other by M of the admins of the record it follows, with that record's M. Signatures by anyone else, and those that do not verify, are passed over. A proposal that too few have signed is not a record.
 5. `number` is one more than that of the record it follows.
 6. `removed` names exactly the admins of that record who are not admins any more. The key of a removed admin is never an admin again.
@@ -61,7 +62,7 @@ A grant is withdrawn by a record that leaves it out.
 
 **Conflict.** Two records that follow the same one, each with its M signatures, end the group. A host MUST keep following the last record that has no such rival, name the admins who signed both, and take no new member. No record says when a host learned of the conflict, so the host keeps the members it had at that moment, across restarts too, and drops whoever the records it follows no longer make one. The group has to be founded again.
 
-An admin MUST NOT sign two different records with one `number`, and MUST store which one they sign before the signature leaves their device. An admin signs only a record whose `last-entry` values they hold.
+An admin MUST NOT sign two different records with one `number`, and MUST store which one they sign before the signature leaves their device. An admin signs only a record whose `last-entry` values and `forced-start` entries they hold.
 
 ## Admins' logs
 
@@ -89,6 +90,8 @@ Which entries count depends on the record of the admin chain that holds:
 An admission counts only if it names every counting removal of its member. A **member** is someone with counting admissions by K different admins, where K is the one that holds now, also for admissions made before it did. So a removal wins over an admission made at the same time, one admin can remove anyone, and someone removed returns only when K admins have each seen every removal of them.
 
 An admin with two entries at one number has cheated or lost the key. A host SHOULD tell its owner, so that the other admins remove that admin. An admin's key therefore signs on one device, which stores each entry before it sends it.
+
+Records do not say that they are all there are. [`freshness.md`](freshness.md) adds that, and no work passes between members without it.
 
 These rules make membership a function of the records held. Hosts that hold the same ones agree, whatever order they arrived in, except about who was admitted around the time of a conflict.
 

@@ -18,7 +18,7 @@ pub enum AdminError {
     AlreadySigned(RecordHash),
     /// The group has two conflicting records, so nobody is admitted and it has to be founded again.
     InConflict,
-    /// The proposal names this entry as the last that counts of an admin's log, and it is not one held of that log.
+    /// The proposal names this entry as the last that counts of an admin's log, or as one that new freshness signers start from, and no such entry is held.
     UnknownEntry(RecordHash),
     /// This admin's own log is forked: something else signs with the key. The other admins have to remove it.
     OwnLogForked,
@@ -37,7 +37,7 @@ impl std::fmt::Display for AdminError {
                 f.write_str("the group has two conflicting records and has to be founded again")
             }
             AdminError::UnknownEntry(hash) => {
-                write!(f, "{hash} is no entry held of the removed admin's log")
+                write!(f, "{hash} is no entry held of the log it is named for")
             }
             AdminError::OwnLogForked => f.write_str("something else signs with this admin's key"),
             AdminError::Store(error) => write!(f, "{error}"),
@@ -106,6 +106,11 @@ impl Admin {
                 if !group.holds_entry_of(admin, last) {
                     return Err(AdminError::UnknownEntry(*last));
                 }
+            }
+        }
+        for start in proposal.forced_start.iter().flatten() {
+            if group.entry_number(start).is_none() {
+                return Err(AdminError::UnknownEntry(*start));
             }
         }
         let record = Record::sign(&*self.key, Claims::Admin(proposal.clone())).await?;

@@ -17,6 +17,9 @@ pub const MAX_RECORD_BYTES: usize = 64 * 1024;
 /// The most admins a group may have, which bounds the signatures a host checks for one record.
 pub const MAX_ADMINS: usize = 64;
 
+/// The most freshness signers a group may have, which bounds the signatures a host checks for one statement.
+pub const MAX_SIGNERS: usize = 64;
+
 /// What every signature on a record covers before the record's payload, so that it is never taken for a signature on anything else.
 const SIGNING_DOMAIN: &[u8] = b"wire-mesh group record";
 
@@ -74,7 +77,7 @@ impl std::fmt::Display for RecordError {
 
 impl std::error::Error for RecordError {}
 
-fn malformed(why: impl Into<String>) -> RecordError {
+pub(crate) fn malformed(why: impl Into<String>) -> RecordError {
     RecordError::Malformed(why.into())
 }
 
@@ -161,8 +164,11 @@ impl Terms {
                 self.member_threshold
             ));
         }
-        if self.freshness_signers.len() % 3 != 1 {
-            return Err("a group has one freshness signer or 3f+1 of them".to_owned());
+        let signers = self.freshness_signers.len();
+        if signers % 3 != 1 || signers > MAX_SIGNERS {
+            return Err(format!(
+                "a group has one freshness signer or 3f+1 of them, up to {MAX_SIGNERS}"
+            ));
         }
         Ok(())
     }
@@ -177,6 +183,8 @@ pub struct AdminClaims {
     pub terms: Terms,
     /// The admins of the record before who are not admins any more, each with the last entry of their log that still counts, or `None` when no entry does.
     pub removed: BTreeMap<DeviceId, Option<RecordHash>>,
+    /// Present when the record replaces the freshness signers without waiting for the old ones, who cannot be reached: the last entries of the admins' logs that the new ones start from. A host cut off from the record can then go by the old signers for longer than the freshness window.
+    pub forced_start: Option<BTreeSet<RecordHash>>,
 }
 
 impl AdminClaims {
@@ -187,6 +195,7 @@ impl AdminClaims {
             place: Place::Founding { nonce },
             terms,
             removed: BTreeMap::new(),
+            forced_start: None,
         }
     }
 
@@ -401,7 +410,7 @@ impl Record {
     }
 }
 
-fn bytes(value: &[u8]) -> CborValue {
+pub(crate) fn bytes(value: &[u8]) -> CborValue {
     CborValue::Bytes(value.to_vec())
 }
 
@@ -409,12 +418,12 @@ fn count(value: usize) -> CborValue {
     CborValue::UInt(value as u64)
 }
 
-fn hashes<'a>(values: impl IntoIterator<Item = &'a [u8; HASH_BYTES]>) -> CborValue {
+pub(crate) fn hashes<'a>(values: impl IntoIterator<Item = &'a [u8; HASH_BYTES]>) -> CborValue {
     CborValue::Array(values.into_iter().map(|hash| bytes(hash)).collect())
 }
 
 /// The map of `entries`, whose keys are distinct.
-fn map<const N: usize>(entries: [(&str, Option<CborValue>); N]) -> CborValue {
+pub(crate) fn map<const N: usize>(entries: [(&str, Option<CborValue>); N]) -> CborValue {
     let mut map = CanonicalMap::new();
     for (key, value) in entries {
         if let Some(value) = value {
@@ -423,6 +432,14 @@ fn map<const N: usize>(entries: [(&str, Option<CborValue>); N]) -> CborValue {
         }
     }
     CborValue::Map(map)
+}
+
+/// A key as a record writes it.
+pub(crate) fn key_value(key: &IdentityKey) -> CborValue {
+    map([
+        ("alg", Some(CborValue::Int(key.alg))),
+        ("public-key", Some(bytes(&key.public_key))),
+    ])
 }
 
 fn claims_value(claims: &Claims) -> CborValue {
@@ -435,12 +452,7 @@ fn claims_value(claims: &Claims) -> CborValue {
                 } => (None, Some(bytes(&group.0)), Some(bytes(&previous.0))),
             };
             let terms = &claims.terms;
-            let admins = terms.admins.values().map(|key| {
-                map([
-                    ("alg", Some(CborValue::Int(key.alg))),
-                    ("public-key", Some(bytes(&key.public_key))),
-                ])
-            });
+            let admins = terms.admins.values().map(key_value);
             let removed = claims.removed.iter().map(|(admin, last)| {
                 map([
                     ("admin", Some(bytes(&admin.0))),
@@ -465,6 +477,13 @@ fn claims_value(claims: &Claims) -> CborValue {
                     Some(hashes(terms.grants.iter().map(|hash| &hash.0))),
                 ),
                 ("removed", Some(CborValue::Array(removed.collect()))),
+                (
+                    "forced-start",
+                    claims
+                        .forced_start
+                        .as_ref()
+                        .map(|start| hashes(start.iter().map(|hash| &hash.0))),
+                ),
             ])
         }
         Claims::Entry(claims) => {
@@ -492,14 +511,14 @@ fn claims_value(claims: &Claims) -> CborValue {
 }
 
 /// A map read field by field, so that one nothing reads is refused.
-struct Fields(CanonicalMap<CborValue, CborValue>);
+pub(crate) struct Fields(CanonicalMap<CborValue, CborValue>);
 
 impl Fields {
-    fn read(encoded: &[u8]) -> Result<Self, RecordError> {
+    pub(crate) fn read(encoded: &[u8]) -> Result<Self, RecordError> {
         Self::of(decode_exact(encoded).map_err(|error| malformed(error.to_string()))?)
     }
 
-    fn of(value: CborValue) -> Result<Self, RecordError> {
+    pub(crate) fn of(value: CborValue) -> Result<Self, RecordError> {
         match value {
             CborValue::Map(map) => Ok(Fields(map)),
             _ => Err(malformed("a part of it is not a map")),
@@ -515,14 +534,14 @@ impl Fields {
             .ok_or_else(|| malformed(format!("it has no {key}")))
     }
 
-    fn bytes(&mut self, key: &str) -> Result<Vec<u8>, RecordError> {
+    pub(crate) fn bytes(&mut self, key: &str) -> Result<Vec<u8>, RecordError> {
         match self.take(key)? {
             CborValue::Bytes(bytes) => Ok(bytes),
             _ => Err(malformed(format!("{key} is not a byte string"))),
         }
     }
 
-    fn hash(&mut self, key: &str) -> Result<[u8; HASH_BYTES], RecordError> {
+    pub(crate) fn hash(&mut self, key: &str) -> Result<[u8; HASH_BYTES], RecordError> {
         let value = self.take(key)?;
         hash_of(value, key)
     }
@@ -533,14 +552,14 @@ impl Fields {
             .transpose()
     }
 
-    fn text(&mut self, key: &str) -> Result<String, RecordError> {
+    pub(crate) fn text(&mut self, key: &str) -> Result<String, RecordError> {
         match self.take(key)? {
             CborValue::Text(text) => Ok(text),
             _ => Err(malformed(format!("{key} is not text"))),
         }
     }
 
-    fn uint(&mut self, key: &str) -> Result<u64, RecordError> {
+    pub(crate) fn uint(&mut self, key: &str) -> Result<u64, RecordError> {
         match self.take(key)? {
             CborValue::UInt(value) if value <= MAX_EXACT_INTEGER => Ok(value),
             _ => Err(malformed(format!(
@@ -553,7 +572,7 @@ impl Fields {
         usize::try_from(self.uint(key)?).map_err(|_| malformed(format!("{key} is too large")))
     }
 
-    fn array(&mut self, key: &str) -> Result<Vec<CborValue>, RecordError> {
+    pub(crate) fn array(&mut self, key: &str) -> Result<Vec<CborValue>, RecordError> {
         match self.take(key)? {
             CborValue::Array(values) => Ok(values),
             _ => Err(malformed(format!("{key} is not a list"))),
@@ -569,7 +588,29 @@ impl Fields {
         ascending(values, key, |hash| *hash)
     }
 
-    fn finish(self) -> Result<(), RecordError> {
+    pub(crate) fn map(&mut self, key: &str) -> Result<Self, RecordError> {
+        Self::of(self.take(key)?)
+    }
+
+    pub(crate) fn has(&self, key: &str) -> bool {
+        self.0.get(&CborValue::Text(key.to_owned())).is_some()
+    }
+
+    pub(crate) fn record_hashes(&mut self, key: &str) -> Result<BTreeSet<RecordHash>, RecordError> {
+        Ok(self.hashes(key)?.into_iter().map(RecordHash).collect())
+    }
+
+    /// A key as the map it is written as.
+    pub(crate) fn identity_key(mut self) -> Result<IdentityKey, RecordError> {
+        let CborValue::Int(alg) = self.take("alg")? else {
+            return Err(malformed("a key has an unknown algorithm"));
+        };
+        let public_key = self.bytes("public-key")?;
+        self.finish()?;
+        Ok(IdentityKey { alg, public_key })
+    }
+
+    pub(crate) fn finish(self) -> Result<(), RecordError> {
         if self.0.is_empty() {
             Ok(())
         } else {
@@ -587,7 +628,7 @@ fn hash_of(value: CborValue, key: &str) -> Result<[u8; HASH_BYTES], RecordError>
 }
 
 /// `values`, once each is above the one before it. A set has one encoding, so two admins who agree on it sign the same bytes.
-fn ascending<T, K: Ord>(
+pub(crate) fn ascending<T, K: Ord>(
     values: Vec<T>,
     key: &str,
     by: impl Fn(&T) -> K,
@@ -627,15 +668,7 @@ fn read_admin_claims(fields: &mut Fields) -> Result<AdminClaims, RecordError> {
     };
     let mut admins = Vec::new();
     for value in fields.array("admins")? {
-        let mut key = Fields::of(value)?;
-        let CborValue::Int(alg) = key.take("alg")? else {
-            return Err(malformed("an admin's key has an unknown algorithm"));
-        };
-        let key = {
-            let public_key = key.bytes("public-key")?;
-            key.finish()?;
-            IdentityKey { alg, public_key }
-        };
+        let key = Fields::of(value)?.identity_key()?;
         admins.push((key_id(&key), key));
     }
     let mut removed = Vec::new();
@@ -663,9 +696,14 @@ fn read_admin_claims(fields: &mut Fields) -> Result<AdminClaims, RecordError> {
             .collect(),
     };
     terms.check().map_err(malformed)?;
+    let forced_start = fields
+        .has("forced-start")
+        .then(|| fields.record_hashes("forced-start"))
+        .transpose()?;
     Ok(AdminClaims {
         place,
         terms,
+        forced_start,
         removed: ascending(removed, "removed", |(admin, _)| *admin)?
             .into_iter()
             .collect(),

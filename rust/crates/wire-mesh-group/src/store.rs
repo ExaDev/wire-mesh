@@ -281,6 +281,18 @@ impl GroupStore {
         Ok(outcomes)
     }
 
+    pub(crate) fn id(&self) -> GroupId {
+        self.id
+    }
+
+    pub(crate) fn storage(&self) -> &dyn KeyValueStorage {
+        &*self.storage
+    }
+
+    pub(crate) fn verifier(&self) -> &dyn Identity {
+        &*self.verifier
+    }
+
     pub(crate) async fn sign_one_at_a_time(&self) -> MutexGuard<'_, ()> {
         self.signing.lock().await
     }

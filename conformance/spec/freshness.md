@@ -1,0 +1,116 @@
+# freshness
+
+How a device knows that it has heard of every removal from a group ([`groups.md`](groups.md)), and how whoever removes a member knows that nobody can go on without hearing of it.
+
+A group's records say who is a member. They cannot say that they are all there are, so a host that is cut off, or that is kept from hearing of a removal, would go on working for someone removed. The group therefore appoints **freshness signers**, by device-id, in its admin chain. There is one, or there are 3f+1 of them, of whom f may be dishonest. They sign short-lived statements that name the last records, and no device does anything on the strength of the group without a current one.
+
+A signer's key signs on one device. The signers and the admins may be the same people.
+
+## What signers sign
+
+```cddl
+group-signer-record = {
+  payload: bstr,                    ; bstr .cbor group-signer-claims
+  signatures: [* group-signer-signature],
+}
+group-signer-signature = { key: identity-key, signature: bstr }
+group-signer-claims = group-statement-claims / group-acknowledgement-claims / group-stop-claims
+
+group-statement-claims = {
+  type: "group-freshness-statement",
+  group: group-id,
+  term: group-record-hash,          ; the record that appointed the signers
+  chain: [* group-record-hash],     ; the last record of the admin chain
+  entries: [* group-record-hash],   ; the last entry of every admin's log
+  issued: uint,                     ; Unix ms
+  expires: uint,                    ; Unix ms, after `issued`
+}
+
+group-acknowledgement-claims = {
+  type: "group-acknowledgement",
+  group: group-id,
+  term: group-record-hash,
+  record: group-record-hash,
+}
+
+group-stop-claims = {
+  type: "group-signer-stop",
+  group: group-id,
+  term: group-record-hash,
+  replacement: group-record-hash,   ; the record that appoints the new signers
+  chain: [* group-record-hash],
+  entries: [* group-record-hash],
+}
+```
+
+A signature is by `key` over the UTF-8 bytes of `"wire-mesh group freshness"` followed by the payload, and its signer is the device whose id is the hash of `key` ([`identity.md`](identity.md)). `signatures` are in strictly ascending order of the signer, and `chain` and `entries` of their bytes. A receiver MUST refuse a record that is longer than 65536 bytes, has more than 64 signatures, has an unknown field or is out of order. Signers who say the same sign the same bytes, so their signatures are gathered in one record.
+
+`term` is the record of the admin chain that appointed the signers: the founding record, or a later one whose `freshness-signers` differ from those of the record before it. A signature counts only among the signers of its `term`. Someone who is a signer both before and after a change is counted separately in each.
+
+## Naming the last records
+
+`chain` names the last record of the admin chain, and both records, or what follows each of them, when two conflict. `entries` names the last entry on every branch of every admin's log, and for a removed admin the `last-entry` that the chain names. What is named stands for every record that its `previous` links lead back to.
+
+A set of heads **covers** a record when it leads back to it, or when the chain it names voids it. That is judged by the chain it names, because a device that holds no later record cannot know of a later voiding. The entries of a removed admin that still count are covered by the chain itself.
+
+## Statements
+
+A receiver accepts a statement when all of these hold, and otherwise it changes nothing:
+
+1. Its `term` is that of the signers in office, below.
+2. 2f+1 of the 3f+1 signers of that term signed it. With one signer, that one did. Signatures by anyone else, and those that do not verify, are passed over. This is checked before anything the statement names is looked for.
+3. It has not expired.
+4. The receiver holds every record it names, and the `last-entry` of every admin that its chain removes. A receiver that lacks some asks for them, and may be offered the statement again. A statement that names records which do not exist therefore changes nothing.
+5. It covers its `term` and every record that a statement accepted before it named. A receiver stores what it accepted, so that a restart does not let an older one in.
+
+A device has a **current** statement while the last to expire of those it accepted has not expired. Without one it MUST take no new work on the strength of the group, renew no lease, and send no work, data, key or key share to a peer it knows through the group. The same rule binds both sides. When its statement has expired for as long as the grace it gives running jobs, it stops those of the group. What rests on several groups needs a current statement of each.
+
+A current statement says nothing of what a member may do, which is the owner's own rule. A grant that an owner made outside any group does not depend on one.
+
+## Signing
+
+A signer MUST sign a statement only when:
+
+1. it is a signer in office and has not stopped,
+2. it holds every record the statement names,
+3. `issued` is not after the present by its own clock, and `expires` is within the group's freshness window of `issued`, and
+4. the statement covers every record that the signer ever signed for or acknowledged, and all it started from, below.
+
+The window is a decision of the group, a day unless it chooses otherwise. The signers enforce it, since every accepted statement has an honest one among its signatures. Several signers sign one statement at different moments, so `issued` may be past, which only shortens how long the statement lasts.
+
+A signer that holds a record is not bound to name it until it has signed for it or acknowledged it. One that has heard of an entry before the others can therefore still sign with them.
+
+A signer MUST store what it promises before the signature leaves its device. One that signs from a restored old copy of its store may break a promise, and counts as dishonest.
+
+## Completing a removal
+
+An acknowledgement says that its signer holds the record, and binds the signer as signing a statement that names it would. It brings along the records that `previous` links lead back to.
+
+A removal is **complete** once 2f+1 signers of one term have acknowledged it. Any 2f+1 that sign a later statement include an honest one of those, so no later statement leaves it out. A host that is cut off from then on takes no new work once the window has passed. Until a removal is complete the window does not bound it, and an implementation MUST show whoever made the removal that it is not. Any other record is completed in the same way, such as one that withdraws a grant.
+
+Both limits stretch by twice the largest error of any signer's or host's clock.
+
+While no more than f of 3f+1 signers are dishonest, none of this fails. With a single signer it holds only if that one is honest. Two or three signers would promise more than they give, so no group can have them.
+
+## Changing the signers
+
+A record of the admin chain that changes `freshness-signers` takes effect for the signers later than for everything else. Until then the signers before it stay in office.
+
+**In turn.** It takes effect once 2f+1 signers in office have stopped for it. A signer that stops signs a `group-stop-claims` that names the last records it holds, everything it promised among them, and after that MUST neither sign statements nor acknowledge anything under that `term`. It stops once in a term. A receiver counts a stop once it holds every record the stop names, and counts only the first of a signer that signs two. When the admins change the signers again before a change has taken effect, the later one waits for the earlier.
+
+The new signers are in office for a device once it holds the 2f+1 stops and what they name. They MUST start from those: a statement of theirs covers every record that the stops name. A completed removal is in at least one of them, so it stays complete.
+
+**By force.** When the old signers cannot be reached, the record carries `forced-start`: the last entries of the admins' logs that the admins hold, from which the new signers start. It takes effect at once, also over changes that still wait. A device that holds it MUST go by no statement of the signers before it. A device cut off from it can go by the old signers for longer than the window, so an implementation MUST report the change as not holding the window. A removal that the old signers completed stays complete only if `forced-start` leads back to it.
+
+If the record that changes the signers turns out to have a rival, the group is in conflict from before the change. The old signers have stopped, so no statement follows and the group stops within the window, until it is founded again.
+
+## What a removal ends
+
+A removed member's device certificates ([`invitations.md`](invitations.md)) no longer make their devices a member's. With a current statement, a device refuses them as soon as it holds the removal.
+
+What rested on the membership ends with it, by the same records and with nothing further to send:
+
+- A capability-token ([`tokens.md`](tokens.md)) that is honoured on the strength of the group holds only while its bearer, and everyone who passed it on, are members. Who issued the first token of the chain is the receiver's own rule to judge.
+- A peer grant that names the group holds only while its issuer is a member or an admin, and while its bearer has not been removed. An invitee whom no admin has answered was never removed, so the grant lets them connect and ask to join.
+
+Neither kind of token says when it was issued, so one that has not expired holds again if whoever was removed is admitted again, or if the removal is voided. A revocation-entry ends a token for good.

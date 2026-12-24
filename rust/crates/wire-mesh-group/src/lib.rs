@@ -4,23 +4,37 @@
 //!
 //! [`Group`] holds the records a host has and says who is a member by them. The answer depends on which records it holds and never on the order they came in. [`GroupStore`] keeps a group in storage. [`Admin`] signs for one admin, and remembers what it signed so that it never signs two records that conflict. A redeemed invitation gives no membership: its grant is a request to join, which `read_membership_request` reads and admins answer.
 //!
+//! Records say who is a member, and not that they are all there are. [`Freshness`] (`conformance/spec/freshness.md`) holds the statements of the group's freshness signers that they are current, and says when a removal is complete, which means that no later statement can leave it out. [`Signer`] signs for one of them. Before a host takes work from a member, or sends them any, it asks its [`Gate`].
+//!
 //! Nothing here opens a port or starts a task. A record is bytes that prove themselves, so any channel may carry it and anyone may pass it on.
 
 #![deny(missing_docs)]
 
 mod admin;
+mod freshness;
+mod gate;
 mod group;
 mod record;
 #[cfg(feature = "invitations")]
 mod request;
+mod signer;
+mod signer_record;
 mod store;
 
 pub use admin::{Admin, AdminError};
-pub use group::{Accepted, Conflict, Fork, Group, MembershipChange, Refusal};
+pub use freshness::{
+    Completion, Freshness, FreshnessError, Office, PendingChange, SignerRefusal, Standing,
+};
+pub use gate::{Cleared, Delegated, Gate, GateRefusal};
+pub use group::{Accepted, Conflict, Fork, Group, Heads, MembershipChange, Refusal};
 pub use record::{
     Action, AdminClaims, Claims, EntryClaims, GrantHash, GroupId, Place, Record, RecordError,
-    RecordHash, Terms, MAX_ADMINS, MAX_RECORD_BYTES,
+    RecordHash, Terms, MAX_ADMINS, MAX_RECORD_BYTES, MAX_SIGNERS,
 };
 #[cfg(feature = "invitations")]
-pub use request::{read_membership_request, MembershipRequest, RequestRefusal};
+pub use request::{read_membership_request, verify_group_grant, MembershipRequest, RequestRefusal};
+pub use signer::{Signer, SignerError};
+pub use signer_record::{
+    AcknowledgementClaims, SignerClaims, SignerRecord, StatementClaims, StopClaims,
+};
 pub use store::{GroupStore, StoreError};
