@@ -842,8 +842,8 @@ impl Relayed {
         }
     }
 
-    /// Whether the relay admits `identity` by the ticket in `route`, once it says as `expected` or a step has passed.
-    async fn admits(&self, identity: &Arc<NodeIdentity>, route: &Route, expected: bool) -> bool {
+    /// Asks the relay to admit `identity` by the ticket in `route`, again and again until it does, or until it says that the ticket is revoked when `revoked`.
+    async fn answers(&self, identity: &Arc<NodeIdentity>, route: &Route, revoked: bool) {
         let Route::Relay {
             address,
             relay,
@@ -852,25 +852,30 @@ impl Relayed {
         else {
             panic!("{route:?}");
         };
-        let mut left = STEP.as_millis() / RECHECK_EVERY.as_millis();
-        loop {
-            let joined = join_relay(JoinRelay {
-                address: address.clone(),
-                relay: *relay,
-                identity: Arc::clone(identity),
-                token: Some(ticket.clone()),
-                domains: vec!["core/management".to_owned()],
-                registry: HandlerRegistry::new(),
-                on_token_refused: None,
-                direct: None,
-            })
-            .await;
-            left -= 1;
-            if joined.is_ok() == expected || left == 0 {
-                return joined.is_ok();
+        let mut last = String::new();
+        let answered = tokio::time::timeout(STEP, async {
+            loop {
+                let joined = join_relay(JoinRelay {
+                    address: address.clone(),
+                    relay: *relay,
+                    identity: Arc::clone(identity),
+                    token: Some(ticket.clone()),
+                    domains: vec!["core/management".to_owned()],
+                    registry: HandlerRegistry::new(),
+                    on_token_refused: None,
+                    direct: None,
+                })
+                .await;
+                match joined {
+                    Ok(_) if !revoked => return,
+                    Err(why) if revoked && why.to_string().contains("revoked") => return,
+                    Ok(_) => "it was admitted".clone_into(&mut last),
+                    Err(why) => last = why.to_string(),
+                }
+                tokio::time::sleep(RECHECK_EVERY).await;
             }
-            tokio::time::sleep(RECHECK_EVERY).await;
-        }
+        });
+        assert!(answered.await.is_ok(), "{last}");
     }
 
     async fn told(&mut self) -> RefusedToken {
@@ -995,19 +1000,21 @@ async fn a_relay_that_is_told_refuses_every_ticket_a_withdrawn_invitation_gave()
     let unused = relayed.inviter.invite(PEER).await;
 
     for route in first.iter().chain(&second) {
-        assert!(relayed.admits(&guest.device, route, true).await);
+        relayed.answers(&guest.device, route, false).await;
     }
     for invitation in [&used, &unused] {
         let entries = book.withdraw(&invitation.secret.id()).await;
         relayed.tell(&entries.expect("withdrawn")).await;
     }
     for route in first.iter().chain(&second) {
-        assert!(!relayed.admits(&guest.device, route, false).await);
+        relayed.answers(&guest.device, route, true).await;
     }
     // Whoever has the secret gets no further than the relay either.
     match Clean::new().join(&unused).await {
-        Err(JoinError::Unreachable(routes)) => assert!(routes[0].1.contains("revoked")),
+        Err(JoinError::Unreachable(routes)) => {
+            assert!(routes[0].1.contains("revoked"), "{routes:?}");
+        }
         other => panic!("not refused by the relay: {other:?}"),
     }
-    assert!(relayed.admits(&other.device, &others[0], true).await);
+    relayed.answers(&other.device, &others[0], false).await;
 }
