@@ -63,7 +63,7 @@ A receiver accepts a statement when all of these hold, and otherwise it changes 
 4. The receiver holds every record it names, and the `last-entry` of every admin that its chain removes. A receiver that lacks some asks for them, and may be offered the statement again. A statement that names records which do not exist therefore changes nothing.
 5. It covers its `term` and every record that a statement accepted before it named. A receiver stores what it accepted, so that a restart does not let an older one in.
 
-A device has a **current** statement while the last to expire of those it accepted has not expired. Without one it MUST take no new work on the strength of the group, renew no lease, and send no work, data, key or key share to a peer it knows through the group. The same rule binds both sides. When its statement has expired for as long as the grace it gives running jobs, it stops those of the group. What rests on several groups needs a current statement of each.
+A device has a **current** statement while the last to expire of those it accepted has not expired. Without one it MUST take no new work on the strength of the group, renew no lease, and send no work, data, key or key share to a peer it knows through the group. The group's own records are not such data. The same rule binds both sides. When its statement has expired for as long as the grace it gives running jobs, it stops those of the group. What rests on several groups needs a current statement of each.
 
 A current statement says nothing of what a member may do, which is the owner's own rule. A grant that an owner made outside any group does not depend on one.
 
@@ -122,7 +122,7 @@ group-exchange-ok = {
   * tstr => any,
 }
 group-held = (
-  held: [* group-record-hash],      ; the records held that no other held one follows
+  held: [* group-record-hash],      ; which records the sender holds, below
   held-signed: [* bstr .size 32],   ; the SHA-256 of each encoded group-signer-record held, signatures included
   records: [* bstr],                ; each a group-record
   signer-records: [* bstr],         ; each a group-signer-record
@@ -138,13 +138,13 @@ group-state = {
 group-state-ok = { result: "ok", statement: bstr, * tstr => any }
 ```
 
-**Exchange.** Each message says what its sender holds and carries what the other is then known to lack. `held` stands for every record that `previous` links lead back to, and names the last entries of voided branches too. A device sends the records in an order in which each follows the one it needs, and the entries of an admin before the next record of the admin chain, so that a removal made again arrives before the record that voids the first. It sends signer records once the other lacks no record. A message SHOULD hold no more than 327680 bytes of records, and what is left over goes in the next.
+**Exchange.** Each message says what its sender holds and carries what the other is then known to lack. `held` stands for every record that `previous` links lead back to from those it names. It names every record held that no other held one follows, the last entries of voided branches too, and SHOULD name some before each, such as those 1, 3, 7 and 15 back and so on, so that a device which lacks the last still finds how far it has the rest. The device that asks SHOULD also name what the other sent it in this exchange. `held` and `held-signed` are in strictly ascending order of their bytes. A device sends the records in an order in which each follows the one it needs, and the entries of an admin before the next record of the admin chain, so that a removal made again arrives before the record that voids the first. It sends signer records once the other lacks no record. A message SHOULD hold no more than 327680 bytes of records, and what is left over goes in the next.
 
-The device that asks sends no records at first, and goes on until neither side has anything the other lacks. A receiver takes what holds and passes over the rest, before it answers.
+The device that asks sends no records at first, and goes on until neither side has anything the other lacks and an answer brings no record that did not come before. A receiver takes what holds and passes over the rest, before it answers.
 
 A device that takes something new exchanges at once with every device it is connected to. A removal therefore reaches every device that is connected to it through others.
 
-**Who is shown what.** A device MUST show the records only to a device that is, or whose certificate names, a member, an admin or a freshness signer of the group by the records it holds, after it has taken those in the message. To any other it answers with nothing held, and MAY show its own certificate. Someone newly admitted then sends the records that admit them. A device that does not keep the group refuses with `unknown_group`.
+**Who is shown what.** Passing on records and what signers sign takes no current statement, for a device gets one this way. It is the one exception to the rule under Statements that nothing is sent without. A device MUST show the records only to a device that is, or whose certificate names, a member, an admin or a freshness signer of the group by the records it holds, after it has taken those in the message. To any other it answers with nothing held, and MAY show its own certificate. Someone newly admitted then sends the records that admit them. A device that does not keep the group refuses with `unknown_group`.
 
 **Signers.** A signer that learns of a removal acknowledges it, and one that learns of a change of the signers stops for it, before it answers. `group-state` asks a signer to sign the statement it carries. The answer is the same statement with that signer's signature, or a refusal with `not_signed`. Whoever gathers signatures MUST check each before it counts it.
 

@@ -18,7 +18,9 @@ use wire_mesh_wire::value::{CanonicalMap, CborValue};
 
 use crate::freshness::{Freshness, FreshnessError, SignerRefusal};
 use crate::group::{Accepted, Group};
-use crate::record::{bytes, hashes, Fields, GroupId, RecordError, RecordHash, MAX_RECORD_BYTES};
+use crate::record::{
+    bytes, hashes, Fields, GroupId, Record, RecordError, RecordHash, MAX_RECORD_BYTES,
+};
 use crate::signer::{Signer, SignerError};
 use crate::signer_record::{SignerClaims, SignerRecord};
 use crate::store::{GroupStore, StoreError};
@@ -111,12 +113,30 @@ fn copy_hash(encoded: &[u8]) -> CopyHash {
     Sha256::digest(encoded).into()
 }
 
-/// What a device holds, in few enough bytes to say in every message.
+/// What a device holds, in few enough bytes to say in every message. The peer finds in it the records that both have.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Held {
-    /// The records that none held follows.
+    /// Some of the records held, which stand for all before them.
     records: BTreeSet<RecordHash>,
     signer_records: BTreeSet<CopyHash>,
+}
+
+/// What crossed so far in one exchange.
+#[derive(Debug, Default)]
+struct Progress {
+    sent: BTreeSet<CopyHash>,
+    /// The records the peer sent, which it therefore has.
+    received: BTreeSet<RecordHash>,
+}
+
+impl Progress {
+    /// Notes what the peer sent, and returns whether any of it came for the first time. It can be held already and still tell the peer where to go on from.
+    fn receive(&mut self, records: &[Vec<u8>]) -> bool {
+        let before = self.received.len();
+        let read = records.iter().filter_map(|one| Record::decode(one).ok());
+        self.received.extend(read.map(|record| record.hash()));
+        self.received.len() > before
+    }
 }
 
 /// One side of an exchange, in the request and in the answer alike.
@@ -332,8 +352,8 @@ impl Exchange {
         Ok(gained)
     }
 
-    /// What this device holds, and what of that a peer that holds `theirs` lacks. Nothing that is in `sent` already.
-    async fn message(&self, theirs: Option<&Held>, sent: &BTreeSet<CopyHash>) -> Message {
+    /// What this device holds, and what of that a peer that holds `theirs` lacks, except what was sent already.
+    async fn message(&self, theirs: Option<&Held>, progress: &Progress) -> Message {
         let (group, _) = self.freshness.view().await;
         let vouched: Vec<(CopyHash, Vec<u8>)> = self
             .freshness
@@ -345,7 +365,7 @@ impl Exchange {
             .collect();
         let mut message = Message {
             held: Held {
-                records: group.ends(),
+                records: &group.landmarks() | &progress.received,
                 signer_records: vouched.iter().map(|(hash, _)| *hash).collect(),
             },
             certificate: self.certificate.lock().await.clone(),
@@ -354,13 +374,15 @@ impl Exchange {
         let Some(theirs) = theirs else {
             return message;
         };
-        let (records, all) = lacking(&group, &theirs.records, sent);
+        let (records, all) = lacking(&group, &theirs.records, &progress.sent);
         message.records = records;
         // They name records, so they come when the peer has those.
         if all {
             message.signer_records = vouched
                 .into_iter()
-                .filter(|(hash, _)| !theirs.signer_records.contains(hash) && !sent.contains(hash))
+                .filter(|(hash, _)| {
+                    !theirs.signer_records.contains(hash) && !progress.sent.contains(hash)
+                })
                 .map(|(_, encoded)| encoded)
                 .collect();
         }
@@ -400,21 +422,26 @@ impl Exchange {
     ///
     /// [`ExchangeError`].
     pub async fn exchange(&self, peer: DeviceId, via: &Via<'_>) -> Result<(), ExchangeError> {
-        let mut sent = BTreeSet::new();
-        let mut message = self.message(None, &sent).await;
+        let mut progress = Progress::default();
+        let mut message = self.message(None, &progress).await;
         loop {
             let ok = self.ask(via, &Ask::Exchange(message)).await?;
             let answer = fields(&ok.extra)
                 .and_then(|mut fields| Message::read(&mut fields))
                 .map_err(|error| ExchangeError::BadAnswer(error.to_string()))?;
             let gained = self.take(&answer).await?;
+            let further = progress.receive(&answer.records);
             let shown = self.may_show(peer, answer.certificate.as_ref()).await;
-            message = self.message(shown.then_some(&answer.held), &sent).await;
-            if !gained && message.records.is_empty() && message.signer_records.is_empty() {
+            message = self.message(shown.then_some(&answer.held), &progress).await;
+            if !gained
+                && !further
+                && message.records.is_empty()
+                && message.signer_records.is_empty()
+            {
                 return Ok(());
             }
             // Each is sent once, so a peer that never takes one does not keep this going.
-            sent.extend(
+            progress.sent.extend(
                 message
                     .records
                     .iter()
@@ -497,7 +524,8 @@ impl Exchange {
                 self.take(message).await?;
                 let certificate = message.certificate.as_ref();
                 let answer = if self.may_show(device, certificate).await {
-                    self.message(Some(&message.held), &BTreeSet::new()).await
+                    self.message(Some(&message.held), &Progress::default())
+                        .await
                 } else {
                     // It learns whose device this is, to bring what shows that it may see more.
                     Message {
@@ -620,8 +648,63 @@ impl ManageRequestHandler for ExchangeHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wire_mesh_core::domain::bytes_from_hex;
+    use crate::{Admin, AdminClaims, Terms};
+    use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity, SystemClock};
+    use wire_mesh_core::domain::{bytes_from_hex, RevocationView};
+    use wire_mesh_core::ports::Identity;
     use wire_mesh_wire::{decode_frame, Frame};
+
+    async fn keeping(key: &Arc<NodeIdentity>, founding: &Record) -> Exchange {
+        let verifier: Arc<dyn Identity> = Arc::clone(key) as _;
+        let store = GroupStore::found(
+            Arc::new(MemoryStorage::new()),
+            verifier,
+            founding.group(),
+            founding.clone(),
+        )
+        .await
+        .expect("store");
+        let freshness = Freshness::open(Arc::new(store), Arc::new(SystemClock))
+            .await
+            .expect("open");
+        Exchange::new(Arc::new(freshness), Arc::new(RevocationView::new()), None)
+    }
+
+    #[tokio::test]
+    async fn a_device_is_not_sent_what_both_have() {
+        let key = Arc::new(NodeIdentity::generate_ed25519());
+        let terms = Terms::new([key.identity_key().clone()], 1, [*key.device_id()]);
+        let founding = Record::sign(&*key, AdminClaims::founding([5; 16], terms).into())
+            .await
+            .expect("sign");
+        let (ahead, behind) = (
+            keeping(&key, &founding).await,
+            keeping(&key, &founding).await,
+        );
+        let admin = Admin::new(Arc::clone(&key) as _, Arc::clone(ahead.store()));
+        let mut log = Vec::new();
+        for n in 0..20 {
+            let entry = admin.admit(DeviceId([n; 32])).await.expect("admit");
+            log.push(entry.encode());
+        }
+        let shared = 16;
+        behind
+            .store()
+            .accept_all(&log[..shared])
+            .await
+            .expect("taken");
+        let start = Progress::default();
+        let (theirs, own) = (
+            behind.message(None, &start).await.held,
+            ahead.message(None, &start).await.held,
+        );
+        // One that lacks the last is sent those and nothing else.
+        let message = ahead.message(Some(&theirs), &start).await;
+        assert_eq!(message.records, log[shared..]);
+        // One that is ahead by four names the third and the seventh back, so it gets four it has and not the log.
+        let message = behind.message(Some(&own), &start).await;
+        assert_eq!(message.records, log[13..shared]);
+    }
 
     #[test]
     fn the_commands_are_the_ones_the_vectors_hold() {

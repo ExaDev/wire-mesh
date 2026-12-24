@@ -804,6 +804,56 @@ async fn acknowledging_a_later_entry_completes_the_ones_it_follows() {
     assert_eq!(pool.host.completion(&removal).await, Completion::Complete);
 }
 
+#[tokio::test]
+async fn an_acknowledgement_that_a_later_one_covers_still_counts_whichever_comes_first() {
+    let pool = pool(4).await;
+    let earlier = pool.entry(0, None, id(&key()), Action::Remove).await;
+    let later = pool.entry(0, Some(&earlier), id(&key()), admit()).await;
+    pool.tell_all(&[&earlier, &later]).await;
+    let word = |signers: &[usize], record: &Record| {
+        let signers: Vec<_> = signers.iter().map(|at| &pool.signers[*at]).collect();
+        let claims = AcknowledgementClaims {
+            group: pool.founding.group(),
+            term: pool.founding.hash(),
+            record: record.hash(),
+        };
+        async move { vouched(&signers, claims).await }
+    };
+    // Two signers go as far as the first, a third as far as the second, and one of the two says both.
+    let words = [
+        word(&[0, 1], &earlier).await,
+        word(&[2], &later).await,
+        word(&[0], &later).await,
+    ];
+    for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+        let host = pool.desk(&key()).await;
+        host.told(&[&earlier, &later]).await;
+        for at in order {
+            host.shown(&words[at]).await.expect("taken");
+        }
+        let acknowledged = |by: &[usize]| Completion::Incomplete {
+            acknowledged: by.iter().map(|at| id(&pool.signers[*at])).collect(),
+            needed: 3,
+        };
+        assert_eq!(host.completion(&earlier).await, Completion::Complete);
+        assert_eq!(host.completion(&later).await, acknowledged(&[0, 2]));
+        // One that a kept word covers is not kept beside it.
+        let again = word(&[2], &earlier).await;
+        assert_eq!(host.shown(&again).await, Ok(Accepted::Known));
+        let host = host.restarted(&pool.founding).await;
+        assert_eq!(host.completion(&earlier).await, Completion::Complete);
+        assert_eq!(host.completion(&later).await, acknowledged(&[0, 2]));
+        // Once the second signer has said as much, the word on the first goes, and nothing else changes.
+        host.shown(&word(&[1], &later).await).await.expect("taken");
+        assert_eq!(host.completion(&earlier).await, Completion::Complete);
+        let kept = host.storage.keys("groups/").await.expect("keys");
+        let kept = kept.iter().filter(|key| key.contains("/vouched/"));
+        assert_eq!(kept.count(), 1);
+        let host = host.restarted(&pool.founding).await;
+        assert_eq!(host.completion(&earlier).await, Completion::Complete);
+    }
+}
+
 /// Four signers, four others to replace them, the change, and a removal that three of the first acknowledged.
 struct Change {
     pool: Pool,
