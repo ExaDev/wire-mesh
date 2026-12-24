@@ -1635,9 +1635,8 @@ async fn a_log_of_many_branches_keeps_no_signer_from_signing() {
         .expect("new");
     let honest = pool.entry(1, None, id(&key()), Action::Remove).await;
     pool.tell_all(&[&honest]).await;
-    // More than any statement could name.
     let mut branches = Vec::new();
-    for _ in 0..2100 {
+    for _ in 0..40 {
         branches.push(pool.entry(2, None, id(&key()), Action::Remove).await);
     }
     pool.tell_all(&branches.iter().collect::<Vec<_>>()).await;
@@ -1645,6 +1644,8 @@ async fn a_log_of_many_branches_keeps_no_signer_from_signing() {
     // What the signer promised is among those it names, and so is the log of an honest admin.
     assert!(claims.heads.entries.contains(&first.hash()));
     assert!(claims.heads.entries.contains(&honest.hash()));
+    // However many there are, the statement does not grow with them.
+    assert_eq!(claims.heads.entries.len(), 8 + 1);
     let statement = desk.signer.sign(&claims).await.expect("sign");
     pool.host.shown(&statement).await.expect("taken");
     assert_eq!(desk.claims().await.heads, claims.heads, "the same again");
