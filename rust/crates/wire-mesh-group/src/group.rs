@@ -897,8 +897,19 @@ impl Group {
         records
     }
 
-    /// The records that no other held one follows, void ones among them. They stand for all that are held.
-    pub(crate) fn ends(&self) -> BTreeSet<RecordHash> {
+    /// The record that `hash`, which is held, names as the one before it.
+    #[cfg(feature = "invitations")]
+    fn previous(&self, hash: &RecordHash) -> Option<RecordHash> {
+        match self.chain.get(hash).map(|link| &link.claims.place) {
+            Some(Place::Following { previous, .. }) => Some(*previous),
+            Some(Place::Founding { .. }) => None,
+            None => self.entries.get(hash)?.claims.previous,
+        }
+    }
+
+    /// Names that tell another device what is held: the records that no other held one follows, void ones among them, and some before each, ever further apart. A device that lacks the last ones finds the latest it shares among the others, or one at most as far again before it.
+    #[cfg(feature = "invitations")]
+    pub(crate) fn landmarks(&self) -> BTreeSet<RecordHash> {
         let followed: BTreeSet<RecordHash> = self
             .entries
             .values()
@@ -909,21 +920,34 @@ impl Group {
             .keys()
             .filter(|hash| !self.next.contains_key(hash));
         let entries = self.entries.keys().filter(|hash| !followed.contains(hash));
-        chain.chain(entries).copied().collect()
+        let mut landmarks = BTreeSet::new();
+        for last in chain.chain(entries) {
+            let (mut at, mut apart) = (Some(*last), 1);
+            while let Some(hash) = at {
+                landmarks.insert(hash);
+                for _ in 0..apart {
+                    at = at.and_then(|hash| self.previous(&hash));
+                }
+                apart *= 2;
+            }
+        }
+        landmarks
     }
 
-    /// Those of `ends` that are held, and every record they follow.
-    pub(crate) fn before(&self, ends: &BTreeSet<RecordHash>) -> BTreeSet<RecordHash> {
-        ends.iter()
-            .flat_map(|hash| {
-                if self.chain.contains_key(hash) {
-                    self.line_to(*hash)
-                } else if self.entries.contains_key(hash) {
-                    self.chain_to(*hash)
+    /// Those of `named` that are held, and every record they follow.
+    #[cfg(feature = "invitations")]
+    pub(crate) fn before(&self, named: &BTreeSet<RecordHash>) -> BTreeSet<RecordHash> {
+        let mut before = BTreeSet::new();
+        for hash in named {
+            let mut at = self.record(hash).map(|_| *hash);
+            while let Some(hash) = at {
+                at = if before.insert(hash) {
+                    self.previous(&hash)
                 } else {
-                    BTreeSet::new()
-                }
-            })
-            .collect()
+                    None
+                };
+            }
+        }
+        before
     }
 }

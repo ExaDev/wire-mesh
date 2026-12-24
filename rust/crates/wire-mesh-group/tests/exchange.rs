@@ -265,6 +265,16 @@ fn direct(session: &Session) -> Via<'_> {
     }
 }
 
+/// So many removals that an entry which names them is nearly as long as a record can be.
+fn many() -> BTreeSet<RecordHash> {
+    let hashes = (0..1900u16).map(|n| {
+        let mut hash = [0; 32];
+        hash[..2].copy_from_slice(&n.to_be_bytes());
+        RecordHash(hash)
+    });
+    hashes.collect()
+}
+
 /// An entry of `admin`'s log that admits `member`, after `previous`.
 async fn admission(
     admin: &Key,
@@ -498,18 +508,10 @@ async fn records_that_do_not_fit_one_message_cross_in_several() {
     let founding = founded(&admins, &signers).await;
     let from = named(&admins[0], &founding).await;
     let to = named(&admins[1], &founding).await;
-    // Each of these is nearly as long as a record can be.
-    let seen: BTreeSet<_> = (0..1900u16)
-        .map(|n| {
-            let mut hash = [0; 32];
-            hash[..2].copy_from_slice(&n.to_be_bytes());
-            RecordHash(hash)
-        })
-        .collect();
     let mut previous: Option<Record> = None;
     let mut size = 0;
     for _ in 0..10 {
-        let entry = admission(&admins[0], &founding, previous.as_ref(), seen.clone()).await;
+        let entry = admission(&admins[0], &founding, previous.as_ref(), many()).await;
         size += entry.encode().len();
         from.told(&entry).await;
         previous = Some(entry);
@@ -521,6 +523,36 @@ async fn records_that_do_not_fit_one_message_cross_in_several() {
     let third = named(&admins[2], &founding).await;
     from.exchange(&third).await.expect("exchange");
     assert_eq!(third.records().await, from.records().await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admission_is_found_behind_more_shared_records_than_a_message_holds() {
+    let (mut admins, signers, member) = (keys(3), keys(1), key());
+    // A log is sent after those of the admins with lower ids.
+    admins.sort_by_key(id);
+    let founding = founded(&admins, &signers).await;
+    let ahead = named(&admins[0], &founding).await;
+    let joining = device_of(&member, &founding).await;
+    let mut log: Vec<Record> = Vec::new();
+    for _ in 0..16 {
+        let entry = admission(&admins[0], &founding, log.last(), many()).await;
+        ahead.told(&entry).await;
+        log.push(entry);
+    }
+    // It is 8 back, and the one asking names those 7 and 15 back.
+    for entry in &log[..8] {
+        joining.told(entry).await;
+    }
+    for admin in &admins[1..] {
+        let desk = named(admin, &founding).await;
+        joining
+            .told(&desk.admin.admit(id(&member)).await.expect("admit"))
+            .await;
+    }
+    assert!(!ahead.store.group().await.is_member(&id(&member)));
+    ahead.exchange(&joining).await.expect("exchange");
+    assert!(ahead.store.group().await.is_member(&id(&member)));
+    assert_eq!(joining.records().await, ahead.records().await);
 }
 
 #[tokio::test(flavor = "multi_thread")]

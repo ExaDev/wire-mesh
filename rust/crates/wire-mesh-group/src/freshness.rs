@@ -591,12 +591,15 @@ impl Freshness {
                 .into());
             }
         }
+        if says_less(group, &record, &state.vouched) {
+            return Ok(Accepted::Known);
+        }
         let held = state.vouched.get(&hash);
         let before = held.map_or(0, SignerRecord::signature_count);
         if let Some(held) = held {
             record.merge(held);
         }
-        if record.signature_count() == before || says_less(group, &record, &state.vouched) {
+        if record.signature_count() == before {
             return Ok(Accepted::Known);
         }
         let covered: Vec<RecordHash> = state
@@ -649,6 +652,7 @@ impl Freshness {
     }
 
     /// All that is kept, for another device to take in this order. The statement comes last, because it can need stops.
+    #[cfg(feature = "invitations")]
     pub(crate) async fn signer_records(&self) -> Vec<SignerRecord> {
         let state = self.state.lock().await;
         let stated = state.stated.as_ref().map(|stated| &stated.statement);
