@@ -152,9 +152,10 @@ The relay's address must be reachable from every member's network, so a relay be
 - `InvitationBook::invite` makes the text: who you are, where your device is, a secret that works once until it expires, and a ticket for each relay your device holds a grant for. The grant must permit two delegations, as `wire-mesh-relay grant` gives.
 - `join` redeems it on the other device, by the first route that works. Your device issues a grant to the other member, or a certificate when the device is one of your own.
 - `renew` gets the same again with later expiries. A device certificate lasts a day by default.
-- `InvitationBook::withdraw` ends an invitation and what it gave, and `revoke_device` ends a device's certificate and every later one.
+- `InvitationBook::withdraw` ends an invitation and what it gave, and `revoke_device` ends a device's certificate and every later one. Both end the relay tickets given with them, and return the revocations for you to pass on.
+- `BookOptions::removals` tells the book who was removed from a group, so that an invitation into it gives them nothing more. `KeptGroups` of `wire-mesh-group` answers from the groups you keep. An application without groups gives `NoGroups`.
 
-The book answers through an `InvitationHandler` on sessions your application accepts, so the crate opens no port of its own. It reports each redemption and each refusal to its `log`, and a relay reports a refused ticket to `JoinRelay::on_token_refused`, so an owner sees every attempt. A revocation takes effect where it is known: telling other peers of one is the application's to do.
+The book answers through an `InvitationHandler` on sessions your application accepts, so the crate opens no port of its own. It reports each redemption and each refusal to its `log`, and a relay reports a refused ticket to `JoinRelay::on_token_refused`, so an owner sees every attempt. A revocation takes effect where it is known: telling other peers of one is the application's to do. A relay admits a ticket until its owner knows of the revocation or the ticket ends.
 
 ## Reaching a service on a peer
 
@@ -198,7 +199,7 @@ Keep a signer's key and store on one device as well, and never put back an old c
 - `mint_introduction` vouches for a member. `Passed` is what one host sends another about a peer, over any channel: the peer's own certificate and advert, and the introduction.
 - `Records::take` keeps what proves itself. `Records::peers` says whom the host may deal with now, and with what rights.
 
-The rules and the records are the application's to keep. A peer that rests on a group needs the host's records of that group to be current, which `Peer::introduced_by` shows.
+The rules and the records are the application's to keep. Both take the `Freshness` of each group you marked, and a group whose records are not known to be current introduces nobody.
 
 ## The hosted hub
 

@@ -22,7 +22,7 @@ Any channel may carry it. A receiver MUST refuse one longer than 32768 bytes or 
 
 ## What a host keeps
 
-Anyone can make records that prove themselves, so a host MUST bound what it keeps, and MUST NOT let records that count for nothing keep out ones that do. This implementation keeps at most 1024 devices and 1024 introductions, 4 devices of one member and 128 introductions by one, so what one introducer vouches for itself takes at most half the room. When a new record finds none, it drops the expired and revoked ones and then those about members its rules do not reach. An introducer whose depth a host raises can take more, through those it reaches.
+Anyone can make records that prove themselves, so a host MUST bound what it keeps, and MUST NOT let records that count for nothing keep out ones that do. This implementation keeps at most 1024 devices and 1024 introductions, 4 devices of one member and 128 introductions by one, so what one introducer vouches for itself takes at most half the room. When a new record finds none, it drops the expired and revoked ones and then those that count for nothing under its rules: devices of members they do not reach, and introductions by a member who is neither a marked introducer nor reached with a hop to spare. What it holds proved itself when it was taken, so making room checks no signature again, except of a record that someone other than its issuer claims to have revoked. An introducer whose depth a host raises can take more, through those it reaches.
 
 ## What a host allows
 
@@ -36,4 +36,4 @@ These are each host's own rules, and nothing a peer sends changes them. They MUS
 - A block of a member or a device wins over every record and every other rule. What is blocked is not taken again, and a blocked member introduces nobody.
 - Each direction is accepted separately: that one host takes a peer from an introducer says nothing about whether that peer takes the host.
 
-A host reached through a group needs the group's records to be current before it relies on them, which [`freshness.md`](freshness.md) decides.
+A group introduces nobody while the host does not know its records to be current, which [`freshness.md`](freshness.md) decides. What the host holds about its members stays meanwhile.
