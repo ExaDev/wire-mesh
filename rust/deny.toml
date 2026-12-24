@@ -330,6 +330,7 @@ allow = [
     { crate = "wire-mesh-domains", reason = "workspace crate" },
     { crate = "wire-mesh-forward", reason = "workspace crate" },
     { crate = "wire-mesh-http", reason = "workspace crate" },
+    { crate = "wire-mesh-group", reason = "workspace crate" },
     { crate = "wire-mesh-hub-deploy", reason = "workspace crate" },
     { crate = "wire-mesh-hub-worker", reason = "workspace crate" },
     { crate = "wire-mesh-invite", reason = "workspace crate" },

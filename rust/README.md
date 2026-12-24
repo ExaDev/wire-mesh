@@ -45,6 +45,8 @@ crates/
                                and callers its owner allows (see Reaching a service on a peer).
   wire-mesh-http/              HTTP requests signed with a device's key, for services that speak HTTP outside
                                a mesh session (conformance/spec/signed-http.md).
+  wire-mesh-group/             Groups with no coordinator: an admin chain that M of N admins sign, one log of
+                               admissions and removals per admin, and who is a member by them (see Groups).
   wire-mesh-hub-worker/        The hosted relay hub as a Cloudflare Worker: RelayHub and HubMailbox over
                                the hibernating WebSockets and storage of one Durable Object.
   wire-mesh-hub-deploy/        The hub-deploy binary: rolls a hub version out in stages and checks a
@@ -74,7 +76,7 @@ The root `justfile` already dispatches the workspace checks (`just build`, `just
 
 ## Checking across machines
 
-`cross-host` runs identity, tokens and delegation, revocation, gossip, data sync, the hub mailbox, the relay, the secure channel, bulk transfer, streams, the kernel transport and threshold signing between separate processes, each with the cases it must refuse. CI runs it on one machine, which cannot show what a network does. To run it across machines, start a hub and two nodes, each on an address the others can reach, then the check:
+`cross-host` runs identity, tokens and delegation, revocation, gossip, data sync, the hub mailbox, the relay, the secure channel, bulk transfer, streams, the kernel transport, threshold signing and group records between separate processes, each with the cases it must refuse. CI runs it on one machine, which cannot show what a network does. To run it across machines, start a hub and two nodes, each on an address the others can reach, then the check:
 
 ```
 cross-host hub 192.0.2.1:7000
@@ -160,6 +162,18 @@ The book answers through an `InvitationHandler` on sessions your application acc
 - The other peer binds a `LocalForward` to an address on its own machine, or opens one forward at a time with `open_forward` and `carry`.
 
 Each connection has its own flow control, so one that is read slowly holds up no other. Through a relay the bytes are sealed between the two peers. When either end of a connection breaks, the other is closed, so a server learns that its client has gone.
+
+## Groups
+
+`wire-mesh-group` lets several people share a group that none of them runs. [`groups.md`](../conformance/spec/groups.md) has the rules.
+
+- `Record::sign` with `AdminClaims::founding` founds a group. The admins each sign the same claims, `Record::merge` gathers the signatures, and the record's hash is the group's id.
+- `GroupStore` keeps the records. `accept` takes one from anyone who passes it on, and `group().await.members()` says who is a member.
+- `Admin` signs for one admin. `admit` and `remove` add to that admin's log, and `sign` signs a change that `Group::propose` made, once for each number.
+- `Group::effect_of` shows whose membership a change would end or bring back, before anyone signs it.
+- `read_membership_request` reads the grant from a redeemed invitation whose group was the group's id. The invitee is a member once enough admins admit them.
+
+Watch `Group::conflict` and `Group::forks`: a conflict ends the group, and a fork means that an admin's key is in other hands. Keep an admin's key and store on one device, and never put back an old copy of the store. `accept` stores what it is given; sending records to other hosts is the application's to do, for which `Group::records` lists them in an order any host can take them.
 
 ## The hosted hub
 

@@ -1,0 +1,31 @@
+[package]
+name = "wire-mesh-group"
+description = "Groups with no coordinator: an admin chain that M of N admins sign, and one log of admissions and removals per admin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+
+[features]
+default = ["invitations"]
+# Reads the grant of a redeemed invitation as a request to join. A program that only evaluates records goes without it and the transports it brings.
+invitations = ["dep:wire-mesh-invite"]
+
+[dependencies]
+wire-mesh-wire = { path = "../wire-mesh-wire" }
+wire-mesh-core = { path = "../wire-mesh-core", default-features = false }
+wire-mesh-invite = { path = "../wire-mesh-invite", optional = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+wire-mesh-relay = { path = "../wire-mesh-relay" }
+
+[[test]]
+name = "invitations"
+required-features = ["invitations"]
+
+[lints]
+workspace = true

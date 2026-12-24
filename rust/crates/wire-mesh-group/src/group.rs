@@ -1,0 +1,664 @@
+//! The records a host holds of one group, and what follows from them.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use wire_mesh_core::ports::Identity;
+use wire_mesh_wire::identity::{DeviceId, IdentityKey};
+
+use crate::record::{
+    signing_input, Action, AdminClaims, Claims, EntryClaims, GroupId, Place, Record, RecordHash,
+    Terms,
+};
+
+/// Why a host does not take a record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// It belongs to another group.
+    OtherGroup,
+    /// It follows this record, which is not held. Once it is, the record can be offered again.
+    Missing(RecordHash),
+    /// Fewer admins signed it than it takes. It may become a record once more have.
+    TooFewSignatures {
+        /// How many admins' signatures verified.
+        valid: usize,
+        /// How many it takes.
+        needed: usize,
+    },
+    /// No admin of the group that any held record names has this key. The admin chain may not be held in full.
+    NotAnAdmin(DeviceId),
+    /// The admin whose entry it claims to be did not sign it.
+    BadSignature,
+    /// It contradicts the record it follows.
+    Invalid(String),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::OtherGroup => f.write_str("the record belongs to another group"),
+            Refusal::Missing(hash) => write!(f, "the record follows {hash}, which is not held"),
+            Refusal::TooFewSignatures { valid, needed } => {
+                write!(f, "{valid} admins signed the record and it takes {needed}")
+            }
+            Refusal::NotAnAdmin(id) => write!(
+                f,
+                "{} is no admin of the group",
+                wire_mesh_core::domain::device_id_to_hex(id)
+            ),
+            Refusal::BadSignature => f.write_str("the entry's signature does not verify"),
+            Refusal::Invalid(why) => write!(f, "the record cannot follow the one before it: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// What became of a record that was taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accepted {
+    /// It was not held before.
+    New,
+    /// It was held, and now carries signatures it lacked.
+    MoreSignatures,
+    /// It was held as it is.
+    Known,
+}
+
+/// Two or more records of the admin chain that follow the same one, each with the signatures it takes. The group has to be founded again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    /// The number they share.
+    pub number: u64,
+    /// The records.
+    pub records: BTreeSet<RecordHash>,
+    /// The admins who signed more than one of them, which no honest admin does.
+    pub double_signers: BTreeSet<DeviceId>,
+}
+
+/// An admin's log with two entries at one number: the admin cheated, or another holds the key. Every entry still counts until the other admins remove this one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fork {
+    /// Whose log it is.
+    pub admin: DeviceId,
+    /// The first number with more than one entry.
+    pub number: u64,
+    /// The entries at that number.
+    pub entries: BTreeSet<RecordHash>,
+}
+
+/// Whose membership a record would change.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MembershipChange {
+    /// Members who would not be any more. Before raising the member threshold, the admins admit these again.
+    pub lapsing: BTreeSet<DeviceId>,
+    /// Those who would be members and are not now, as when a removal is voided with the log it is in. The other admins first remove again whichever of these they want to keep out.
+    pub joining: BTreeSet<DeviceId>,
+}
+
+/// A record of the admin chain with what holds after it.
+#[derive(Debug, Clone)]
+struct Link {
+    record: Record,
+    claims: AdminClaims,
+    /// Every admin removed so far, with the last entry of their log that counts.
+    former: BTreeMap<DeviceId, Option<RecordHash>>,
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    record: Record,
+    claims: EntryClaims,
+}
+
+/// The records a host holds of one group.
+///
+/// What it answers is worked out from the records alone, so hosts that hold the same ones agree whatever order they came in. The one exception is [`Group::members`] after a [`Conflict`], which no record dates.
+#[derive(Debug, Clone)]
+pub struct Group {
+    id: GroupId,
+    chain: BTreeMap<RecordHash, Link>,
+    /// The records that follow each record.
+    next: BTreeMap<RecordHash, BTreeSet<RecordHash>>,
+    entries: BTreeMap<RecordHash, Entry>,
+    /// While there is a conflict: the members there were when it was found, without those since removed.
+    kept: Option<BTreeSet<DeviceId>>,
+}
+
+/// The signatures on `record` that one of `signers` made, and that verify.
+async fn valid_signatures(
+    verifier: &dyn Identity,
+    record: &Record,
+    signers: &BTreeMap<DeviceId, IdentityKey>,
+) -> BTreeMap<DeviceId, Vec<u8>> {
+    let input = signing_input(record.payload());
+    let mut valid = BTreeMap::new();
+    for (signer, signature) in record.signatures() {
+        let Some(key) = signers.get(signer) else {
+            continue;
+        };
+        // A key that cannot be used proves nothing, as a signature that does not verify.
+        if matches!(verifier.verify(key, &input, signature).await, Ok(true)) {
+            valid.insert(*signer, signature.clone());
+        }
+    }
+    valid
+}
+
+/// `record` with the signatures by `terms`' admins that verify, once there are enough of them.
+async fn agreed(
+    verifier: &dyn Identity,
+    mut record: Record,
+    terms: &Terms,
+) -> Result<Record, Refusal> {
+    let valid = valid_signatures(verifier, &record, &terms.admins).await;
+    if valid.len() < terms.admin_threshold {
+        return Err(Refusal::TooFewSignatures {
+            valid: valid.len(),
+            needed: terms.admin_threshold,
+        });
+    }
+    record.set_signatures(valid);
+    Ok(record)
+}
+
+/// What holds of former admins once `claims` follows `parent`.
+fn former_after(
+    parent: &Link,
+    claims: &AdminClaims,
+) -> Result<BTreeMap<DeviceId, Option<RecordHash>>, Refusal> {
+    let invalid = |why: &str| Err(Refusal::Invalid(why.to_owned()));
+    let Place::Following { number, .. } = claims.place else {
+        return invalid("it founds a group");
+    };
+    if number != parent.claims.number() + 1 {
+        return invalid("its number is not the next one");
+    }
+    let dropped: BTreeSet<&DeviceId> = parent
+        .claims
+        .terms
+        .admins
+        .keys()
+        .filter(|id| !claims.terms.admins.contains_key(id))
+        .collect();
+    if !dropped.into_iter().eq(claims.removed.keys()) {
+        return invalid("those it removes are not the admins it leaves out");
+    }
+    let mut former = parent.former.clone();
+    former.extend(claims.removed.iter().map(|(admin, last)| (*admin, *last)));
+    if claims.terms.admins.keys().any(|id| former.contains_key(id)) {
+        return invalid("a removed admin's key cannot be an admin again");
+    }
+    Ok(former)
+}
+
+impl Group {
+    /// The group that `founding` founds, whose id the caller has from someone they trust.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal`], as when `founding` is another group's or too few of its admins signed it.
+    pub async fn found(
+        verifier: &dyn Identity,
+        id: GroupId,
+        founding: Record,
+    ) -> Result<Self, Refusal> {
+        if founding.group() != id {
+            return Err(Refusal::OtherGroup);
+        }
+        let Claims::Admin(
+            claims @ AdminClaims {
+                place: Place::Founding { .. },
+                ..
+            },
+        ) = founding.claims().clone()
+        else {
+            return Err(Refusal::Invalid("it does not found a group".to_owned()));
+        };
+        if !claims.removed.is_empty() {
+            return Err(Refusal::Invalid(
+                "it removes admins of no record".to_owned(),
+            ));
+        }
+        let record = agreed(verifier, founding, &claims.terms).await?;
+        Ok(Group {
+            id,
+            chain: BTreeMap::from([(
+                record.hash(),
+                Link {
+                    record,
+                    claims,
+                    former: BTreeMap::new(),
+                },
+            )]),
+            next: BTreeMap::new(),
+            entries: BTreeMap::new(),
+            kept: None,
+        })
+    }
+
+    /// Takes `record` if it proves itself, whoever passed it on. `verifier` lends its signature check and nothing of its own.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal`], which leaves the group as it was.
+    pub async fn accept(
+        &mut self,
+        verifier: &dyn Identity,
+        record: Record,
+    ) -> Result<Accepted, Refusal> {
+        let before = self.members();
+        let accepted = self.insert(verifier, record).await?;
+        self.kept = self
+            .conflict()
+            .map(|_| &before & &self.members_after(self.current()));
+        Ok(accepted)
+    }
+
+    /// Puts back the members that a stored group in conflict had.
+    pub(crate) fn restore_kept(&mut self, kept: BTreeSet<DeviceId>) {
+        self.kept = Some(kept);
+    }
+
+    pub(crate) fn kept(&self) -> Option<&BTreeSet<DeviceId>> {
+        self.kept.as_ref()
+    }
+
+    /// Takes `record` without settling who is kept in a conflict.
+    pub(crate) async fn insert(
+        &mut self,
+        verifier: &dyn Identity,
+        record: Record,
+    ) -> Result<Accepted, Refusal> {
+        if record.group() != self.id {
+            return Err(Refusal::OtherGroup);
+        }
+        match record.claims().clone() {
+            Claims::Admin(claims) => self.insert_link(verifier, record, claims).await,
+            Claims::Entry(claims) => self.insert_entry(verifier, record, claims).await,
+        }
+    }
+
+    async fn insert_link(
+        &mut self,
+        verifier: &dyn Identity,
+        record: Record,
+        claims: AdminClaims,
+    ) -> Result<Accepted, Refusal> {
+        let hash = record.hash();
+        let Place::Following { previous, .. } = claims.place else {
+            // Its hash is the group's id, so it is the founding record already held.
+            return self.add_signatures(verifier, record, &claims.terms).await;
+        };
+        let Some(parent) = self.chain.get(&previous) else {
+            return Err(Refusal::Missing(previous));
+        };
+        let signers = parent.claims.terms.clone();
+        if self.chain.contains_key(&hash) {
+            return self.add_signatures(verifier, record, &signers).await;
+        }
+        let former = former_after(parent, &claims)?;
+        let record = agreed(verifier, record, &signers).await?;
+        self.next.entry(previous).or_default().insert(hash);
+        self.chain.insert(
+            hash,
+            Link {
+                record,
+                claims,
+                former,
+            },
+        );
+        Ok(Accepted::New)
+    }
+
+    /// Adds to a held record of the admin chain the signatures of `signed` it lacks, which can name more of those who signed two rivals.
+    async fn add_signatures(
+        &mut self,
+        verifier: &dyn Identity,
+        signed: Record,
+        signers: &Terms,
+    ) -> Result<Accepted, Refusal> {
+        let Some(link) = self.chain.get_mut(&signed.hash()) else {
+            unreachable!("the caller found it");
+        };
+        let mut signatures = link.record.signatures().clone();
+        let held = signatures.len();
+        let lacking: BTreeMap<DeviceId, IdentityKey> = signers
+            .admins
+            .iter()
+            .filter(|(id, _)| !signatures.contains_key(id))
+            .map(|(id, key)| (*id, key.clone()))
+            .collect();
+        signatures.extend(valid_signatures(verifier, &signed, &lacking).await);
+        if signatures.len() == held {
+            return Ok(Accepted::Known);
+        }
+        link.record.set_signatures(signatures);
+        Ok(Accepted::MoreSignatures)
+    }
+
+    async fn insert_entry(
+        &mut self,
+        verifier: &dyn Identity,
+        mut record: Record,
+        claims: EntryClaims,
+    ) -> Result<Accepted, Refusal> {
+        let hash = record.hash();
+        if self.entries.contains_key(&hash) {
+            return Ok(Accepted::Known);
+        }
+        let key = self
+            .chain
+            .values()
+            .find_map(|link| link.claims.terms.admins.get(&claims.admin))
+            .ok_or(Refusal::NotAnAdmin(claims.admin))?;
+        let signers = BTreeMap::from([(claims.admin, key.clone())]);
+        if let Some(previous) = claims.previous {
+            let previous = self
+                .entries
+                .get(&previous)
+                .ok_or(Refusal::Missing(previous))?;
+            if previous.claims.admin != claims.admin || previous.claims.number + 1 != claims.number
+            {
+                return Err(Refusal::Invalid(
+                    "it is not the next entry of its admin's log".to_owned(),
+                ));
+            }
+        }
+        let valid = valid_signatures(verifier, &record, &signers).await;
+        if valid.is_empty() {
+            return Err(Refusal::BadSignature);
+        }
+        record.set_signatures(valid);
+        self.entries.insert(hash, Entry { record, claims });
+        Ok(Accepted::New)
+    }
+
+    /// The group's id.
+    #[must_use]
+    pub fn id(&self) -> GroupId {
+        self.id
+    }
+
+    /// The last record of the admin chain that has no rival, and the rivals that follow it if any do.
+    fn position(&self) -> (&Link, Option<&BTreeSet<RecordHash>>) {
+        let mut hash = RecordHash(self.id.0);
+        loop {
+            let following = self.next.get(&hash);
+            match following.and_then(|records| records.first().map(|first| (records, first))) {
+                Some((records, first)) if records.len() == 1 => hash = *first,
+                Some((records, _)) => return (&self.chain[&hash], Some(records)),
+                None => return (&self.chain[&hash], None),
+            }
+        }
+    }
+
+    fn current(&self) -> &Link {
+        self.position().0
+    }
+
+    /// The record of the admin chain that holds: the last one with no rival.
+    #[must_use]
+    pub fn head(&self) -> RecordHash {
+        self.current().record.hash()
+    }
+
+    /// What the record that holds says.
+    #[must_use]
+    pub fn terms(&self) -> &Terms {
+        &self.current().claims.terms
+    }
+
+    /// The conflict that ends the group, if there is one.
+    #[must_use]
+    pub fn conflict(&self) -> Option<Conflict> {
+        let (last, rivals) = self.position();
+        let rivals = rivals?;
+        let mut signed: BTreeMap<DeviceId, usize> = BTreeMap::new();
+        for rival in rivals {
+            for signer in self.chain[rival].record.signers() {
+                *signed.entry(*signer).or_default() += 1;
+            }
+        }
+        Some(Conflict {
+            number: last.claims.number() + 1,
+            records: rivals.clone(),
+            double_signers: signed
+                .into_iter()
+                .filter(|(_, records)| *records > 1)
+                .map(|(signer, _)| signer)
+                .collect(),
+        })
+    }
+
+    /// Each present admin whose log has two entries at one number. The other admins remove such an admin, or found the group again where there are only two.
+    #[must_use]
+    pub fn forks(&self) -> Vec<Fork> {
+        self.terms()
+            .admins
+            .keys()
+            .filter_map(|admin| {
+                let mut numbers: BTreeMap<u64, BTreeSet<RecordHash>> = BTreeMap::new();
+                for (hash, entry) in self.log(admin) {
+                    numbers.entry(entry.claims.number).or_default().insert(hash);
+                }
+                numbers
+                    .into_iter()
+                    .find(|(_, entries)| entries.len() > 1)
+                    .map(|(number, entries)| Fork {
+                        admin: *admin,
+                        number,
+                        entries,
+                    })
+            })
+            .collect()
+    }
+
+    /// Every entry held of `admin`'s log, on all of its branches.
+    fn log<'a>(&'a self, admin: &'a DeviceId) -> impl Iterator<Item = (RecordHash, &'a Entry)> {
+        self.entries
+            .iter()
+            .filter(move |(_, entry)| entry.claims.admin == *admin)
+            .map(|(hash, entry)| (*hash, entry))
+    }
+
+    /// The last entry of `admin`'s log, for a record that removes them and trusts all they signed. `None` when the log is empty or forked: then the admins have to judge which branch is honest.
+    #[must_use]
+    pub fn last_entry(&self, admin: &DeviceId) -> Option<RecordHash> {
+        let last = self
+            .log(admin)
+            .max_by_key(|(_, entry)| entry.claims.number)
+            .map(|(hash, _)| hash)?;
+        (self.chain_to(last).len() == self.log(admin).count()).then_some(last)
+    }
+
+    /// Whether `entry` is held and in `admin`'s log.
+    pub(crate) fn holds_entry_of(&self, admin: &DeviceId, entry: &RecordHash) -> bool {
+        self.entries
+            .get(entry)
+            .is_some_and(|held| held.claims.admin == *admin)
+    }
+
+    pub(crate) fn entry_number(&self, entry: &RecordHash) -> Option<u64> {
+        self.entries.get(entry).map(|held| held.claims.number)
+    }
+
+    /// `last`, which is held, and every entry before it.
+    fn chain_to(&self, last: RecordHash) -> BTreeSet<RecordHash> {
+        let mut chain = BTreeSet::new();
+        let mut at = Some(last);
+        while let Some(hash) = at {
+            chain.insert(hash);
+            at = self.entries[&hash].claims.previous;
+        }
+        chain
+    }
+
+    /// The entries that count once the record of `link` holds.
+    fn counting(&self, link: &Link) -> Vec<(RecordHash, &EntryClaims)> {
+        // `None` for the log of an admin removed at an entry that is not held.
+        let traced: BTreeMap<DeviceId, Option<BTreeSet<RecordHash>>> = link
+            .former
+            .iter()
+            .map(|(admin, last)| {
+                let counted = match last {
+                    None => Some(BTreeSet::new()),
+                    Some(last) if self.entries.contains_key(last) => Some(self.chain_to(*last)),
+                    Some(_) => None,
+                };
+                (*admin, counted)
+            })
+            .collect();
+        self.entries
+            .iter()
+            .filter(|(hash, entry)| match traced.get(&entry.claims.admin) {
+                None => link.claims.terms.admins.contains_key(&entry.claims.admin),
+                Some(Some(counted)) => counted.contains(hash),
+                // Which entries are void cannot be told, so what could admit somebody waits and what keeps them out does not.
+                Some(None) => entry.claims.action == Action::Remove,
+            })
+            .map(|(hash, entry)| (*hash, &entry.claims))
+            .collect()
+    }
+
+    /// The members once the record of `link` holds: each has admissions by K admins that each name every counting removal of them.
+    fn members_after(&self, link: &Link) -> BTreeSet<DeviceId> {
+        let mut removals: BTreeMap<DeviceId, BTreeSet<RecordHash>> = BTreeMap::new();
+        let mut admissions = Vec::new();
+        for (hash, entry) in self.counting(link) {
+            match &entry.action {
+                Action::Remove => {
+                    removals.entry(entry.member).or_default().insert(hash);
+                }
+                Action::Admit { removals } => admissions.push((entry, removals)),
+            }
+        }
+        let mut admitted: BTreeMap<DeviceId, BTreeSet<DeviceId>> = BTreeMap::new();
+        for (entry, named) in admissions {
+            if removals
+                .get(&entry.member)
+                .is_none_or(|removals| removals.is_subset(named))
+            {
+                admitted
+                    .entry(entry.member)
+                    .or_default()
+                    .insert(entry.admin);
+            }
+        }
+        admitted
+            .into_iter()
+            .filter(|(_, admins)| admins.len() >= link.claims.terms.member_threshold)
+            .map(|(member, _)| member)
+            .collect()
+    }
+
+    /// The members. An admin is one only if admitted like anyone else.
+    ///
+    /// After a [`Conflict`] nobody new is one: they are those there were when this host learned of it, without those since removed.
+    #[must_use]
+    pub fn members(&self) -> BTreeSet<DeviceId> {
+        let members = self.members_after(self.current());
+        match &self.kept {
+            Some(kept) => &members & kept,
+            None => members,
+        }
+    }
+
+    /// Whether `member` is one of [`Group::members`].
+    #[must_use]
+    pub fn is_member(&self, member: &DeviceId) -> bool {
+        self.members().contains(member)
+    }
+
+    /// The removals of `member` that count, which an admission has to name to count itself.
+    #[must_use]
+    pub fn removals_of(&self, member: &DeviceId) -> BTreeSet<RecordHash> {
+        self.counting(self.current())
+            .into_iter()
+            .filter(|(_, entry)| entry.member == *member && entry.action == Action::Remove)
+            .map(|(hash, _)| hash)
+            .collect()
+    }
+
+    /// The entries this host has to ask for: each is named as the last that counts of a removed admin's log. Until it is held, that log's removals count and its admissions do not.
+    #[must_use]
+    pub fn missing(&self) -> BTreeSet<RecordHash> {
+        self.current()
+            .former
+            .values()
+            .flatten()
+            .filter(|last| !self.entries.contains_key(last))
+            .copied()
+            .collect()
+    }
+
+    /// The record that would put `terms` in force after the one that holds. `removed` gives, for each admin that `terms` leaves out, the last entry of their log that still counts.
+    #[must_use]
+    pub fn propose(
+        &self,
+        terms: Terms,
+        removed: BTreeMap<DeviceId, Option<RecordHash>>,
+    ) -> AdminClaims {
+        let current = self.current();
+        AdminClaims {
+            place: Place::Following {
+                group: self.id,
+                number: current.claims.number() + 1,
+                previous: current.record.hash(),
+            },
+            terms,
+            removed,
+        }
+    }
+
+    /// Whose membership `proposal` would change, by the records held now.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal`] when `proposal` cannot follow the record that holds.
+    pub fn effect_of(&self, proposal: &AdminClaims) -> Result<MembershipChange, Refusal> {
+        let current = self.current();
+        match proposal.place {
+            Place::Following {
+                group, previous, ..
+            } if group == self.id && previous == current.record.hash() => {}
+            _ => {
+                return Err(Refusal::Invalid(
+                    "it does not follow the record that holds".to_owned(),
+                ))
+            }
+        }
+        let after = self.members_after(&Link {
+            record: current.record.clone(),
+            claims: proposal.clone(),
+            former: former_after(current, proposal)?,
+        });
+        let now = self.members();
+        Ok(MembershipChange {
+            lapsing: &now - &after,
+            joining: &after - &now,
+        })
+    }
+
+    /// The held record that `hash` names.
+    #[must_use]
+    pub fn record(&self, hash: &RecordHash) -> Option<&Record> {
+        self.chain
+            .get(hash)
+            .map(|link| &link.record)
+            .or_else(|| self.entries.get(hash).map(|entry| &entry.record))
+    }
+
+    /// Every record held, each after the one it follows and an entry after the records of the admin chain, so that another host can take them in this order.
+    #[must_use]
+    pub fn records(&self) -> Vec<&Record> {
+        let mut chain: Vec<&Link> = self.chain.values().collect();
+        chain.sort_by_key(|link| link.claims.number());
+        let mut entries: Vec<&Entry> = self.entries.values().collect();
+        entries.sort_by_key(|entry| entry.claims.number);
+        chain
+            .into_iter()
+            .map(|link| &link.record)
+            .chain(entries.into_iter().map(|entry| &entry.record))
+            .collect()
+    }
+}
