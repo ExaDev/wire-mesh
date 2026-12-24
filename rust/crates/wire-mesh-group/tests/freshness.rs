@@ -924,6 +924,23 @@ async fn an_old_signer_that_stopped_signs_and_acknowledges_nothing_more() {
     let desk = fixture.pool.desks.remove(0);
     let stop = desk.signer.stop().await.expect("stop");
     assert_eq!(desk.signer.stop().await, Ok(stop.clone()), "said again");
+    // A dishonest one that says something else as well is not heard twice.
+    let otherwise = StopClaims {
+        group: fixture.pool.founding.group(),
+        term: fixture.pool.founding.hash(),
+        replacement: fixture.change.hash(),
+        heads: Heads {
+            chain: hashes(&[&fixture.change]),
+            entries: BTreeSet::new(),
+        },
+    };
+    let otherwise = vouched(&[&fixture.pool.signers[0]], otherwise).await;
+    let host = &fixture.pool.host;
+    assert_eq!(host.shown(&stop).await, Ok(Accepted::New));
+    assert!(matches!(
+        host.shown(&otherwise).await,
+        Err(SignerRefusal::Invalid(_))
+    ));
     let desk = desk.restarted(&fixture.pool.founding).await;
     assert_eq!(
         desk.signer.acknowledge(removal.hash()).await,
