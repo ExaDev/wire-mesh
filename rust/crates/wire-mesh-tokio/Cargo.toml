@@ -30,6 +30,7 @@ rustix = { version = "1", features = ["fs"] }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 p256.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
