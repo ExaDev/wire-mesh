@@ -7,7 +7,7 @@
 
 use wire_mesh_wire::identity::{DeviceId, IdentityKey};
 use wire_mesh_wire::management::RevocationClaims;
-use wire_mesh_wire::tokens::{CoseSign1, TokenClaims};
+use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1, TokenClaims};
 
 use crate::domain::cose::sig_structure;
 use crate::domain::revocation::{RevocationCheck, RevocationUnavailable};
@@ -319,6 +319,204 @@ enum LinkKind {
     Authorisation,
 }
 
+/// Verifies one link of a chain by itself: everything [`verify_capability_token`] checks of a token, except its relation to the tokens above and below it. For a verifier that follows a chain of its own, which checks [`widening`] between the links and who bears each.
+///
+/// `authorised-by` links are not for such a chain, because their conditions are about the token below, so a token whose conditions ask for one is refused.
+///
+/// # Errors
+///
+/// The [`TokenRejection`] of the first check that fails.
+pub async fn verify_link(
+    identity: &dyn Identity,
+    clock: &dyn Clock,
+    revocations: &dyn RevocationCheck,
+    token: &CoseSign1,
+) -> Result<TokenClaims, TokenRejection> {
+    let claims = token
+        .decode_claims()
+        .map_err(|error| TokenRejection::Malformed(error.to_string()))?;
+    check_link(identity, clock, revocations, token, &claims, None).await?;
+    Ok(claims)
+}
+
+/// The checks of [`verify_link`] on `token`, whose claims are `claims`. `subject` is the token it authorised, when it was reached through an authorised-by link.
+async fn check_link(
+    identity: &dyn Identity,
+    clock: &dyn Clock,
+    revocations: &dyn RevocationCheck,
+    token: &CoseSign1,
+    claims: &TokenClaims,
+    subject: Option<&crate::domain::predicates::GrantSubject<'_>>,
+) -> Result<(), TokenRejection> {
+    let now = clock.now_unix_ms();
+    // Every link's claims must satisfy their own grammar: a signed
+    // token whose verb matches no capability tier or whose scope is
+    // malformed is invalid at verification time, not only where a
+    // frame gate happens to check (Frame::validate covers
+    // manage-requests; the verifier must not depend on that).
+    if let Err(e) = claims.validate_verbs() {
+        return Err(TokenRejection::InvalidClaims(e.to_string()));
+    }
+    if let Err(e) = claims.scope.validate() {
+        return Err(TokenRejection::InvalidClaims(e.to_string()));
+    }
+
+    let Some(payload) = token.payload.clone() else {
+        return Err(TokenRejection::Malformed("token payload is nil".to_owned()));
+    };
+    // identity.md names exactly these two algorithms; anything else is reported as unsupported rather than as a generic crypto failure.
+    if !matches!(
+        claims.issuer_key.alg,
+        wire_mesh_wire::identity::IdentityKey::ALG_ES256
+            | wire_mesh_wire::identity::IdentityKey::ALG_ED25519
+    ) {
+        return Err(TokenRejection::UnsupportedAlgorithm(claims.issuer_key.alg));
+    }
+    let message = sig_structure(&token.protected, &payload);
+    match identity
+        .verify(&claims.issuer_key, &message, &token.signature)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return Err(TokenRejection::BadSignature),
+        Err(e) => return Err(TokenRejection::from(e)),
+    }
+
+    if identity.derive_device_id(&claims.issuer_key.public_key) != claims.issuer {
+        return Err(TokenRejection::IssuerMismatch);
+    }
+
+    // management.md's obligation: every ancestor's own token-id is swept against the view, checking each recorded entry via revocation_entry_grants_revoke (issuer-match, or a verified delegated manage:revoke authorization -- wire-mesh#84).
+    let entries = match revocations.entries_for(&claims.token_id).await {
+        Ok(entries) => entries,
+        Err(unavailable) => return Err(TokenRejection::RevocationUnavailable(unavailable.reason)),
+    };
+    for entry in &entries {
+        match revocation_entry_grants_revoke(entry, claims, identity, clock, revocations).await {
+            Ok(true) => {
+                return Err(TokenRejection::Revoked {
+                    token_id: claims.token_id.clone(),
+                })
+            }
+            Ok(false) => {}
+            Err(unavailable) => {
+                return Err(TokenRejection::RevocationUnavailable(unavailable.reason))
+            }
+        }
+    }
+
+    if claims.expires <= now {
+        return Err(TokenRejection::Expired {
+            token_id: claims.token_id.clone(),
+            expires: claims.expires,
+            now,
+        });
+    }
+    if let Some(not_before) = claims.not_before {
+        if not_before > now {
+            return Err(TokenRejection::NotYetValid {
+                token_id: claims.token_id.clone(),
+                not_before,
+                now,
+            });
+        }
+    }
+    if let Some(valid_until) = claims.valid_until {
+        if valid_until <= now {
+            return Err(TokenRejection::ContentExpired {
+                token_id: claims.token_id.clone(),
+                valid_until,
+                now,
+            });
+        }
+    }
+    // The two link kinds are mutually exclusive, and a manage:grant token is minted only
+    // through authorised-by, so an issuer's subject-mode bars can never be sidestepped by
+    // minting the next grant-capability through a parent link instead.
+    match (claims.parent.is_some(), claims.authorised_by.is_some()) {
+        (true, true) => {
+            return Err(TokenRejection::Malformed(
+                "a token carries both parent and authorised-by".to_owned(),
+            ));
+        }
+        (true, false) if claims.capability.0 == MANAGE_GRANT_CAPABILITY => {
+            return Err(TokenRejection::AuthorisationInvalid(
+                "a manage:grant token carries a parent link",
+            ));
+        }
+        _ => {}
+    }
+
+    if let Some(conditions_bytes) = &claims.conditions {
+        let nodes = match crate::domain::predicates::decode_conditions(conditions_bytes) {
+            Ok(nodes) => nodes,
+            Err(e) => return Err(TokenRejection::Malformed(e.to_string())),
+        };
+        if !crate::domain::predicates::evaluate_conditions(&nodes, subject) {
+            return Err(TokenRejection::ConditionsNotSatisfied {
+                token_id: claims.token_id.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// How far one link of a chain lets its bearer go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits<'a> {
+    /// The verb.
+    pub capability: &'a CapabilityVerb,
+    /// The scope.
+    pub scope: &'a CapabilityScope,
+    /// When it ends, in milliseconds since the Unix epoch.
+    pub expires: u64,
+    /// How many times more it may be passed on; absent is unbounded.
+    pub delegations_remaining: Option<u64>,
+}
+
+impl<'a> From<&'a TokenClaims> for Limits<'a> {
+    fn from(claims: &'a TokenClaims) -> Self {
+        Limits {
+            capability: &claims.capability,
+            scope: &claims.scope,
+            expires: claims.expires,
+            delegations_remaining: claims.delegations_remaining,
+        }
+    }
+}
+
+/// In what a link goes further than the one it was passed on from, which no link may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Widening {
+    /// The verb is another.
+    Capability,
+    /// The scope is not within the one above.
+    Scope,
+    /// It ends later.
+    Expiry,
+    /// It may be passed on as often, or without bound.
+    Depth,
+}
+
+/// The first way in which `child` goes further than `parent`, which it was passed on from, or `None` when it only narrows it.
+#[must_use]
+pub fn widening(child: Limits<'_>, parent: Limits<'_>) -> Option<Widening> {
+    if child.capability != parent.capability {
+        return Some(Widening::Capability);
+    }
+    if !child.scope.is_within(parent.scope) {
+        return Some(Widening::Scope);
+    }
+    if child.expires > parent.expires {
+        return Some(Widening::Expiry);
+    }
+    let remaining = parent.delegations_remaining?;
+    child
+        .delegations_remaining
+        .is_none_or(|value| value >= remaining)
+        .then_some(Widening::Depth)
+}
+
 /// Verify a capability token, walking its whole delegation chain.
 ///
 /// For every link from the presented token up to its root:
@@ -353,7 +551,6 @@ pub async fn verify_capability_token(
     // When given, the presented (leaf) token must bear this device -- the caller presenting a token to authorise itself, not someone else. Checked once the whole chain has verified, against the leaf claims only: in any valid chain the parent's bearer is already structurally enforced to equal the child's issuer, so consulting this during the recursive walk would wrongly fail every ancestor.
     expected_bearer: Option<DeviceId>,
 ) -> TokenVerdict {
-    let now = clock.now_unix_ms();
     let mut current = token.clone();
     let mut child: Option<TokenClaims> = None;
     let mut child_link: Option<LinkKind> = None;
@@ -371,138 +568,30 @@ pub async fn verify_capability_token(
         }
         seen.push(claims.token_id.clone());
 
-        // Every link's claims must satisfy their own grammar: a signed
-        // token whose verb matches no capability tier or whose scope is
-        // malformed is invalid at verification time, not only where a
-        // frame gate happens to check (Frame::validate covers
-        // manage-requests; the verifier must not depend on that).
-        if let Err(e) = claims.validate_verbs() {
-            return TokenVerdict::Invalid(TokenRejection::InvalidClaims(e.to_string()));
-        }
-        if let Err(e) = claims.scope.validate() {
-            return TokenVerdict::Invalid(TokenRejection::InvalidClaims(e.to_string()));
-        }
-
-        let Some(payload) = current.payload.clone() else {
-            return TokenVerdict::Invalid(TokenRejection::Malformed(
-                "token payload is nil".to_owned(),
-            ));
+        // Subject mode (wire-mesh#323): a token reached through an authorised-by link has
+        // its conditions evaluated against the child it authorised, the minted token below
+        // it; every other link (and the leaf itself) evaluates against its own claims,
+        // where the subject systems are indeterminate and fail closed.
+        let subject = match (&child, child_link) {
+            (Some(child_claims), Some(LinkKind::Authorisation)) => {
+                Some(crate::domain::predicates::GrantSubject {
+                    capability: &child_claims.capability.0,
+                    bearer: &child_claims.bearer,
+                })
+            }
+            _ => None,
         };
-        // identity.md names exactly these two algorithms; anything else is reported as unsupported rather than as a generic crypto failure.
-        if !matches!(
-            claims.issuer_key.alg,
-            wire_mesh_wire::identity::IdentityKey::ALG_ES256
-                | wire_mesh_wire::identity::IdentityKey::ALG_ED25519
-        ) {
-            return TokenVerdict::Invalid(TokenRejection::UnsupportedAlgorithm(
-                claims.issuer_key.alg,
-            ));
-        }
-        let message = sig_structure(&current.protected, &payload);
-        match identity
-            .verify(&claims.issuer_key, &message, &current.signature)
-            .await
+        if let Err(rejection) = check_link(
+            identity,
+            clock,
+            revocations,
+            &current,
+            &claims,
+            subject.as_ref(),
+        )
+        .await
         {
-            Ok(true) => {}
-            Ok(false) => return TokenVerdict::Invalid(TokenRejection::BadSignature),
-            Err(e) => return TokenVerdict::Invalid(TokenRejection::from(e)),
-        }
-
-        if identity.derive_device_id(&claims.issuer_key.public_key) != claims.issuer {
-            return TokenVerdict::Invalid(TokenRejection::IssuerMismatch);
-        }
-
-        // management.md's obligation: every ancestor's own token-id is swept against the view, checking each recorded entry via revocation_entry_grants_revoke (issuer-match, or a verified delegated manage:revoke authorization -- wire-mesh#84).
-        let entries = match revocations.entries_for(&claims.token_id).await {
-            Ok(entries) => entries,
-            Err(unavailable) => {
-                return TokenVerdict::Invalid(TokenRejection::RevocationUnavailable(
-                    unavailable.reason,
-                ))
-            }
-        };
-        for entry in &entries {
-            match revocation_entry_grants_revoke(entry, &claims, identity, clock, revocations).await
-            {
-                Ok(true) => {
-                    return TokenVerdict::Invalid(TokenRejection::Revoked {
-                        token_id: claims.token_id,
-                    })
-                }
-                Ok(false) => {}
-                Err(unavailable) => {
-                    return TokenVerdict::Invalid(TokenRejection::RevocationUnavailable(
-                        unavailable.reason,
-                    ))
-                }
-            }
-        }
-
-        if claims.expires <= now {
-            return TokenVerdict::Invalid(TokenRejection::Expired {
-                token_id: claims.token_id,
-                expires: claims.expires,
-                now,
-            });
-        }
-        if let Some(not_before) = claims.not_before {
-            if not_before > now {
-                return TokenVerdict::Invalid(TokenRejection::NotYetValid {
-                    token_id: claims.token_id,
-                    not_before,
-                    now,
-                });
-            }
-        }
-        if let Some(valid_until) = claims.valid_until {
-            if valid_until <= now {
-                return TokenVerdict::Invalid(TokenRejection::ContentExpired {
-                    token_id: claims.token_id,
-                    valid_until,
-                    now,
-                });
-            }
-        }
-        // The two link kinds are mutually exclusive, and a manage:grant token is minted only
-        // through authorised-by, so an issuer's subject-mode bars can never be sidestepped by
-        // minting the next grant-capability through a parent link instead.
-        match (claims.parent.is_some(), claims.authorised_by.is_some()) {
-            (true, true) => {
-                return TokenVerdict::Invalid(TokenRejection::Malformed(
-                    "a token carries both parent and authorised-by".to_owned(),
-                ));
-            }
-            (true, false) if claims.capability.0 == MANAGE_GRANT_CAPABILITY => {
-                return TokenVerdict::Invalid(TokenRejection::AuthorisationInvalid(
-                    "a manage:grant token carries a parent link",
-                ));
-            }
-            _ => {}
-        }
-
-        if let Some(conditions_bytes) = &claims.conditions {
-            let nodes = match crate::domain::predicates::decode_conditions(conditions_bytes) {
-                Ok(nodes) => nodes,
-                Err(e) => return TokenVerdict::Invalid(TokenRejection::Malformed(e.to_string())),
-            };
-            // Subject mode (wire-mesh#323): a token reached through an authorised-by link has
-            // its conditions evaluated against the child it authorised, the minted token below
-            // it; every other link (and the leaf itself) evaluates against its own claims,
-            // where the subject systems are indeterminate and fail closed.
-            let subject = match (&child, child_link) {
-                (Some(child_claims), Some(LinkKind::Authorisation)) => {
-                    Some(crate::domain::predicates::GrantSubject {
-                        capability: &child_claims.capability.0,
-                        bearer: &child_claims.bearer,
-                    })
-                }
-                _ => None,
-            };
-            if !crate::domain::predicates::evaluate_conditions(&nodes, subject.as_ref()) {
-                return TokenVerdict::Invalid(TokenRejection::ConditionsNotSatisfied {
-                    token_id: claims.token_id,
-                });
-            }
+            return TokenVerdict::Invalid(rejection);
         }
 
         // The link obligations, checked from the upper token's side of the relationship.
@@ -514,32 +603,20 @@ pub async fn verify_capability_token(
                             "the parent's bearer is not the child's issuer",
                         ));
                     }
-                    if child_claims.capability != claims.capability {
-                        return TokenVerdict::Invalid(TokenRejection::NotNarrowed(
-                            "the delegated capability verb differs from the parent's",
-                        ));
-                    }
-                    if !child_claims.scope.is_within(&claims.scope) {
-                        return TokenVerdict::Invalid(TokenRejection::NotNarrowed(
-                            "the delegated scope is not within the parent's subtree",
-                        ));
-                    }
-                    if child_claims.expires > claims.expires {
-                        return TokenVerdict::Invalid(TokenRejection::NotNarrowed(
-                            "the delegated expiry is later than the parent's",
-                        ));
-                    }
-                    // delegations-remaining consumes a hop down a parent link too: a bounded
-                    // parent must not be re-delegated into an unbounded or equal child.
-                    if let Some(remaining) = claims.delegations_remaining {
-                        if child_claims
-                            .delegations_remaining
-                            .is_none_or(|child_value| child_value >= remaining)
-                        {
-                            return TokenVerdict::Invalid(TokenRejection::NotNarrowed(
-                                "the child's delegations-remaining is not strictly less",
-                            ));
-                        }
+                    let widened = widening(child_claims.into(), (&claims).into());
+                    if let Some(widened) = widened {
+                        return TokenVerdict::Invalid(TokenRejection::NotNarrowed(match widened {
+                            Widening::Capability => {
+                                "the delegated capability verb differs from the parent's"
+                            }
+                            Widening::Scope => {
+                                "the delegated scope is not within the parent's subtree"
+                            }
+                            Widening::Expiry => "the delegated expiry is later than the parent's",
+                            Widening::Depth => {
+                                "the child's delegations-remaining is not strictly less"
+                            }
+                        }));
                     }
                 }
                 Some(LinkKind::Authorisation) => {

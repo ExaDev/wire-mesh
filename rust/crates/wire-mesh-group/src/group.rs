@@ -6,8 +6,8 @@ use wire_mesh_core::ports::Identity;
 use wire_mesh_wire::identity::{DeviceId, IdentityKey};
 
 use crate::record::{
-    signing_input, Action, AdminClaims, Claims, EntryClaims, GroupId, Place, Record, RecordHash,
-    Terms,
+    signing_input, Action, AdminClaims, Claims, EntryClaims, GrantHash, GroupId, Place, Record,
+    RecordHash, Terms,
 };
 
 /// Why a host does not take a record.
@@ -695,19 +695,37 @@ impl Group {
         })
     }
 
-    /// The entries that remove a member and count, and the records that remove an admin.
+    /// The grants in force in the group's name. After a [`Conflict`] a grant that any of the rivals leaves out, or a record after one, is not: it may be withdrawn, and the group makes no more records to say so.
+    #[must_use]
+    pub fn grants(&self) -> BTreeSet<GrantHash> {
+        let mut grants = self.terms().grants.clone();
+        if self.position().1.is_some() {
+            let head = self.head();
+            for (hash, link) in &self.chain {
+                if self.follows(hash, &head) {
+                    grants.retain(|grant| link.claims.terms.grants.contains(grant));
+                }
+            }
+        }
+        grants
+    }
+
+    /// The entries that remove a member and count, and the records that remove an admin or withdraw a grant.
     pub(crate) fn removals(&self) -> BTreeSet<RecordHash> {
         let of_members = self
             .counting(self.current())
             .into_iter()
             .filter(|(_, entry)| entry.action == Action::Remove)
             .map(|(hash, _)| hash);
-        let of_admins = self
-            .line()
-            .into_iter()
-            .filter(|(_, claims)| !claims.removed.is_empty())
-            .map(|(hash, _)| hash);
-        of_members.chain(of_admins).collect()
+        let line = self.line();
+        let of_the_chain = line
+            .iter()
+            .zip(line.iter().skip(1))
+            .filter(|((_, before), (_, after))| {
+                !after.removed.is_empty() || !before.terms.grants.is_subset(&after.terms.grants)
+            })
+            .map(|(_, (hash, _))| *hash);
+        of_members.chain(of_the_chain).collect()
     }
 
     /// Whether `hash` is an entry that is held and does not count.

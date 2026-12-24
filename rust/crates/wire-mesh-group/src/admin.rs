@@ -5,8 +5,9 @@ use std::sync::Arc;
 use wire_mesh_core::ports::{CoreError, Identity};
 use wire_mesh_wire::identity::DeviceId;
 
+use crate::grant::{GrantError, GroupGrant};
 use crate::group::Refusal;
-use crate::record::{Action, AdminClaims, Claims, EntryClaims, Record, RecordHash};
+use crate::record::{Action, AdminClaims, Claims, EntryClaims, GrantHash, Record, RecordHash};
 use crate::store::{GroupStore, StoreError};
 
 /// Why an admin signs nothing.
@@ -20,6 +21,10 @@ pub enum AdminError {
     InConflict,
     /// The proposal names this entry as the last that counts of an admin's log, or as one that new freshness signers start from, and no such entry is held.
     UnknownEntry(RecordHash),
+    /// The proposal makes this grant, and the admin was not shown what it grants.
+    UnknownGrant(GrantHash),
+    /// The grant shown is another group's, or goes further than what it passes on.
+    BadGrant(GrantError),
     /// This admin's own log is forked: something else signs with the key. The other admins have to remove it.
     OwnLogForked,
     /// The record could not be taken or stored.
@@ -39,6 +44,10 @@ impl std::fmt::Display for AdminError {
             AdminError::UnknownEntry(hash) => {
                 write!(f, "{hash} is no entry held of the log it is named for")
             }
+            AdminError::UnknownGrant(hash) => {
+                write!(f, "what the grant {hash} grants was not shown")
+            }
+            AdminError::BadGrant(error) => write!(f, "the grant cannot be made: {error}"),
             AdminError::OwnLogForked => f.write_str("something else signs with this admin's key"),
             AdminError::Store(error) => write!(f, "{error}"),
         }
@@ -90,8 +99,21 @@ impl Admin {
     ///
     /// # Errors
     ///
-    /// [`AdminError`]. Signing the same proposal again is none.
+    /// [`AdminError`]. Signing the same proposal again is none. A proposal that makes a grant is for [`Admin::sign_granting`].
     pub async fn sign(&self, proposal: &AdminClaims) -> Result<Record, AdminError> {
+        self.sign_granting(proposal, &[]).await
+    }
+
+    /// Signs `proposal` as [`Admin::sign`] does, where it makes grants. A proposal names a grant by its hash alone, so `grants` holds every one that the record before does not name, for the admin to have read.
+    ///
+    /// # Errors
+    ///
+    /// [`AdminError`].
+    pub async fn sign_granting(
+        &self,
+        proposal: &AdminClaims,
+        grants: &[GroupGrant],
+    ) -> Result<Record, AdminError> {
         let _one = self.store.sign_one_at_a_time().await;
         let group = self.store.group().await;
         if group.conflict().is_some() {
@@ -112,6 +134,16 @@ impl Admin {
             if group.entry_number(start).is_none() {
                 return Err(AdminError::UnknownEntry(*start));
             }
+        }
+        for made in proposal.terms.grants.difference(&group.terms().grants) {
+            let grant = grants
+                .iter()
+                .find(|grant| grant.hash() == *made)
+                .ok_or(AdminError::UnknownGrant(*made))?;
+            if grant.group != group.id() {
+                return Err(AdminError::BadGrant(GrantError::OtherGroup));
+            }
+            grant.check().map_err(AdminError::BadGrant)?;
         }
         let record = Record::sign(&*self.key, Claims::Admin(proposal.clone())).await?;
         // A proposal that no host could read is refused before it is remembered as this number's.

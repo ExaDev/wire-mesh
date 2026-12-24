@@ -16,7 +16,9 @@ use wire_mesh_wire::management::{
 use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
 
+use crate::federation::{Federation, Right};
 use crate::freshness::{Freshness, FreshnessError, SignerRefusal};
+use crate::grant::Credential;
 use crate::group::{Accepted, Group};
 use crate::record::{
     bytes, hashes, Fields, GroupId, Record, RecordError, RecordHash, MAX_RECORD_BYTES,
@@ -144,6 +146,8 @@ struct Message {
     records: Vec<Vec<u8>>,
     signer_records: Vec<Vec<u8>>,
     certificate: Option<CoseSign1>,
+    /// By which the sender may see the records, when it is no device of the group's.
+    grant: Option<Credential>,
 }
 
 impl Message {
@@ -160,6 +164,12 @@ impl Message {
             ("records", Some(list(&self.records))),
             ("signer-records", Some(list(&self.signer_records))),
             ("certificate", certificate_value(self.certificate.as_ref())),
+            (
+                "grant",
+                self.grant
+                    .as_ref()
+                    .map(|grant| CborValue::Bytes(grant.encode())),
+            ),
         ])
     }
 
@@ -176,6 +186,10 @@ impl Message {
             records: byte_strings(fields, "records")?,
             signer_records: byte_strings(fields, "signer-records")?,
             certificate: read_certificate(fields)?,
+            grant: fields
+                .has("grant")
+                .then(|| Credential::decode(&fields.bytes("grant")?))
+                .transpose()?,
         })
     }
 }
@@ -264,16 +278,27 @@ fn scope(group: GroupId) -> CapabilityScope {
     }
 }
 
+/// What a [`GroupGrant`](crate::GroupGrant) of `group` grants to those who may be shown its records and are not in it. A group needs it to know whom another one it deals with has removed.
+#[must_use]
+pub fn records_right(group: GroupId) -> Right {
+    Right {
+        capability: CapabilityVerb(GROUP_RECORDS_VERB.to_owned()),
+        scope: scope(group),
+    }
+}
+
 /// One group's records as this device passes them to others and takes them from others.
 ///
 /// A device that takes a record tells its peers at once, and they theirs, so a removal reaches every device that is connected to another. An application runs [`Exchange::keep_up`] for each peer it is connected to, and answers with an [`ExchangeHandler`].
 ///
-/// It takes records from anyone, for they prove themselves. It shows the group's records only to devices of those the group names: its members, its admins and its signers.
+/// It takes records from anyone, for they prove themselves. It shows the group's records only to devices of those the group names: its members, its admins and its signers, and to those the group has granted [`records_right`].
 pub struct Exchange {
     freshness: Arc<Freshness>,
     revocations: Arc<dyn RevocationCheck>,
     signer: Option<Signer>,
     certificate: Mutex<Option<CoseSign1>>,
+    grant: Mutex<Option<Credential>>,
+    federation: Option<Arc<Federation>>,
 }
 
 impl Exchange {
@@ -289,7 +314,23 @@ impl Exchange {
             revocations,
             signer,
             certificate: Mutex::new(None),
+            grant: Mutex::new(None),
+            federation: None,
         }
+    }
+
+    /// Also shows the records to whoever bears a grant of [`records_right`] that this group made. `federation` keeps this group and those that its grants name.
+    #[must_use]
+    pub fn across(self, federation: Arc<Federation>) -> Self {
+        Exchange {
+            federation: Some(federation),
+            ..self
+        }
+    }
+
+    /// Shows `grant` to peers from now on, by which this device may see the records of a group it is not in. Set it again whenever it is renewed.
+    pub async fn show_grant(&self, grant: Credential) {
+        *self.grant.lock().await = Some(grant);
     }
 
     /// Shows `certificate` to peers from now on, so that they see whose device this is. A device that connects with the very key the group names needs none. Set it again whenever it is renewed.
@@ -302,27 +343,42 @@ impl Exchange {
     }
 
     /// Whether the group's records may be shown to `device`, by the records held here. That does not depend on a current statement: a device without one has to be able to get it.
-    async fn may_show(&self, device: DeviceId, certificate: Option<&CoseSign1>) -> bool {
-        let (group, service) = self.freshness.view().await;
-        let mut named = group.members();
-        named.extend(group.terms().admins.keys());
-        named.extend(&group.terms().freshness_signers);
-        named.extend(&service.current.signers);
-        if named.contains(&device) {
+    async fn may_show(
+        &self,
+        device: DeviceId,
+        certificate: Option<&CoseSign1>,
+        grant: Option<&Credential>,
+    ) -> bool {
+        // A device is its own key's, and its member's by the certificate.
+        let mut whose = vec![device];
+        if let Some(certificate) = certificate {
+            let certified = verify_device_certificate(
+                self.store().verifier(),
+                self.freshness.clock(),
+                &*self.revocations,
+                certificate,
+                device,
+            )
+            .await;
+            whose.extend(certified.ok().map(|certified| certified.member));
+        }
+        let (_, named) = self.freshness.named().await;
+        if whose.iter().any(|one| named.contains(one)) {
             return true;
         }
-        let Some(certificate) = certificate else {
+        let (Some(federation), Some(grant)) = (&self.federation, grant) else {
             return false;
         };
-        verify_device_certificate(
-            self.store().verifier(),
-            self.freshness.clock(),
-            &*self.revocations,
-            certificate,
-            device,
-        )
-        .await
-        .is_ok_and(|certified| named.contains(&certified.member))
+        let group = self.store().id();
+        for bearer in whose {
+            if federation
+                .shows_records(grant, bearer, group, &records_right(group))
+                .await
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Takes what a peer sent and does what it asks of this device's signer.
@@ -370,6 +426,7 @@ impl Exchange {
                 signer_records: vouched.iter().map(|(hash, _)| *hash).collect(),
             },
             certificate: self.certificate.lock().await.clone(),
+            grant: self.grant.lock().await.clone(),
             ..Message::default()
         };
         let Some(theirs) = theirs else {
@@ -434,7 +491,9 @@ impl Exchange {
             let before = progress.received.len();
             progress.received.extend(taken.records);
             let further = progress.received.len() > before;
-            let shown = self.may_show(peer, answer.certificate.as_ref()).await;
+            let shown = self
+                .may_show(peer, answer.certificate.as_ref(), answer.grant.as_ref())
+                .await;
             message = self.message(shown.then_some(&answer.held), &progress).await;
             if !taken.gained
                 && !further
@@ -525,14 +584,15 @@ impl Exchange {
             Ask::Exchange(message) => {
                 // First, because what it brings can be its own admission.
                 self.take(message).await?;
-                let certificate = message.certificate.as_ref();
-                let answer = if self.may_show(device, certificate).await {
+                let (certificate, grant) = (message.certificate.as_ref(), message.grant.as_ref());
+                let answer = if self.may_show(device, certificate, grant).await {
                     self.message(Some(&message.held), &Progress::default())
                         .await
                 } else {
                     // It learns whose device this is, to bring what shows that it may see more.
                     Message {
                         certificate: self.certificate.lock().await.clone(),
+                        grant: self.grant.lock().await.clone(),
                         ..Message::default()
                     }
                 };
@@ -551,7 +611,8 @@ impl Exchange {
                 let SignerClaims::Statement(claims) = statement.claims() else {
                     return Err(refused("it is no statement".to_owned()));
                 };
-                if !self.may_show(device, certificate.as_ref()).await {
+                // Whoever is only granted sight of the records has no part in stating them.
+                if !self.may_show(device, certificate.as_ref(), None).await {
                     return Err(refused("the group does not name the device".to_owned()));
                 }
                 let Some(signer) = &self.signer else {
