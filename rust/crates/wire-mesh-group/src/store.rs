@@ -7,6 +7,8 @@ use tokio::sync::{Mutex, MutexGuard};
 use wire_mesh_core::domain::{device_id_from_hex, device_id_to_hex};
 use wire_mesh_core::ports::{CoreError, Identity, KeyValueStorage};
 use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_wire::value::CborValue;
+use wire_mesh_wire::{decode_exact, to_vec};
 
 use crate::group::{Accepted, Group, Refusal};
 use crate::record::{Claims, GroupId, Record, RecordError, RecordHash};
@@ -73,8 +75,35 @@ fn kept_key(id: &GroupId) -> String {
     format!("groups/{id}/kept-in-conflict")
 }
 
+fn unfinished_key(id: &GroupId) -> String {
+    format!("groups/{id}/unfinished")
+}
+
 fn signed_key(id: &GroupId, admin: &DeviceId, number: u64) -> String {
     format!("groups/{id}/signed/{}/{number}", device_id_to_hex(admin))
+}
+
+/// The encoded records of a step that storage did not finish.
+async fn unfinished(
+    storage: &dyn KeyValueStorage,
+    id: &GroupId,
+) -> Result<Vec<Vec<u8>>, StoreError> {
+    let key = unfinished_key(id);
+    let Some(step) = storage.get(&key).await? else {
+        return Ok(Vec::new());
+    };
+    let Ok(CborValue::Array(records)) = decode_exact(&step) else {
+        return Err(StoreError::Corrupt(format!("{key} is not a list")));
+    };
+    records
+        .into_iter()
+        .map(|record| match record {
+            CborValue::Bytes(bytes) => Ok(bytes),
+            _ => Err(StoreError::Corrupt(format!(
+                "{key} holds something else than records"
+            ))),
+        })
+        .collect()
 }
 
 impl GroupStore {
@@ -110,12 +139,20 @@ impl GroupStore {
         id: GroupId,
     ) -> Result<Option<Self>, StoreError> {
         let corrupt = |why: String| StoreError::Corrupt(why);
-        let mut chain = Vec::new();
-        let mut entries = Vec::new();
+        let mut stored = Vec::new();
         for key in storage.keys(&records_prefix(&id)).await? {
             let Some(bytes) = storage.get(&key).await? else {
                 return Err(corrupt(format!("{key} is gone")));
             };
+            stored.push((key, bytes));
+        }
+        // Taking one twice does nothing, and an interrupted step has some of its records above.
+        for bytes in unfinished(&*storage, &id).await? {
+            stored.push((unfinished_key(&id), bytes));
+        }
+        let mut chain = Vec::new();
+        let mut entries = Vec::new();
+        for (key, bytes) in stored {
             let record =
                 Record::decode(&bytes).map_err(|error| corrupt(format!("{key}: {error}")))?;
             match record.claims() {
@@ -175,31 +212,73 @@ impl GroupStore {
 
     /// Takes an encoded record if it proves itself, whoever passed it on, and has stored it when it returns.
     ///
+    /// A host that has several to take uses [`GroupStore::accept_all`].
+    ///
     /// # Errors
     ///
     /// [`StoreError`], which leaves the group as it was.
     pub async fn accept(&self, encoded: &[u8]) -> Result<Accepted, StoreError> {
-        let record = Record::decode(encoded)?;
-        let hash = record.hash();
+        let outcome = self.accept_all(&[encoded]).await?.pop();
+        outcome.unwrap_or_else(|| unreachable!("each record has an outcome"))
+    }
+
+    /// Takes encoded records as one step, and gives the outcome of each. A record that is refused changes nothing and does not stop the others, which are taken in the order given.
+    ///
+    /// Nobody sees the group with only some of them, now or after a crash. That matters when a record voids a removal that another entry makes again: between the two the one removed would be a member.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] when storage fails, which leaves [`GroupStore::group`] as it was. What was stored by then is taken when the group is opened again.
+    pub async fn accept_all(
+        &self,
+        encoded: &[impl AsRef<[u8]>],
+    ) -> Result<Vec<Result<Accepted, StoreError>>, StoreError> {
         let mut held = self.group.lock().await;
         let mut group = held.clone();
-        let accepted = group.accept(&*self.verifier, record).await?;
-        if accepted == Accepted::Known {
-            return Ok(accepted);
+        let mut changed = BTreeSet::new();
+        let mut outcomes = Vec::new();
+        for encoded in encoded {
+            let outcome = match Record::decode(encoded.as_ref()) {
+                Ok(record) => {
+                    let hash = record.hash();
+                    let outcome = group.accept(&*self.verifier, record).await;
+                    if matches!(outcome, Ok(Accepted::New | Accepted::MoreSignatures)) {
+                        changed.insert(hash);
+                    }
+                    outcome.map_err(StoreError::Refused)
+                }
+                Err(error) => Err(StoreError::Record(error)),
+            };
+            outcomes.push(outcome);
         }
-        // Before the record, because a stored conflict with no list of members could not be opened.
-        if let Some(kept) = group.kept() {
+        let changed: Vec<&Record> = changed
+            .iter()
+            .filter_map(|hash| group.record(hash))
+            .collect();
+        // Before the records, because a stored conflict with no list of members could not be opened.
+        if let (Some(kept), false) = (group.kept(), changed.is_empty()) {
             let list: Vec<String> = kept.iter().map(device_id_to_hex).collect();
             self.storage
                 .set(&kept_key(&self.id), list.join("\n").into_bytes())
                 .await?;
         }
-        let Some(record) = group.record(&hash) else {
-            unreachable!("it was just taken");
-        };
-        self.keep(record).await?;
+        // Storage writes one key at a time, so several records are first written under one, from which an interrupted step is finished: by opening the group, or by the next step, which takes them over.
+        let mut step = unfinished(&*self.storage, &self.id).await?;
+        step.extend(changed.iter().map(|record| record.encode()));
+        if step.len() > 1 {
+            let list = step.iter().cloned().map(CborValue::Bytes).collect();
+            self.storage
+                .set(&unfinished_key(&self.id), to_vec(&CborValue::Array(list)))
+                .await?;
+        }
+        for encoded in &step {
+            self.keep(&Record::decode(encoded)?).await?;
+        }
+        if step.len() > 1 {
+            self.storage.delete(&unfinished_key(&self.id)).await?;
+        }
         *held = group;
-        Ok(accepted)
+        Ok(outcomes)
     }
 
     pub(crate) async fn sign_one_at_a_time(&self) -> MutexGuard<'_, ()> {

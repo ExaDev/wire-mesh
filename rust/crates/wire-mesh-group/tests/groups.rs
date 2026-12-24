@@ -1,7 +1,7 @@
 //! The rules of `conformance/spec/groups.md`, one test for each promise and one for each way to break it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity};
 use wire_mesh_core::ports::{CoreError, Identity, KeyValueStorage};
@@ -1034,4 +1034,165 @@ async fn a_group_is_the_same_after_a_restart_and_a_damaged_one_is_not_opened() {
     );
     desk.storage.delete(&key).await.expect("delete");
     assert!(matches!(open().await, Err(StoreError::Corrupt(_))));
+}
+
+/// Storage that fails once it has written as often as it may, as a machine that loses power does.
+struct Failing {
+    inner: MemoryStorage,
+    writes_left: Mutex<usize>,
+}
+
+#[async_trait::async_trait]
+impl KeyValueStorage for Failing {
+    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, CoreError> {
+        self.inner.get(key).await
+    }
+
+    async fn set(&self, key: &str, value: Vec<u8>) -> Result<(), CoreError> {
+        {
+            let mut left = self.writes_left.lock().expect("no test panicked with it");
+            *left = left
+                .checked_sub(1)
+                .ok_or_else(|| CoreError::Storage("no power".to_owned()))?;
+        }
+        self.inner.set(key, value).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), CoreError> {
+        self.inner.delete(key).await
+    }
+
+    async fn keys(&self, prefix: &str) -> Result<Vec<String>, CoreError> {
+        self.inner.keys(prefix).await
+    }
+}
+
+#[tokio::test]
+async fn a_host_that_catches_up_never_shows_a_member_whose_removal_was_made_again() {
+    let theft = theft().await;
+    let old: Vec<&Record> = theft.records.iter().collect();
+    // Before they void the thief's log, the others make its removal of `thiefs_victim` their own.
+    let again = signed(
+        &[&theft.admins[2]],
+        entry(
+            theft.founding.group(),
+            &theft.admins[2],
+            None,
+            theft.thiefs_victim,
+            Action::Remove,
+        ),
+    )
+    .await;
+    let undo = {
+        let group = host_with(&theft.founding, &old).await;
+        theft.undo(&group, Some(theft.honest_last)).await
+    };
+    let ahead = host_with(&theft.founding, &[&old[..], &[&again, &undo]].concat()).await;
+    assert_eq!(ahead.members(), BTreeSet::from([theft.honest_member]));
+    let news: Vec<Vec<u8>> = ahead
+        .records()
+        .iter()
+        .map(|record| record.encode())
+        .collect();
+
+    // One at a time the voiding comes before the removal, and the victim is a member in between.
+    let mut one_at_a_time = host_with(&theft.founding, &old).await;
+    take(&mut one_at_a_time, &undo).await.expect("take");
+    assert!(one_at_a_time.is_member(&theft.thiefs_victim));
+
+    // Two more members, taken after the storage failed.
+    let (x, y) = (id(&key()), id(&key()));
+    let other = &theft.admins[1];
+    let admit_x = entry(
+        theft.founding.group(),
+        other,
+        old.last().copied(),
+        x,
+        admit(&[]),
+    );
+    let admit_x = signed(&[other], admit_x).await;
+    let admit_y = entry(theft.founding.group(), other, Some(&admit_x), y, admit(&[]));
+    let later = [admit_x.encode(), signed(&[other], admit_y).await.encode()];
+
+    // However many writes succeed before the storage fails, it is the old group or the new one.
+    let (mut stayed, mut moved) = (0, 0);
+    for writes in 0..5 {
+        let storage = Arc::new(Failing {
+            inner: MemoryStorage::new(),
+            writes_left: Mutex::new(usize::MAX),
+        });
+        let as_storage = || Arc::clone(&storage) as Arc<dyn KeyValueStorage>;
+        let group = theft.founding.group();
+        let store = GroupStore::found(as_storage(), key(), group, theft.founding.clone())
+            .await
+            .expect("store");
+        for record in &old {
+            store.accept(&record.encode()).await.expect("accept");
+        }
+        *storage.writes_left.lock().expect("free") = writes;
+        let taken = store.accept_all(&news).await;
+        // The step itself and the two records that are new.
+        assert_eq!(taken.is_ok(), writes >= 3);
+        assert!(!store.group().await.is_member(&theft.thiefs_victim));
+        *storage.writes_left.lock().expect("free") = usize::MAX;
+        let mut new = [x, y];
+        new.sort();
+        for joined in [&[][..], &new] {
+            if !joined.is_empty() {
+                store.accept_all(&later).await.expect("stored");
+            }
+            let reopened = GroupStore::open(as_storage(), key(), group)
+                .await
+                .expect("open")
+                .expect("kept")
+                .group()
+                .await;
+            assert!(!reopened.is_member(&theft.thiefs_victim));
+            assert!(joined.iter().all(|member| reopened.is_member(member)));
+            assert_eq!(
+                reopened.record(&undo.hash()).is_some(),
+                reopened.record(&again.hash()).is_some()
+            );
+            if reopened.record(&undo.hash()).is_some() {
+                moved += 1;
+            } else {
+                stayed += 1;
+            }
+        }
+    }
+    assert_eq!((stayed, moved), (2, 8));
+}
+
+#[tokio::test]
+async fn a_refused_record_does_not_stop_the_others_taken_with_it() {
+    let admins = keys(3);
+    let founding = founding(&admins, 2, 1).await;
+    let desk = desk(&admins[0], &founding).await;
+    let member = id(&key());
+    let genuine = signed(
+        &[&admins[1]],
+        entry(founding.group(), &admins[1], None, member, admit(&[])),
+    )
+    .await;
+    let alone = desk
+        .store
+        .group()
+        .await
+        .propose(terms(&admins, 2, 3), BTreeMap::new());
+    let alone = signed(&[&admins[1]], alone).await;
+    let outcomes = desk
+        .store
+        .accept_all(&[vec![0], alone.encode(), genuine.encode(), genuine.encode()])
+        .await
+        .expect("stored");
+    assert!(matches!(
+        &outcomes[..],
+        [
+            Err(StoreError::Record(_)),
+            Err(StoreError::Refused(Refusal::TooFewSignatures { .. })),
+            Ok(Accepted::New),
+            Ok(Accepted::Known),
+        ]
+    ));
+    assert!(desk.store.group().await.is_member(&member));
 }

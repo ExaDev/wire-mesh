@@ -290,6 +290,8 @@ impl Record {
     }
 
     /// Adds the signatures `other` carries when it is the same record, which gathers what the admins signed one by one. Returns whether it is.
+    ///
+    /// Nothing is verified here, and the first signature under an admin's name stays. Take each from the admin who made it: a wrong one is passed over when the record is taken, so it only leaves the record one short.
     pub fn merge(&mut self, other: &Record) -> bool {
         if self.payload != other.payload {
             return false;
