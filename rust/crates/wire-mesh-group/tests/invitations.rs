@@ -1,22 +1,29 @@
-//! An invitation into a group, redeemed over mutual TLS on this machine: it makes a request that admins answer, and no member.
+//! What a group takes from invitations: a redeemed one makes a request that admins answer, and no member, and a removal ends what an invitation, a device certificate or a delegation gave.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity, SystemClock, TlsTransport};
-use wire_mesh_core::domain::{HandlerRegistry, RevocationStore, Session};
-use wire_mesh_core::ports::{Identity, KeyValueStorage, Transport};
+use wire_mesh_core::domain::mint::{
+    mint_capability_token, mint_revocation_entry, MintCapabilityToken,
+};
+use wire_mesh_core::domain::{
+    HandlerRegistry, RevocationStore, RevocationView, Session, TokenRejection,
+};
+use wire_mesh_core::ports::{Clock, Identity, KeyValueStorage, Transport};
 use wire_mesh_group::{
-    read_membership_request, Admin, AdminClaims, Claims, GroupStore, MembershipRequest, Record,
-    RequestRefusal, Terms,
+    read_membership_request, verify_group_grant, Admin, AdminClaims, Claims, Freshness, Gate,
+    GateRefusal, GroupStore, MembershipRequest, Record, RequestRefusal, Signer, Terms,
 };
 use wire_mesh_invite::{
-    join, BookOptions, Invitation, InvitationBook, InvitationHandler, Join, Purpose,
-    DEFAULT_CERTIFICATE_LIFETIME, INVITATION_VERB,
+    device_certificate_id, issue_device_certificate, join, BookOptions, CredentialRefusal,
+    Invitation, InvitationBook, InvitationHandler, Join, Purpose, DEFAULT_CERTIFICATE_LIFETIME,
+    INVITATION_VERB,
 };
 use wire_mesh_relay::tls_identity;
 use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::tokens::CoseSign1;
+use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 
@@ -201,5 +208,240 @@ async fn a_grant_for_no_group_or_another_or_from_an_outsider_is_no_request() {
     assert!(matches!(
         request(store, &forged).await,
         Err(RequestRefusal::Grant(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_removal_ends_the_grants_that_invitations_into_the_group_gave() {
+    let (keys, desks) = admins().await;
+    let (inviter, invitee) = (key(), key());
+    let (inviting, invited) = (*inviter.device_id(), *invitee.device_id());
+    let store = &desks[2].0;
+    let name = store.group().await.id().to_string();
+    let of_admin = redeemed(&keys[0], Some(name.clone()), &invitee).await;
+    let of_member = redeemed(&inviter, Some(name), &invitee).await;
+    let verifier = key();
+    let revocations = revocations(&verifier).await;
+    let holds = |group, grant: CoseSign1, granter| {
+        let (verifier, revocations) = (Arc::clone(&verifier), Arc::clone(&revocations));
+        async move {
+            verify_group_grant(
+                &*verifier,
+                &SystemClock,
+                &*revocations,
+                &group,
+                &grant,
+                granter,
+                invited,
+            )
+            .await
+            .map(|_| ())
+        }
+    };
+    let admin = *keys[0].device_id();
+    let group = store.group().await;
+    // The invitee may connect to ask, before anybody has answered.
+    assert_eq!(holds(group.clone(), of_admin.clone(), admin).await, Ok(()));
+    // Whoever is no member has nobody to invite.
+    assert_eq!(
+        holds(group, of_member.clone(), inviting).await,
+        Err(RequestRefusal::Inviter)
+    );
+
+    let mut admissions = Vec::new();
+    for (_, admin) in &desks[..2] {
+        admissions.push(admin.admit(inviting).await.expect("admit"));
+        admissions.push(admin.admit(invited).await.expect("admit"));
+    }
+    for (store, _) in &desks {
+        for admission in &admissions {
+            store.accept(&admission.encode()).await.expect("accept");
+        }
+    }
+    let group = store.group().await;
+    assert_eq!(holds(group.clone(), of_admin.clone(), admin).await, Ok(()));
+    assert_eq!(holds(group, of_member.clone(), inviting).await, Ok(()));
+
+    // Removing the inviter ends what they granted and nothing else.
+    let removal = desks[0].1.remove(inviting).await.expect("remove");
+    store.accept(&removal.encode()).await.expect("accept");
+    let group = store.group().await;
+    assert_eq!(
+        holds(group.clone(), of_member, inviting).await,
+        Err(RequestRefusal::Inviter)
+    );
+    assert_eq!(holds(group, of_admin.clone(), admin).await, Ok(()));
+
+    // Removing the invitee ends the rest.
+    let removal = desks[0].1.remove(invited).await.expect("remove");
+    store.accept(&removal.encode()).await.expect("accept");
+    assert_eq!(
+        holds(store.group().await, of_admin, admin).await,
+        Err(RequestRefusal::Removed)
+    );
+}
+
+struct ManualClock(AtomicU64);
+
+impl Clock for ManualClock {
+    fn now_unix_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A host that holds a statement for the next day on a group of these members, its clock, and an admin's desk.
+async fn stated(members: &[&Key]) -> (Arc<Freshness>, Arc<ManualClock>, Admin) {
+    let (keys, mut desks) = admins().await;
+    let clock = Arc::new(ManualClock(AtomicU64::new(1_700_000_000_000)));
+    let store = Arc::clone(&desks[0].0);
+    for member in members {
+        for (_, admin) in &desks[..2] {
+            let admission = admin.admit(*member.device_id()).await.expect("admit");
+            store.accept(&admission.encode()).await.expect("accept");
+        }
+    }
+    let freshness = Freshness::open(store, Arc::clone(&clock) as Arc<dyn Clock>)
+        .await
+        .expect("open");
+    let freshness = Arc::new(freshness);
+    let signer = Signer::new(
+        Arc::clone(&keys[0]) as Arc<dyn Identity>,
+        Arc::clone(&freshness),
+        24 * HOUR,
+    );
+    let claims = signer.propose().await.expect("propose");
+    let statement = signer.sign(&claims).await.expect("sign");
+    freshness.accept(&statement.encode()).await.expect("fresh");
+    (freshness, clock, desks.remove(0).1)
+}
+
+#[tokio::test]
+async fn an_expired_or_revoked_device_certificate_is_refused() {
+    let (member, device) = (key(), key());
+    let bearer = *device.device_id();
+    let (freshness, clock, _) = stated(&[&member]).await;
+    let now = clock.now_unix_ms();
+    let certificate = issue_device_certificate(&*member, &*clock, bearer, HOUR)
+        .await
+        .expect("certify");
+    let gate = Gate::new(Arc::clone(&freshness), Arc::new(RevocationView::new()));
+    let cleared = gate.device(bearer, &certificate).await.expect("cleared");
+    assert_eq!(cleared.member, *member.device_id());
+    // The certificate ends before the statement does.
+    let hour = u64::try_from(HOUR.as_millis()).expect("an hour");
+    assert_eq!(cleared.until, now + hour);
+
+    // It is that device's alone, and a member's.
+    assert!(matches!(
+        gate.device(*key().device_id(), &certificate).await,
+        Err(GateRefusal::Certificate(_))
+    ));
+    let strangers = issue_device_certificate(&*key(), &*clock, bearer, HOUR)
+        .await
+        .expect("certify");
+    assert_eq!(
+        gate.device(bearer, &strangers).await,
+        Err(GateRefusal::NotAMember)
+    );
+
+    let entry = mint_revocation_entry(
+        &*member,
+        device_certificate_id(member.device_id(), &bearer),
+        now,
+    )
+    .await
+    .expect("revoke");
+    let mut revoked = RevocationView::new();
+    revoked
+        .verify_and_insert(&entry, &*member)
+        .await
+        .expect("insert");
+    assert!(matches!(
+        Gate::new(freshness, Arc::new(revoked))
+            .device(bearer, &certificate)
+            .await,
+        Err(GateRefusal::Certificate(CredentialRefusal::Token(
+            TokenRejection::Revoked { .. }
+        )))
+    ));
+
+    clock.0.fetch_add(hour, Ordering::SeqCst);
+    assert!(matches!(
+        gate.device(bearer, &certificate).await,
+        Err(GateRefusal::Certificate(CredentialRefusal::Token(
+            TokenRejection::Expired { .. }
+        )))
+    ));
+}
+
+/// A token from `issuer` to `bearer`, passed on from `parent` if there is one.
+async fn passed(
+    issuer: &Key,
+    clock: &ManualClock,
+    bearer: &Key,
+    parent: Option<&CoseSign1>,
+    further: u64,
+) -> CoseSign1 {
+    let hour = u64::try_from(HOUR.as_millis()).expect("an hour");
+    mint_capability_token(MintCapabilityToken {
+        identity: &**issuer,
+        clock,
+        token_id: vec![u8::try_from(further).expect("few"); 16],
+        bearer: *bearer.device_id(),
+        capability: CapabilityVerb("example.com/pool:work".to_owned()),
+        scope: CapabilityScope {
+            kind: "example.com".to_owned(),
+            path: None,
+        },
+        expires: clock.now_unix_ms() + hour,
+        not_before: None,
+        delegations_remaining: Some(further),
+        parent,
+        conditions: None,
+        authorised_by: None,
+        grants_capability: None,
+        requests_capability: None,
+    })
+    .await
+    .expect("mint")
+}
+
+#[tokio::test]
+async fn removing_whoever_passed_a_token_on_voids_it_and_all_that_rests_on_it() {
+    let (owner, ann, bob, cat) = (key(), key(), key(), key());
+    let (freshness, clock, admin) = stated(&[&ann, &bob, &cat]).await;
+    let gate = Gate::new(Arc::clone(&freshness), Arc::new(RevocationView::new()));
+    let to_ann = passed(&owner, &clock, &ann, None, 2).await;
+    let to_bob = passed(&ann, &clock, &bob, Some(&to_ann), 1).await;
+    let to_cat = passed(&bob, &clock, &cat, Some(&to_bob), 0).await;
+    let (ann, bob, cat) = (*ann.device_id(), *bob.device_id(), *cat.device_id());
+    // The owner, who gave the first, need not be a member.
+    let delegated = gate.delegation(&to_cat, cat).await.expect("holds");
+    assert_eq!(delegated.root, *owner.device_id());
+
+    // Ann is not whom Cat has it from, and removing her ends it nevertheless.
+    let removal = admin.remove(ann).await.expect("remove");
+    freshness
+        .store()
+        .accept(&removal.encode())
+        .await
+        .expect("accept");
+    for (token, bearer) in [(&to_bob, bob), (&to_cat, cat)] {
+        assert_eq!(
+            gate.delegation(token, bearer).await,
+            Err(GateRefusal::DelegatorRemoved(ann))
+        );
+    }
+    assert_eq!(
+        gate.delegation(&to_ann, ann).await,
+        Err(GateRefusal::NotAMember)
+    );
+    // They are members still, and lost only what rested on her.
+    assert!(gate.member(cat).await.is_ok());
+
+    clock.0.fetch_add(24 * 60 * 60 * 1000, Ordering::SeqCst);
+    assert!(matches!(
+        gate.delegation(&to_cat, cat).await,
+        Err(GateRefusal::StatementExpired { .. })
     ));
 }
