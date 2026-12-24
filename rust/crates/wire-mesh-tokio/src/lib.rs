@@ -12,6 +12,7 @@
 //! - Implementation of `fabric_traits::MeshTransport`
 
 pub mod cluster_rpc;
+mod connection;
 mod events;
 mod lane;
 #[cfg(test)]
@@ -25,6 +26,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
+use connection::{Outbox, Shared};
 use events::Events;
 use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::identity::HostId;
@@ -38,9 +40,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use wire_mesh_core::adapters::listener::{accept_until_fatal, ListenerStatus};
-use wire_mesh_core::adapters::{
-    AuthenticatedAcceptor, AuthenticatedStream, SystemClock, TlsIdentity, TlsTransport,
-};
+use wire_mesh_core::adapters::{AuthenticatedAcceptor, SystemClock, TlsIdentity, TlsTransport};
 use wire_mesh_core::ports::Stopped;
 use wire_mesh_core::ports::{Clock, CoreError};
 use wire_mesh_domains::DomainMux;
@@ -48,7 +48,9 @@ use wire_mesh_kernel::cose::{CapabilityVerifier, CoseSign1, PublicKey, Verificat
 use wire_mesh_kernel::frame::{
     BinaryFrameHeader, FramePayload, GossipSubFrame, Opcode, RelaySubFrame, FRAME_HEADER_LEN,
 };
-use wire_mesh_kernel::state::{compute_resume_mac, KernelAction, KernelEvent, MeshKernel};
+use wire_mesh_kernel::state::{
+    compute_resume_mac, KernelAction, KernelEvent, MeshKernel, RELAY_AUDIENCE,
+};
 use wire_mesh_wire::identity::DeviceId;
 
 /// How far ahead of this host's clock a token's start may be, since the two hosts' clocks differ.
@@ -57,7 +59,7 @@ const MAX_CLOCK_SKEW_MS: u64 = 30_000;
 /// The code of the `CLOSE` that tells a peer its frame was refused.
 const CLOSE_REFUSED: u16 = 1;
 
-/// The exporter label of a stream's resume key.
+/// The exporter label of the key that authenticates resuming a stream. Only the two ends of the connection it was opened on can derive it.
 const RESUME_KEY_LABEL: &[u8] = b"EXPORTER-wire-mesh-stream-resume";
 
 /// The most connections kept from one peer. It needs one for each lane, and those it has replaced may not have been seen to end.
@@ -250,8 +252,16 @@ fn core_error(error: CoreError) -> FabricError {
     FabricError::Transport(error.to_string())
 }
 
-/// The connections being served from each peer, oldest first, and how to end each.
-type Connections = Arc<StdMutex<BTreeMap<HostId, VecDeque<Arc<Notify>>>>>;
+/// A connection being served.
+#[derive(Debug)]
+struct Served {
+    /// Notified when the connection is to end.
+    ended: Notify,
+    outbox: Outbox,
+}
+
+/// The connections being served from each peer, oldest first. The oldest is the one its circuits run on.
+type Connections = BTreeMap<HostId, VecDeque<Arc<Served>>>;
 
 type OobPskQueue = Arc<StdMutex<VecDeque<(HostId, Vec<u8>)>>>;
 
@@ -265,7 +275,7 @@ pub struct TokioMeshTransport {
     kernel: Arc<StdMutex<MeshKernel>>,
     domains: Arc<StdMutex<DomainMux>>,
     peers: Arc<StdMutex<BTreeMap<HostId, PeerLanes>>>,
-    connections: Connections,
+    connections: Arc<StdMutex<Connections>>,
     streams: Streams,
     events: Arc<Events>,
     inbound_psk_oob: OobPskQueue,
@@ -339,42 +349,84 @@ impl TokioMeshTransport {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether this host has a reason to keep a connection from `peer`: it was told of the peer, or has a stream with it.
+    /// Whether this host has a reason to keep a connection from `peer`: it was told of the peer, or has a stream with it or a circuit for it.
     fn knows(&self, peer: HostId) -> bool {
         self.peers().contains_key(&peer)
-            || self
-                .kernel()
-                .is_ok_and(|k| k.is_trusted(&peer.0) || k.has_stream_with(&peer.0))
+            || self.kernel().is_ok_and(|k| {
+                k.is_trusted(&peer.0)
+                    || k.has_stream_with(&peer.0)
+                    || k.relay_hub.has_circuit(&peer.0)
+            })
     }
 
-    fn connections(&self) -> std::sync::MutexGuard<'_, BTreeMap<HostId, VecDeque<Arc<Notify>>>> {
+    fn connections(&self) -> std::sync::MutexGuard<'_, Connections> {
         // No code panics while it holds this.
         self.connections
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Counts a connection from `peer`, ending its oldest if it now has too many. Resolving the result means that this one is to end.
-    fn connection_started(&self, peer: HostId) -> Arc<Notify> {
-        let ended = Arc::new(Notify::new());
+    /// Counts a connection from `peer`, which `outbox` writes to, ending its oldest if it now has too many.
+    fn connection_started(&self, peer: HostId, outbox: Outbox) -> FabricResult<Arc<Served>> {
+        let started = Arc::new(Served {
+            ended: Notify::new(),
+            outbox,
+        });
         let mut connections = self.connections();
         let from_peer = connections.entry(peer).or_default();
-        from_peer.push_back(Arc::clone(&ended));
+        let before = from_peer.front().cloned();
+        from_peer.push_back(Arc::clone(&started));
         if from_peer.len() > MAX_CONNECTIONS_PER_PEER {
             if let Some(oldest) = from_peer.pop_front() {
-                oldest.notify_one();
+                oldest.ended.notify_one();
             }
         }
-        ended
+        self.circuits_moved(peer, before.as_ref(), from_peer.front())?;
+        Ok(started)
     }
 
-    fn connection_ended(&self, peer: HostId, connection: &Arc<Notify>) {
+    fn connection_ended(&self, peer: HostId, connection: &Arc<Served>) -> FabricResult<()> {
         let mut connections = self.connections();
-        if let Some(from_peer) = connections.get_mut(&peer) {
-            from_peer.retain(|open| !Arc::ptr_eq(open, connection));
-            if from_peer.is_empty() {
-                connections.remove(&peer);
-            }
+        let Some(from_peer) = connections.get_mut(&peer) else {
+            return Ok(());
+        };
+        let before = from_peer.front().cloned();
+        from_peer.retain(|open| !Arc::ptr_eq(open, connection));
+        self.circuits_moved(peer, before.as_ref(), from_peer.front())?;
+        if from_peer.is_empty() {
+            connections.remove(&peer);
+        }
+        Ok(())
+    }
+
+    /// Tells the relay when the connection that `peer`'s circuits run on is another one. Data already on the old one may be lost, so its circuits end with it. The caller holds the lock on the connections, so the relay hears of changes in the order they happen.
+    fn circuits_moved(
+        &self,
+        peer: HostId,
+        before: Option<&Arc<Served>>,
+        now: Option<&Arc<Served>>,
+    ) -> FabricResult<()> {
+        if before.map(Arc::as_ptr) == now.map(Arc::as_ptr) {
+            return Ok(());
+        }
+        let mut kernel = self.kernel()?;
+        if before.is_some() {
+            kernel.handle_event(KernelEvent::PeerDisconnected { peer: peer.0 });
+        }
+        if now.is_some() {
+            kernel.handle_event(KernelEvent::PeerConnected { peer: peer.0 });
+        }
+        Ok(())
+    }
+
+    /// Leaves `frame` for the connection that `peer`'s circuits run on. A peer that has gone gets none: its circuits went with it.
+    async fn pass_on(&self, peer: HostId, frame: FramePayload) {
+        let connection = self
+            .connections()
+            .get(&peer)
+            .and_then(|from_peer| from_peer.front().cloned());
+        if let Some(connection) = connection {
+            let _ = connection.outbox.send(frame).await;
         }
     }
 
@@ -420,28 +472,37 @@ impl TokioMeshTransport {
         acceptor: AuthenticatedAcceptor,
         socket: TcpStream,
     ) -> FabricResult<()> {
-        let mut stream = acceptor.accept(socket).await.map_err(core_error)?;
+        let stream = acceptor.accept(socket).await.map_err(core_error)?;
         let peer_id = HostId(stream.peer_device_id().0);
-        let replaced = self.connection_started(peer_id);
+        let mut stream = Shared::new(stream);
+        let (outbox, mut writer) = Outbox::open(stream.clone());
+        let connection = self.connection_started(peer_id, outbox.clone())?;
         let mut known = false;
         let served = tokio::select! {
-            served = self.serve_peer(&mut stream, peer_id, &mut known) => Some(served),
-            () = replaced.notified() => None,
+            served = self.serve_peer(&mut stream, &outbox, peer_id, &mut known) => Some(served),
+            // The peer stopped taking frames, or has gone.
+            _ = &mut writer => Some(Ok(())),
+            () = connection.ended.notified() => None,
         };
-        self.connection_ended(peer_id, &replaced);
+        self.connection_ended(peer_id, &connection)?;
         let Some(served) = served else {
-            // It may have been stopped inside a frame, so nothing can be written after it.
+            writer.abort();
             return Err(FabricError::Denied("too many connections".into()));
         };
         let reason = match &served {
-            Ok(()) => "tcp peer eof/nat reset".to_owned(),
+            Ok(()) => {
+                writer.abort();
+                "tcp peer eof/nat reset".to_owned()
+            }
             Err(refusal) => {
                 let close = FramePayload::Close {
                     code: CLOSE_REFUSED,
                     reason: refusal.to_string(),
                 };
                 // The peer may have gone already, and the connection ends either way.
-                let _ = write_kernel_frame(&mut stream, &close).await;
+                let _ = outbox.send(close).await;
+                drop((outbox, connection));
+                let _ = writer.await;
                 let _ = stream.shutdown().await;
                 refusal.to_string()
             }
@@ -456,12 +517,13 @@ impl TokioMeshTransport {
     /// Handles frames from `from_id` until the connection ends, or until one is refused, which is the error. A peer this host does not [know](Self::knows) is refused large frames, and refused altogether once its time is up. Sets `known` if it knew the peer at any point.
     async fn serve_peer(
         &self,
-        socket: &mut AuthenticatedStream,
+        socket: &mut Shared,
+        outbox: &Outbox,
         from_id: HostId,
         known: &mut bool,
     ) -> FabricResult<()> {
         // The peer needs this before it opens a stream, so it does not wait for the peer's own.
-        write_kernel_frame(socket, &self.hello()).await?;
+        outbox.send(self.hello()).await?;
         let mut greeted = false;
         let mut probation = Probation::new(self.limits.probation);
         loop {
@@ -514,7 +576,7 @@ impl TokioMeshTransport {
             } = &frame
             {
                 self.admit_stream(from_id, stream_id, domain_id, cap_cose1_cbor)?;
-                let session_key = Self::resume_key(socket, stream_id)?;
+                let session_key = socket.export_key(RESUME_KEY_LABEL, stream_id)?;
                 Some((*stream_id, *qos_class, domain_id.clone(), session_key))
             } else {
                 None
@@ -527,7 +589,7 @@ impl TokioMeshTransport {
                 }
             }
 
-            let actions = {
+            let mut actions = VecDeque::from({
                 let mut k = self.kernel()?;
                 let mut actions = Vec::new();
                 if let Some((stream_id, qos_class, domain_id, session_key)) = opening {
@@ -548,12 +610,34 @@ impl TokioMeshTransport {
                     frame,
                 }));
                 actions
-            };
+            });
 
-            for action in actions {
+            while let Some(action) = actions.pop_front() {
                 match action {
-                    KernelAction::SendFrame { frame: reply, .. } => {
-                        write_kernel_frame(socket, &reply).await?;
+                    KernelAction::SendFrame { to_peer, frame } if to_peer == from_id.0 => {
+                        outbox.send(frame).await?;
+                    }
+                    KernelAction::SendFrame { to_peer, frame } => {
+                        self.pass_on(HostId(to_peer), frame).await;
+                    }
+                    KernelAction::CircuitRequested {
+                        target_peer,
+                        cap_cose1_cbor,
+                        ..
+                    } => {
+                        // A peer whose token is refused is told nothing, as for any other circuit it may not have.
+                        if self
+                            .verify_token(from_id, RELAY_AUDIENCE, &cap_cose1_cbor)
+                            .is_ok()
+                        {
+                            actions.extend(self.kernel()?.handle_event(
+                                KernelEvent::AdmitCircuit {
+                                    from_peer: from_id.0,
+                                    target_peer,
+                                    fresh_id: rand::random(),
+                                },
+                            ));
+                        }
                     }
                     KernelAction::StreamOpened {
                         stream_id,
@@ -648,7 +732,7 @@ impl TokioMeshTransport {
         Ok(())
     }
 
-    /// Refuses `peer` a stream in `domain_id` unless `cap_token` is a capability token a trusted issuer signed for `peer` with that domain as its audience, valid now, not revoked, allowed in this host's region and not used before.
+    /// Refuses `peer` the stream `stream_id` in `domain_id` unless the id is one it may choose and `cap_token` [is its own](Self::verify_token) for that domain.
     fn admit_stream(
         &self,
         peer: HostId,
@@ -661,6 +745,11 @@ impl TokioMeshTransport {
                 "a stream id must start with its opener's host id".into(),
             ));
         }
+        self.verify_token(peer, domain_id, cap_token)
+    }
+
+    /// Refuses `cap_token` unless a trusted issuer signed it for `peer` with `audience` as its audience, and it is valid now, not revoked, allowed in this host's region and not used before.
+    fn verify_token(&self, peer: HostId, audience: &str, cap_token: &[u8]) -> FabricResult<()> {
         let envelope: CoseSign1 = minicbor::decode(cap_token)
             .map_err(|e| FabricError::Denied(format!("capability token: {e}")))?;
         let mut admission = self.admission()?;
@@ -675,7 +764,7 @@ impl TokioMeshTransport {
                 &VerificationParams {
                     now_ms: SystemClock.now_unix_ms(),
                     max_clock_skew_ms: MAX_CLOCK_SKEW_MS,
-                    expected_audience: domain_id,
+                    expected_audience: audience,
                     presenter_id: peer.0,
                     target_region: Some(&self.local_region),
                     trusted_keys: issuers,
@@ -685,16 +774,6 @@ impl TokioMeshTransport {
             )
             .map_err(|refused| FabricError::Denied(refused.to_string()))?;
         Ok(())
-    }
-
-    /// The key that authenticates resuming a stream opened on `connection`. Only that connection's two ends can derive it.
-    fn resume_key(
-        connection: &AuthenticatedStream,
-        stream_id: &[u8; 16],
-    ) -> FabricResult<[u8; 32]> {
-        connection
-            .export_key(RESUME_KEY_LABEL, stream_id)
-            .map_err(core_error)
     }
 
     /// Connect or register a peer socket address for lazy 3-lane establishment. A lane opens only to a host that proves it is `peer_id`.
@@ -898,6 +977,11 @@ impl TokioMeshTransport {
             )));
         }
         Ok(())
+    }
+
+    /// How many circuits this host is relaying.
+    pub fn circuits(&self) -> FabricResult<usize> {
+        Ok(self.kernel()?.relay_hub.circuits())
     }
 
     /// Bind a local UDP hole-punch socket and perform bidirectional loopback probe validation.
