@@ -51,7 +51,7 @@ pub enum Source {
 pub struct Rules {
     /// What may be done here on the word of each. The owner is listed like anyone else.
     pub honours: BTreeMap<Source, Vec<Right>>,
-    /// Members who get nothing here and through whom nobody gets anything, whoever grants it.
+    /// Members and devices that get nothing here, whoever grants it. Through a blocked member nobody else gets anything either.
     pub blocked: BTreeSet<DeviceId>,
 }
 
@@ -319,6 +319,9 @@ impl Federation {
         )
         .await
         .map_err(GrantRefusal::Certificate)?;
+        if rules.blocked.contains(&device) {
+            return Err(GrantRefusal::Blocked(device));
+        }
         let granted = self
             .check(credential, certified.member, wanted, rules)
             .await?;

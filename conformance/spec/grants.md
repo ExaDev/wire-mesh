@@ -46,7 +46,7 @@ A host is shown a credential by a member whose device its connection authenticat
 4. Whoever shows the credential, and whoever made each link that has a `parent`, had it to use or pass on: they are the `bearer`, or a member of the group that is. An admin is a member only if admitted.
 5. The host has a current statement ([`freshness.md`](freshness.md)) of every group that made a grant in the chain or that somebody acted as a member of. One of them is not enough.
 6. What is asked for has the `capability` and is within the `scope` of the last link.
-7. The owner's own rules allow it on the word of whoever made the first link, and block neither the member who shows it nor any who passed it on. By default they allow nothing.
+7. The owner's own rules allow it on the word of whoever made the first link, and block neither the member who shows it, nor the device they show it from, nor any who passed it on. By default they allow nothing.
 
 A removal from any of those groups therefore ends what the removed member held and what they passed on, at every host that hears of it, and at one that is cut off when the window has passed. So does a withdrawal, which is completed as a removal is.
 
