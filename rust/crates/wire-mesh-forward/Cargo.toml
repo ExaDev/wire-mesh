@@ -1,0 +1,23 @@
+[package]
+name = "wire-mesh-forward"
+description = "Carries a TCP or HTTP connection to a service on another peer over a mesh stream, to the services and callers its owner allows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+
+[dependencies]
+wire-mesh-wire = { path = "../wire-mesh-wire" }
+wire-mesh-core = { path = "../wire-mesh-core" }
+async-trait = { workspace = true }
+rand = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+wire-mesh-relay = { path = "../wire-mesh-relay" }
+
+[lints]
+workspace = true
