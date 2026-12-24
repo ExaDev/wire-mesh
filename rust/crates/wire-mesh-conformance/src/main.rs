@@ -32,6 +32,7 @@
 //! Vector files are resolved from `CARGO_MANIFEST_DIR` so the working
 //! directory never matters. Any failure prints the vector's name and how
 //! it differs, and exits non-zero.
+#![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
 use std::path::PathBuf;

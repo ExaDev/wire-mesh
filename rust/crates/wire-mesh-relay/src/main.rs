@@ -16,6 +16,7 @@
 //! ```
 //!
 //! A grant and a ticket are printed as one line of hexadecimal. Neither is a secret: only the device it names can use it.
+#![forbid(unsafe_code)]
 
 mod home;
 

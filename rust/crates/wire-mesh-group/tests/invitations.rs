@@ -1,4 +1,5 @@
 //! What a group takes from invitations: a redeemed one makes a request that admins answer, and no member, and a removal ends what an invitation, a device certificate or a delegation gave.
+#![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};

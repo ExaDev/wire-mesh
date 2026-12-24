@@ -1,4 +1,5 @@
 //! A cluster RPC node serves a request only on the connection its sender authenticated.
+#![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};

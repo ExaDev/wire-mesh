@@ -3,6 +3,7 @@
 //! - NAT-drop + 1-RTT keyed `0x0A STREAM_RESUME` replay over freshly reconnected TCP socket
 //! - Physical-underlay-only `PSK_*` guard refusing `wg-*` interfaces
 //! - UDP hole-punch loopback probe + `residency_allow` on relay offers
+#![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
 

@@ -9,7 +9,7 @@
 //! A group deals with another, or with someone in none, by a [`GroupGrant`] (`conformance/spec/grants.md`), which the admin chain names and whose bearers can pass it on as far as it says. A host asks its [`Federation`] whether a [`Credential`] holds, which takes a current statement of every group it rests on, and what the host's owner allows by [`Rules`].
 //!
 //! Nothing here opens a port or starts a task. A record is bytes that prove themselves, so any channel may carry it and anyone may pass it on. `Exchange` passes records, and what the signers signed, over sessions the caller has.
-
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 mod admin;

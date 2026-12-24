@@ -1,5 +1,5 @@
 //! A hub that has every connection prove its device, used by the clients of this crate over real transports.
-
+#![forbid(unsafe_code)]
 #![cfg(all(feature = "websocket", feature = "tls"))]
 
 use std::sync::Arc;

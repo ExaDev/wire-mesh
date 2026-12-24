@@ -1,4 +1,5 @@
 //! The program as its users run it: one process for the relay and one for each device, on this machine.
+#![forbid(unsafe_code)]
 
 use std::io::{BufRead, BufReader, Lines};
 use std::path::{Path, PathBuf};

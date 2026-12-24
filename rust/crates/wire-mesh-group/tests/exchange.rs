@@ -1,4 +1,5 @@
 //! Removals, and what signers sign, passed between devices over mutual TLS on this machine.
+#![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -20,6 +20,7 @@
 //! defines on the Rust side) is responsible for persisting them before the
 //! round-1 response leaves the device -- exactly the same storage-boundary
 //! separation the Rust side keeps.
+#![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 

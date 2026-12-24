@@ -29,6 +29,7 @@
 //! two devices that actually sign -- B held a share of the OLD group, D
 //! never held any share before the reshare, so together they are exactly
 //! "two devices that never held a share together before the reshare".
+#![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};

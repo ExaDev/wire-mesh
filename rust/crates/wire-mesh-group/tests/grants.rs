@@ -1,4 +1,5 @@
 //! The rules of `conformance/spec/grants.md`: one arrangement in which a grant holds, and for each rule one change to it that is refused for that reason.
+#![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};

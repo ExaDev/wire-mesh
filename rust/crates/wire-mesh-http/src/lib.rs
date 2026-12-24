@@ -3,7 +3,7 @@
 //! The caller makes the [`REQUEST_HEADER`] of each request with [`sign_request`], for the one device it is meant for. The service checks it with a [`RequestVerifier`], which also says which device asked, and decides from that what the device may do.
 //!
 //! A signature says who asks and that nobody changed the request. It hides nothing, and the answer is not signed: over a network others can read or change, use TLS or a mesh session.
-
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 use std::collections::HashMap;

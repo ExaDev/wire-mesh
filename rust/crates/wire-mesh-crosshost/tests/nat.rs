@@ -1,4 +1,5 @@
 //! Two peers behind NATs of their own that share only a hub, in network namespaces with the kernel's NAT between them. It changes the namespaces of the machine it runs on and needs root, so it runs only when asked for: `just -f rust/crates/wire-mesh-crosshost/justfile nat`.
+#![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader, Write};

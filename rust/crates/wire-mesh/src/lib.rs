@@ -3,7 +3,7 @@
 //! Re-exports the canonical CBOR wire layer (`wire`), the core ports/domain/adapters
 //! runtime (`core` plus top-level `adapters`, `domain`, and `ports`), and the
 //! FROST threshold signing layer (`threshold`, enabled via the `threshold` feature).
-
+#![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub use wire_mesh_core as core;

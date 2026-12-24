@@ -22,7 +22,7 @@
 //! The crate is `alloc`-only with no async, crypto, or serde dependencies:
 //! the codec layer stays portable to embedded and WASM targets, and any
 //! crypto lives behind `wire-mesh-core`'s `Identity` port.
-
+#![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod bulk;

@@ -15,6 +15,7 @@
 //! unification that never reaches the wasm crate, since it depends on
 //! `wire-mesh-threshold` as an ordinary dependency and never builds this
 //! crate's own tests.
+#![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};

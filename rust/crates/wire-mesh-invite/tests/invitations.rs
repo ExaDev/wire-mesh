@@ -1,4 +1,5 @@
 //! Invitations between peers over real connections on this machine: mutual TLS between the two, and a relay that both must be admitted to.
+#![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};

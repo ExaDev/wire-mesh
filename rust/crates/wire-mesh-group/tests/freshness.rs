@@ -1,4 +1,5 @@
 //! The rules of `conformance/spec/freshness.md`, one test for each promise and one for each way to break it.
+#![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};

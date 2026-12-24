@@ -1,4 +1,5 @@
 //! Who a relay serves, over real mutual TLS connections on this machine.
+#![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
