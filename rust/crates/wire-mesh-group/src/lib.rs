@@ -6,6 +6,8 @@
 //!
 //! Records say who is a member, and not that they are all there are. [`Freshness`] (`conformance/spec/freshness.md`) holds the statements of the group's freshness signers that they are current, and says when a removal is complete, which means that no later statement can leave it out. [`Signer`] signs for one of them. Before a host takes work from a member, or sends them any, it asks its [`Gate`].
 //!
+//! A group deals with another, or with someone in none, by a [`GroupGrant`] (`conformance/spec/grants.md`), which the admin chain names and whose bearers can pass it on as far as it says. A host asks its [`Federation`] whether a [`Credential`] holds, which takes a current statement of every group it rests on, and what the host's owner allows by [`Rules`].
+//!
 //! Nothing here opens a port or starts a task. A record is bytes that prove themselves, so any channel may carry it and anyone may pass it on. `Exchange` passes records, and what the signers signed, over sessions the caller has.
 
 #![deny(missing_docs)]
@@ -13,8 +15,10 @@
 mod admin;
 #[cfg(feature = "invitations")]
 mod exchange;
+mod federation;
 mod freshness;
 mod gate;
+mod grant;
 mod group;
 mod record;
 #[cfg(feature = "invitations")]
@@ -25,11 +29,13 @@ mod store;
 
 pub use admin::{Admin, AdminError};
 #[cfg(feature = "invitations")]
-pub use exchange::{Exchange, ExchangeError, ExchangeHandler, GROUP_RECORDS_VERB};
+pub use exchange::{records_right, Exchange, ExchangeError, ExchangeHandler, GROUP_RECORDS_VERB};
+pub use federation::{Federation, GrantRefusal, Granted, Right, Rules, Source};
 pub use freshness::{
     Completion, Freshness, FreshnessError, Office, PendingChange, SignerRefusal, Standing,
 };
 pub use gate::{Cleared, Delegated, Gate, GateRefusal};
+pub use grant::{Credential, GrantError, GroupGrant, PassOn, MAX_CREDENTIAL_BYTES};
 pub use group::{Accepted, Conflict, Fork, Group, Heads, MembershipChange, Refusal};
 pub use record::{
     Action, AdminClaims, Claims, EntryClaims, GrantHash, GroupId, Place, Record, RecordError,

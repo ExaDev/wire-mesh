@@ -117,4 +117,6 @@ pub use session::{
 pub use stream::{
     ByteStream, StreamError, StreamEvent, StreamExit, StreamHost, DEFAULT_STREAM_WINDOW,
 };
-pub use tokens::{verify_capability_token, TokenRejection, TokenVerdict};
+pub use tokens::{
+    verify_capability_token, verify_link, widening, Limits, TokenRejection, TokenVerdict, Widening,
+};

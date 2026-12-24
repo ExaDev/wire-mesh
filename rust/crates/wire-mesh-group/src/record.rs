@@ -111,7 +111,7 @@ pub struct Terms {
     pub member_threshold: usize,
     /// Who signs statements that the records a host holds are current: one, or 3f+1.
     pub freshness_signers: BTreeSet<DeviceId>,
-    /// The grants in force in the group's name. A grant is withdrawn by a record that leaves it out.
+    /// The grants in force in the group's name, each a [`GroupGrant`](crate::GroupGrant). A grant is withdrawn by a record that leaves it out.
     pub grants: BTreeSet<GrantHash>,
 }
 

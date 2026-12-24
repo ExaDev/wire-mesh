@@ -268,7 +268,7 @@ impl Signer {
         Ok(acknowledged)
     }
 
-    /// Does what waits for this signer: it stops for a change of the signers, or acknowledges the removals that are not complete. A key that is no signer's in office, or has stopped, has nothing to do.
+    /// Does what waits for this signer: it stops for a change of the signers, or acknowledges the removals that are not complete, and the records that withdraw a grant. A key that is no signer's in office, or has stopped, has nothing to do.
     ///
     /// # Errors
     ///

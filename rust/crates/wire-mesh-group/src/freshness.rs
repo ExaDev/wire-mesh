@@ -651,6 +651,17 @@ impl Freshness {
         (group, standing)
     }
 
+    /// The group with everyone its records name, by whom they may be shown: its members, its admins and its signers.
+    #[cfg(feature = "invitations")]
+    pub(crate) async fn named(&self) -> (Group, BTreeSet<DeviceId>) {
+        let (group, service) = self.view().await;
+        let mut named = group.members();
+        named.extend(group.terms().admins.keys());
+        named.extend(&group.terms().freshness_signers);
+        named.extend(&service.current.signers);
+        (group, named)
+    }
+
     /// All that is kept, for another device to take in this order. The statement comes last, because it can need stops.
     #[cfg(feature = "invitations")]
     pub(crate) async fn signer_records(&self) -> Vec<SignerRecord> {
@@ -696,7 +707,7 @@ impl Freshness {
         Some(service.completion(&group, &state.vouched, record))
     }
 
-    /// The removals, of members and of admins, that count and are not complete by the acknowledgements held here.
+    /// The removals, of members and of admins, and the records that withdraw a grant, that count and are not complete by the acknowledgements held here.
     pub async fn incomplete_removals(&self) -> Vec<RecordHash> {
         let state = self.state.lock().await;
         let group = self.store.group().await;
