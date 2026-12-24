@@ -654,6 +654,16 @@ mod tests {
     use wire_mesh_core::ports::Identity;
     use wire_mesh_wire::{decode_frame, Frame};
 
+    /// A group whose one admin is its one signer as well.
+    async fn founded() -> (Arc<NodeIdentity>, Record) {
+        let key = Arc::new(NodeIdentity::generate_ed25519());
+        let terms = Terms::new([key.identity_key().clone()], 1, [*key.device_id()]);
+        let founding = Record::sign(&*key, AdminClaims::founding([5; 16], terms).into())
+            .await
+            .expect("sign");
+        (key, founding)
+    }
+
     async fn keeping(key: &Arc<NodeIdentity>, founding: &Record) -> Exchange {
         let verifier: Arc<dyn Identity> = Arc::clone(key) as _;
         let store = GroupStore::found(
@@ -672,11 +682,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_device_is_not_sent_what_both_have() {
-        let key = Arc::new(NodeIdentity::generate_ed25519());
-        let terms = Terms::new([key.identity_key().clone()], 1, [*key.device_id()]);
-        let founding = Record::sign(&*key, AdminClaims::founding([5; 16], terms).into())
-            .await
-            .expect("sign");
+        let (key, founding) = founded().await;
         let (ahead, behind) = (
             keeping(&key, &founding).await,
             keeping(&key, &founding).await,
@@ -704,6 +710,25 @@ mod tests {
         // One that is ahead by four names the third and the seventh back, so it gets four it has and not the log.
         let message = behind.message(Some(&own), &start).await;
         assert_eq!(message.records, log[13..shared]);
+    }
+
+    #[tokio::test]
+    async fn an_acknowledgement_that_a_later_one_covers_is_offered_no_more() {
+        let (key, founding) = founded().await;
+        let desk = keeping(&key, &founding).await;
+        let admin = Admin::new(Arc::clone(&key) as _, Arc::clone(desk.store()));
+        let signer = Signer::new(
+            Arc::clone(&key) as _,
+            Arc::clone(&desk.freshness),
+            ANSWER_TIMEOUT,
+        );
+        for n in 0..3 {
+            admin.remove(DeviceId([n; 32])).await.expect("remove");
+            signer.attend().await.expect("acknowledge");
+            let held = desk.message(None, &Progress::default()).await.held;
+            assert_eq!(held.signer_records.len(), 1);
+        }
+        assert!(desk.freshness.incomplete_removals().await.is_empty());
     }
 
     #[test]

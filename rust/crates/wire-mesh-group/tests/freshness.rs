@@ -1078,7 +1078,7 @@ async fn a_signer_kept_through_a_change_is_counted_apart_in_each_set() {
         record: removal.hash(),
     };
     pool.host
-        .shown(&vouched(&[&pool.signers[2], &pool.signers[3]], old).await)
+        .shown(&vouched(&[&pool.signers[2], &pool.signers[3]], old.clone()).await)
         .await
         .expect("counted for the old set");
     assert_eq!(
@@ -1088,6 +1088,10 @@ async fn a_signer_kept_through_a_change_is_counted_apart_in_each_set() {
             needed: 3
         }
     );
+    // What it said in the old set is another word than in the new, and makes three there.
+    let before = vouched(&[&pool.signers[0]], old).await;
+    assert_eq!(pool.host.shown(&before).await, Ok(Accepted::MoreSignatures));
+    assert_eq!(pool.host.completion(&removal).await, Completion::Complete);
 }
 
 #[tokio::test]
