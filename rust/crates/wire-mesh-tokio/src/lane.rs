@@ -10,11 +10,11 @@ use std::time::Duration;
 use fabric_schema::identity::HostId;
 use fabric_traits::{FabricError, FabricResult};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::AbortHandle;
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{timeout, timeout_at, Instant};
 use wire_mesh_core::adapters::AuthenticatedStream;
-use wire_mesh_kernel::frame::FramePayload;
+use wire_mesh_kernel::frame::{FramePayload, Greeting};
 
 use crate::{read_kernel_frame, write_kernel_frame, Inbox};
 
@@ -91,6 +91,23 @@ fn end(shared: &StdMutex<State>, reason: String) {
     state.pings.clear();
 }
 
+/// Reads the `HELLO` that `peer` must send before anything else.
+async fn greeting(stream: &mut Shared, peer: HostId) -> FabricResult<Greeting> {
+    match read_kernel_frame(stream).await? {
+        FramePayload::Hello {
+            version,
+            capabilities_bits,
+            node_id,
+            ..
+        } if node_id == peer.0 => Greeting::from_peer(version, capabilities_bits)
+            .map_err(|error| FabricError::Denied(error.to_string())),
+        FramePayload::Close { reason, .. } => Err(FabricError::Denied(reason)),
+        _ => Err(FabricError::Denied(
+            "the peer did not announce itself first".into(),
+        )),
+    }
+}
+
 /// Ends the connection if it is dropped before the frame is written, since nothing can follow part of a frame.
 struct Writing<'a> {
     state: &'a StdMutex<State>,
@@ -112,6 +129,8 @@ pub(crate) struct Lane {
     writing: AsyncMutex<()>,
     state: Arc<StdMutex<State>>,
     reader: AbortHandle,
+    /// What the peer announced, once it has. The reader drops the other half when the connection ends.
+    greeting: watch::Receiver<Option<Greeting>>,
     /// How long [`Lane::settle`] lets the peer send nothing.
     silence: Duration,
 }
@@ -138,7 +157,14 @@ impl Lane {
         let shared = Arc::new(StdMutex::new(State::default()));
         let mut inbound = connection.clone();
         let reading = Arc::clone(&shared);
+        let (announced, announcement) = watch::channel(None);
         let reader = tokio::spawn(async move {
+            match greeting(&mut inbound, peer).await {
+                Ok(greeting) => {
+                    announced.send_replace(Some(greeting));
+                }
+                Err(error) => return end(&reading, error.to_string()),
+            }
             let reason = loop {
                 match read_kernel_frame(&mut inbound).await {
                     Ok(FramePayload::Pong { nonce, .. }) => {
@@ -169,6 +195,7 @@ impl Lane {
             writing: AsyncMutex::new(()),
             state: shared,
             reader,
+            greeting: announcement,
             silence,
         }
     }
@@ -176,6 +203,25 @@ impl Lane {
     /// Whether the connection has ended, so that nothing more can be sent on it.
     pub(crate) fn has_ended(&self) -> bool {
         state(&self.state).ended.is_some()
+    }
+
+    /// What the peer announced in its `HELLO`. Waits for that, and fails when the connection ends first; one whose peer has sent none after `limit` ends.
+    pub(crate) async fn greeting(&self, limit: Duration) -> FabricResult<Greeting> {
+        let mut announcement = self.greeting.clone();
+        let announced = timeout(limit, announcement.wait_for(Option::is_some)).await;
+        if announced.is_err() {
+            end(&self.state, "the peer did not announce itself".to_owned());
+        }
+        announced
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|greeting| *greeting)
+            .ok_or_else(|| self.refusal())
+    }
+
+    /// Why the connection ended, as the error of a caller that was waiting on it.
+    fn refusal(&self) -> FabricError {
+        FabricError::Denied(state(&self.state).ended.clone().unwrap_or_default())
     }
 
     /// The key only this connection's two ends can derive from `label` and `context`.
@@ -230,8 +276,6 @@ impl Lane {
                 Err(_) => before = received(),
             }
         }
-        Err(FabricError::Denied(
-            state(&self.state).ended.clone().unwrap_or_default(),
-        ))
+        Err(self.refusal())
     }
 }

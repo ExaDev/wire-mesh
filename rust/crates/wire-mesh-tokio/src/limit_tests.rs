@@ -181,8 +181,8 @@ async fn a_peer_that_does_not_answer_a_dial_delays_nobody_else() {
     assert!(ended.expect("the dial never ended").unwrap().is_err());
 }
 
-#[tokio::test]
-async fn a_resume_the_peer_never_answers_ends() {
+/// Completes the TLS handshake on each connection, announces itself if `greets`, and then says nothing.
+async fn silent(greets: bool) -> (HostId, SocketAddr, JoinHandle<()>) {
     let identity = TlsIdentity::generate_p256();
     let id = HostId(identity.device_id().unwrap().0);
     let acceptor = TlsTransport::new(identity)
@@ -190,12 +190,33 @@ async fn a_resume_the_peer_never_answers_ends() {
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let _held = tokio::spawn(async move {
+    let held = tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((socket, _)) = listener.accept().await {
-            held.push(acceptor.accept(socket).await);
+            let mut connection = acceptor.accept(socket).await.unwrap();
+            if greets {
+                let hello = FramePayload::hello(id.0, REGION.to_owned(), Vec::new());
+                write_kernel_frame(&mut connection, &hello).await.unwrap();
+            }
+            held.push(connection);
         }
     });
+    (id, address, held)
+}
+
+#[tokio::test]
+async fn a_peer_that_never_announces_itself_is_given_up_on() {
+    let (id, address, _held) = silent(false).await;
+    let client = transport();
+    client.register_peer_addr(id, address).await;
+    let opened = tokio::time::timeout(PATIENCE, open(&client, id)).await;
+    assert!(opened.expect("the opening never ended").is_err());
+    assert!(client.streams().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_resume_the_peer_never_answers_ends() {
+    let (id, address, _held) = silent(true).await;
     let client = transport();
     client.register_peer_addr(id, address).await;
     let stream = open(&client, id).await.unwrap();
@@ -205,16 +226,19 @@ async fn a_resume_the_peer_never_answers_ends() {
     assert!(resumed.expect("the resume never ended").is_err());
 }
 
-/// A connection whose other end proved a key of its own and has sent nothing.
+/// A connection on which the server has announced itself and `identity`'s owner has sent nothing.
 async fn connect(
     identity: TlsIdentity,
     server: &TokioMeshTransport,
     address: SocketAddr,
 ) -> AuthenticatedStream {
-    TlsTransport::new(identity)
+    let mut connection = TlsTransport::new(identity)
         .connect_authenticated(address, DeviceId(server.local_host_id().0))
         .await
-        .unwrap()
+        .unwrap();
+    let greeting = read_kernel_frame(&mut connection).await.unwrap();
+    assert!(matches!(greeting, FramePayload::Hello { .. }));
+    connection
 }
 
 fn hello(identity: &TlsIdentity) -> FramePayload {
