@@ -63,9 +63,56 @@ jobs:
         working-directory: rust
         run: cargo run -p xtask -- check-pure-rust
 
+      - name: Generate the SDKs and use each against the golden vectors
+        working-directory: rust
+        run: cargo run --locked -p xtask -- verify-sdks
+
       - name: Every repository path the docs and comments name exists
         working-directory: rust
         run: cargo run -p xtask -- check-references
+
+  # The workspace on the other systems it supports. rust-verify is the same on Linux, with the checks that need no more than one system.
+  platforms:
+    name: ${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: macOS
+            runner: macos-latest
+          - system: Windows
+            runner: windows-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      # The golden vectors are compared byte for byte, so Git must not turn their line endings into the system's.
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # On Windows the gcc and cgo of the runner are MinGW, so the library they link is built for that target.
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: ${{ runner.os == 'Windows' && 'x86_64-pc-windows-gnu' || '' }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust
+
+      - name: Build
+        working-directory: rust
+        run: cargo build --locked --all-targets
+
+      - name: Test
+        working-directory: rust
+        run: cargo test --locked -- --test-threads=2
+
+      - name: Generate the SDKs and use each against the golden vectors
+        working-directory: rust
+        run: cargo run --locked -p xtask -- verify-sdks
 
   rust-version:
     name: rust-version floor
@@ -267,7 +314,7 @@ jobs:
 
   required-checks:
     name: Required Checks
-    needs: [rust-verify, rust-version, cargo-deny, hub, crates]
+    needs: [rust-verify, platforms, rust-version, cargo-deny, hub, crates]
     if: always()
     runs-on: ubuntu-latest
     steps:
