@@ -1,4 +1,5 @@
 //! A dialled lane is replaced once its peer closes it, and a resume takes exactly what the peer replays.
+#![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
 use std::time::Duration;

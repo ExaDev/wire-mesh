@@ -1,4 +1,5 @@
 //! A peer is the host its connection authenticated, and may open a stream only with a token issued to it and act only on its own streams.
+#![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};

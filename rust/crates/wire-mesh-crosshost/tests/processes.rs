@@ -1,4 +1,5 @@
 //! The cross-host check between four processes on this machine. It proves the modules work across processes; only a run on separate machines (see the crate's binary) proves them across hosts.
+#![forbid(unsafe_code)]
 
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;

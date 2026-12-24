@@ -1,4 +1,5 @@
 //! The rules of `conformance/spec/introductions.md`, one test for each.
+#![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU8;

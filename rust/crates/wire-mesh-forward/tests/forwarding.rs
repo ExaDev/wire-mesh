@@ -1,4 +1,5 @@
 //! Forwards over real connections on this machine: mutual TLS between two peers, and a relay that both are on.
+#![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};

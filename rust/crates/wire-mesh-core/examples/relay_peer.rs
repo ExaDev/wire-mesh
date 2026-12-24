@@ -7,6 +7,7 @@
 //! ```
 //!
 //! Lines: `DEVICE <hex>` (this node's device-id, first), `RESULT <outcome>` (one per request: `ok`, `timeout` or `error <code>`), `HANDLED <verb>` (a request reached a handler), `DATA <from hex>` (a core/data frame arrived through a relay), and `BULK <from hex>` (a core/bulk frame arrived through a relay).
+#![forbid(unsafe_code)]
 
 use std::sync::Arc;
 use std::time::Duration;

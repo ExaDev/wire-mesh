@@ -5,7 +5,7 @@
 //! What a host allows is its own ([`Rules`]), and nothing is worked out ahead: [`Records::peers`] answers from the records, rules and revocations as they are when asked, so a withdrawal, an expiry, a removal or a block takes effect at the next question. The rules are the host's configuration to keep, and the records are bytes it can keep and take again.
 //!
 //! Nothing here opens a port or starts a task.
-
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 mod passed;

@@ -2,12 +2,14 @@
 //! Pure-Rust workspace tooling for `ExaDev/wire-mesh`:
 //! - `emit-vectors`: emits `conformance/kernel-vectors.json`
 //! - `check-pure-rust`: rejects every file its allowlist does not admit
+//! - `check-unsafe-code`: rejects a crate that does not forbid unsafe code
 //! - `check-references`: rejects a mention of a repository path that does not exist
 //! - `emit-c-header`: generates `rust/target/bindings/wire_mesh.h` via `cbindgen`
 
 mod pure_rust;
 #[cfg(test)]
 mod testutil;
+mod unsafe_code;
 
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
@@ -37,6 +39,8 @@ enum Command {
     EmitVectors,
     /// Check that every file outside git/target directories is one the allowlist admits.
     CheckPureRust,
+    /// Check that every crate but the foreign-interface ones forbids unsafe code in each of its targets.
+    CheckUnsafeCode,
     /// Check that every repository path named in Markdown, Rust, TOML and YAML files exists.
     CheckReferences,
     /// Emit C header into rust/target/bindings/wire_mesh.h using cbindgen.
@@ -981,6 +985,20 @@ fn main() -> ExitCode {
                     "check-pure-rust FAILED: {v:#?}\nadmitted:\n{}",
                     pure_rust::describe_allowlist()
                 );
+                ExitCode::FAILURE
+            }
+        },
+        Command::CheckUnsafeCode => match unsafe_code::run(&root.join("rust/crates")) {
+            Ok(lacking) if lacking.is_empty() => {
+                println!("check-unsafe-code PASSED");
+                ExitCode::SUCCESS
+            }
+            Ok(lacking) => {
+                eprintln!("check-unsafe-code FAILED, no #![forbid(unsafe_code)] in: {lacking:#?}");
+                ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("check-unsafe-code failed: {e}");
                 ExitCode::FAILURE
             }
         },

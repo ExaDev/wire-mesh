@@ -9,6 +9,7 @@
 //! ```
 //!
 //! Every address is `host:port`, and the hub `meet` joins may also be a `ws://` or `wss://` URL. A hub answers STUN on the UDP port of the same number as its own. The hub and the nodes serve until they are stopped, and print `READY` once they can be reached. They answer anyone who connects, so run them only on a network you trust and only for as long as a check needs.
+#![forbid(unsafe_code)]
 
 mod check;
 mod hub;

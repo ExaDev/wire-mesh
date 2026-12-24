@@ -1,4 +1,5 @@
 //! `hub-deploy rollout` puts the built hub Worker into service in stages, and `hub-deploy check` uses a running hub as a client does. The decisions of a rollout are in [`rollout`]; this file gives them wrangler and the network.
+#![forbid(unsafe_code)]
 
 mod check;
 mod rollout;

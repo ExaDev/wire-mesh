@@ -7,7 +7,7 @@
 //! The stream has the session's own protection: mutual TLS when the peers are connected directly, and the secure channel between them when they meet through a relay, which then sees only sealed bytes.
 //!
 //! Nothing here runs until it is asked to. A session whose handlers do not include a [`ForwardHandler`] refuses every forward, and only [`LocalForward::bind`] opens a port.
-
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 mod carry;

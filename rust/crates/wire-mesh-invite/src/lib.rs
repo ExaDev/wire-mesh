@@ -5,7 +5,7 @@
 //! A first contact is an [`Invitation`]: who invites, where they can be reached, a secret that works once until it expires and, where a relay is needed, a ticket for it. The inviter's [`InvitationBook`] redeems the secret, for whichever device presents it first over a connection that proves the device's key, and only then issues the grant, or the certificate when the invitation is for a device of the inviter's own. [`join`](join()) is the other side. What was issued is renewed through the same book with [`renew`].
 //!
 //! Nothing here opens a port or starts a task by itself: an [`InvitationHandler`] answers on sessions the caller accepts.
-
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 pub mod book;
