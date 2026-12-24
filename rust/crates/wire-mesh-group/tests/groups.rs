@@ -540,9 +540,18 @@ async fn removing_an_admin_voids_what_follows_the_entry_named_on_every_branch() 
         assert_eq!(effect.lapsing, BTreeSet::from([theft.thiefs_friend]));
         undo
     };
-    let mut records = theft.records.clone();
+    // The other admin's log comes first, since only the thief's meets the voiding.
+    let (of_thief, of_other) = theft.records.split_at(4);
+    let mut records = of_thief.to_vec();
     records.push(undo);
-    for order in orders(&records) {
+    let orders = orders(&records);
+    assert_eq!(
+        orders.len(),
+        15,
+        "3 orders of the log, each with the voiding at 5 places"
+    );
+    for order in orders {
+        let order: Vec<&Record> = of_other.iter().chain(order).collect();
         let group = host_with(&theft.founding, &order).await;
         assert_eq!(
             group.members(),
