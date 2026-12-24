@@ -750,6 +750,94 @@ async fn nobody_else_can_use_it() {
     );
 }
 
+#[cfg(feature = "invitations")]
+#[tokio::test]
+async fn a_members_device_has_it_by_its_certificate_until_that_ends() {
+    use wire_mesh_group::GrantRefusal::Certificate;
+    use wire_mesh_invite::{device_certificate_id, issue_device_certificate, CredentialRefusal};
+
+    let mut pool = pool().await;
+    let hour = Duration::from_millis(HOUR);
+    let (laptop, other) = (id(&key()), id(&key()));
+    let certified = |member: &Key, device| {
+        let (member, clock) = (Arc::clone(member), Arc::clone(&pool.clock));
+        async move {
+            issue_device_certificate(&*member, &*clock, device, hour)
+                .await
+                .expect("certify")
+        }
+    };
+    let of_bob = certified(&pool.bob, laptop).await;
+    let of_cat = certified(&pool.cat, laptop).await;
+    let grant = Credential::from(pool.grant.clone());
+    let wanted = pool.wanted.clone();
+    let federation = pool.host.judging(RevocationView::new());
+    let asked = |device, certificate: CoseSign1, rules: Rules| {
+        let (federation, grant, wanted) = (&federation, &grant, &wanted);
+        async move {
+            federation
+                .check_device(grant, device, &certificate, wanted, &rules)
+                .await
+                .map(|granted| (granted.member, granted.until))
+        }
+    };
+    // The certificate ends before the statements do.
+    assert_eq!(
+        asked(laptop, of_bob.clone(), pool.rules.clone()).await,
+        Ok((id(&pool.bob), START + HOUR))
+    );
+    // It is that device's alone, and does nothing for who is no member.
+    assert!(matches!(
+        asked(other, of_bob.clone(), pool.rules.clone()).await,
+        Err(Certificate(_))
+    ));
+    assert_eq!(
+        asked(laptop, of_cat, pool.rules.clone()).await,
+        Err(GrantRefusal::NotAMember {
+            group: pool.theirs.id(),
+            member: id(&pool.cat)
+        })
+    );
+    // The owner can block one device and leave the member the others.
+    let allowed = pool.rules.clone();
+    pool.rules.blocked.insert(laptop);
+    assert_eq!(
+        asked(laptop, of_bob.clone(), pool.rules.clone()).await,
+        Err(GrantRefusal::Blocked(laptop))
+    );
+    let of_other = certified(&pool.bob, other).await;
+    assert!(asked(other, of_other, pool.rules.clone()).await.is_ok());
+
+    let entry = mint_revocation_entry(
+        &*pool.bob,
+        device_certificate_id(&id(&pool.bob), &laptop),
+        START,
+    )
+    .await
+    .expect("revoke");
+    let mut revoked = RevocationView::new();
+    revoked
+        .verify_and_insert(&entry, &*pool.bob)
+        .await
+        .expect("insert");
+    assert!(matches!(
+        pool.host
+            .judging(revoked)
+            .check_device(&grant, laptop, &of_bob, &wanted, &allowed)
+            .await,
+        Err(Certificate(CredentialRefusal::Token(
+            TokenRejection::Revoked { .. }
+        )))
+    ));
+    pool.clock.set(START + HOUR);
+    assert!(matches!(
+        asked(laptop, of_bob, allowed).await,
+        Err(Certificate(CredentialRefusal::Token(
+            TokenRejection::Expired { .. }
+        )))
+    ));
+}
+
 #[tokio::test]
 async fn one_member_is_granted_to_and_grants_in_the_same_way() {
     let mut pool = pool().await;
