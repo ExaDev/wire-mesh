@@ -648,7 +648,7 @@ impl Freshness {
         Some(service.completion(&group, &state.vouched, record))
     }
 
-    /// The removals that count and are not complete by the acknowledgements held here.
+    /// The removals, of members and of admins, that count and are not complete by the acknowledgements held here.
     pub async fn incomplete_removals(&self) -> Vec<RecordHash> {
         let state = self.state.lock().await;
         let group = self.store.group().await;

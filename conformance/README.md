@@ -124,7 +124,7 @@ The outcomes are written by hand from the rules, never produced by an implementa
 
 - `founding`: the name of the vector that founds the group every scenario runs in.
 - `claims`: for each vector, its payload written out and the hash of the payload.
-- `scenarios`: the names of the records a host is `offered` after the founding one, in order, with its clock at `now`. Then come the records it refuses, each with the reason, when its current statement ends (`null` when it has none), the vector that appointed the signers in office and whether that change held the window, and for each removal that counts how many signers in office have acknowledged it, or `complete`.
+- `scenarios`: the names of the records a host is `offered` after the founding one, in order, with its clock at `now`. Then come the records it refuses, each with the reason, when its current statement ends (`null` when it has none), the vector that appointed the signers in office and whether that change held the window, and for each removal that counts, of a member or an admin, how many signers in office have acknowledged it, or `complete`.
 
 The outcomes are written by hand from the rules, never produced by an implementation.
 
