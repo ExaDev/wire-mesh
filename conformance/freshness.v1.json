@@ -1848,6 +1848,66 @@
           "a_removes_bob": "complete",
           "a_forked_removes_cat": 0
         }
+      },
+      {
+        "name": "a_rival_of_a_stated_record_is_refused",
+        "now": 1700000000000,
+        "offered": [
+          "a_admits_ann",
+          "c_removes_ann",
+          "c_is_removed",
+          "states_after_undoing_it",
+          "signers_change"
+        ],
+        "refused": {
+          "signers_change": "settled"
+        },
+        "current_until": 1700086400000,
+        "term": "founding",
+        "holds_window": true,
+        "removals": {
+          "c_is_removed": 0
+        }
+      },
+      {
+        "name": "a_statement_ends_a_conflict",
+        "now": 1700000000000,
+        "offered": [
+          "a_admits_ann",
+          "c_removes_ann",
+          "signers_change",
+          "c_is_removed",
+          "states_after_undoing_it"
+        ],
+        "refused": {},
+        "current_until": 1700086400000,
+        "term": "founding",
+        "holds_window": true,
+        "removals": {
+          "c_is_removed": 0
+        }
+      },
+      {
+        "name": "the_stops_settle_the_change",
+        "now": 1700000000000,
+        "offered": [
+          "a_admits_ann",
+          "a_removes_bob",
+          "signers_change",
+          "signer_0_stops",
+          "signer_1_stops",
+          "signer_2_stops",
+          "c_is_removed"
+        ],
+        "refused": {
+          "c_is_removed": "settled"
+        },
+        "current_until": null,
+        "term": "signers_change",
+        "holds_window": true,
+        "removals": {
+          "a_removes_bob": 0
+        }
       }
     ]
   }
