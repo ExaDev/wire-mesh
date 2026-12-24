@@ -4,6 +4,7 @@
 //! - Persistent quorum WAL append under 1-node downtime + post-restart WAL sync
 //! - Live `fabricd.sock` Unix domain socket control/sync RPC calls
 #![forbid(unsafe_code)]
+#![cfg(unix)]
 
 use std::net::SocketAddr;
 
