@@ -104,6 +104,50 @@ The new signers are in office for a device once it holds the 2f+1 stops and what
 
 If the record that changes the signers turns out to have a rival, the group is in conflict from before the change. The old signers have stopped, so no statement follows and the group stops within the window, until it is founded again.
 
+## Passing it on
+
+Records and what signers sign prove themselves, so any channel may carry them. Two devices that are connected use these commands, in a manage-request-frame ([`management.md`](management.md)) whose command verb is `group:records` and whose scope is `{ kind: "group" }` with the group-id in lowercase hexadecimal as its `path`. The connection MUST authenticate both devices.
+
+```cddl
+$manage-command-params /= group-exchange / group-state
+
+group-exchange = {
+  verb: "group.exchange",
+  group: group-id,
+  group-held,
+}
+group-exchange-ok = {
+  result: "ok",
+  group-held,
+  * tstr => any,
+}
+group-held = (
+  held: [* group-record-hash],      ; the records held that no other held one follows
+  held-signed: [* bstr .size 32],   ; the SHA-256 of each encoded group-signer-record held, signatures included
+  records: [* bstr],                ; each a group-record
+  signer-records: [* bstr],         ; each a group-signer-record
+  ? certificate: bstr,              ; the sender's device certificate (invitations.md)
+)
+
+group-state = {
+  verb: "group.state",
+  group: group-id,
+  statement: bstr,                  ; a group-signer-record that holds a statement
+  ? certificate: bstr,
+}
+group-state-ok = { result: "ok", statement: bstr, * tstr => any }
+```
+
+**Exchange.** Each message says what its sender holds and carries what the other is then known to lack. `held` stands for every record that `previous` links lead back to, and names the last entries of voided branches too. A device sends the records in an order in which each follows the one it needs, and the entries of an admin before the next record of the admin chain, so that a removal made again arrives before the record that voids the first. It sends signer records once the other lacks no record. A message SHOULD hold no more than 327680 bytes of records, and what is left over goes in the next.
+
+The device that asks sends no records at first, and goes on until neither side has anything the other lacks. A receiver takes what holds and passes over the rest, before it answers.
+
+A device that takes something new exchanges at once with every device it is connected to. A removal therefore reaches every device that is connected to it through others.
+
+**Who is shown what.** A device MUST show the records only to a device that is, or whose certificate names, a member, an admin or a freshness signer of the group by the records it holds, after it has taken those in the message. To any other it answers with nothing held, and MAY show its own certificate. Someone newly admitted then sends the records that admit them. A device that does not keep the group refuses with `unknown_group`.
+
+**Signers.** A signer that learns of a removal acknowledges it, and one that learns of a change of the signers stops for it, before it answers. `group-state` asks a signer to sign the statement it carries. The answer is the same statement with that signer's signature, or a refusal with `not_signed`. Whoever gathers signatures MUST check each before it counts it.
+
 ## What a removal ends
 
 A removed member's device certificates ([`invitations.md`](invitations.md)) no longer make their devices a member's. With a current statement, a device refuses them as soon as it holds the removal.

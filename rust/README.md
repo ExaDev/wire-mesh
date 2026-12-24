@@ -175,7 +175,7 @@ Each connection has its own flow control, so one that is read slowly holds up no
 - `Group::effect_of` shows whose membership a change would end or bring back, before anyone signs it.
 - `read_membership_request` reads the grant from a redeemed invitation whose group was the group's id. The invitee is a member once enough admins admit them.
 
-Watch `Group::conflict` and `Group::forks`: a conflict ends the group, and a fork means that an admin's key is in other hands. Keep an admin's key and store on one device, and never put back an old copy of the store. `accept` stores what it is given; sending records to other hosts is the application's to do, for which `Group::records` lists them. A host that is sent several takes them with `accept_all`, so that it never shows a member whom one of them removes.
+Watch `Group::conflict` and `Group::forks`: a conflict ends the group, and a fork means that an admin's key is in other hands. Keep an admin's key and store on one device, and never put back an old copy of the store. `accept` stores what it is given; `Exchange` below sends records to other hosts, and `Group::records` lists them for an application that has a channel of its own. A host that is sent several takes them with `accept_all`, so that it never shows a member whom one of them removes.
 
 Members are not to be served on the records alone, which cannot say that a removal is missing. [`freshness.md`](../conformance/spec/freshness.md) has the rules for that.
 
@@ -183,6 +183,8 @@ Members are not to be served on the records alone, which cannot say that a remov
 - `Freshness` keeps what signers signed. `accept` takes it from anyone. `completion` says whether a removal is complete, and `incomplete_removals` lists those that are not, for whoever made them to see.
 - `Gate` is what to ask before taking work from a member and before sending one work, data or a key. It refuses without a current statement, and refuses someone removed, or whose device certificate has ended. `delegation` reads a token that members passed on, and `verify_group_grant` a peer grant from an invitation into the group.
 - A record that changes the signers waits until enough of the old ones have called `stop`. `Freshness::office` shows who is in office, what a change waits for, and whether the last one was forced and so does not hold the window.
+
+`Exchange` passes all of this between devices. `keep_up` exchanges with a connected peer at once and whenever something new is held, so run it for every connection, and `ExchangeHandler` answers. A device that is a signer gives the exchange its `Signer`, which then acknowledges removals and stops for a change as it hears of them, and `state` has the other signers sign a new statement. Call it well before the last one ends.
 
 Keep a signer's key and store on one device as well, and never put back an old copy of the store: it forgets a promise.
 

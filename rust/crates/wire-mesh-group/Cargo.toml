@@ -10,10 +10,11 @@ repository.workspace = true
 
 [features]
 default = ["invitations"]
-# Reads the grant of a redeemed invitation as a request to join. A program that only evaluates records goes without it and the transports it brings.
-invitations = ["dep:wire-mesh-invite"]
+# Reads the grant of a redeemed invitation as a request to join, checks device certificates and passes records over sessions. A program that only evaluates records goes without it and the transports it brings.
+invitations = ["dep:wire-mesh-invite", "dep:async-trait"]
 
 [dependencies]
+async-trait = { workspace = true, optional = true }
 wire-mesh-wire = { path = "../wire-mesh-wire" }
 wire-mesh-core = { path = "../wire-mesh-core", default-features = false }
 wire-mesh-invite = { path = "../wire-mesh-invite", optional = true }
@@ -22,10 +23,15 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
+serde_json = { workspace = true }
 wire-mesh-relay = { path = "../wire-mesh-relay" }
 
 [[test]]
 name = "invitations"
+required-features = ["invitations"]
+
+[[test]]
+name = "exchange"
 required-features = ["invitations"]
 
 [lints]

@@ -24,6 +24,7 @@ Append-only. A bare `subsystem:action` capability verb is spec-owned and matched
 | `peer:connect` | `peer` — a path names the group the invitation was for | `core/management` | active |
 | `peer:introduce` | `peer` — carries no path; the bearer is the member vouched for (introductions.md) | `core/management` | active |
 | `peer:invitation` | `peer` — carried but never checked; the secret an invitation.redeem holds is what counts | `core/management` | active |
+| `group:records` | `group` — carried but never checked; records prove themselves and are shown to those the group names (freshness.md) | `core/management` | active |
 | `forward:connect` | `service` — a path names a TCP host and port, or a name the owner gave (forward.md) | `core/management` | active |
 | `http:request` | `http` — carried but never checked; the token says who asks and grants nothing (signed-http.md) | outside a session | active |
 

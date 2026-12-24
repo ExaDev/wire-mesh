@@ -1,0 +1,652 @@
+//! Passing a group's records, and what its signers signed, between two devices that hold them (`conformance/spec/freshness.md`).
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+use wire_mesh_core::domain::session::{IncomingManageRequest, ManageRequestHandler};
+use wire_mesh_core::domain::RevocationCheck;
+use wire_mesh_invite::{verify_device_certificate, Via};
+use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_wire::management::{
+    ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams,
+};
+use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_wire::value::{CanonicalMap, CborValue};
+
+use crate::freshness::{Freshness, FreshnessError, SignerRefusal};
+use crate::group::{Accepted, Group};
+use crate::record::{bytes, hashes, Fields, GroupId, RecordError, RecordHash, MAX_RECORD_BYTES};
+use crate::signer::{Signer, SignerError};
+use crate::signer_record::{SignerClaims, SignerRecord};
+use crate::store::{GroupStore, StoreError};
+
+/// The capability verb these commands are sent under. It names no authority: records prove themselves, and are shown to those the group names.
+pub const GROUP_RECORDS_VERB: &str = "group:records";
+
+const EXCHANGE: &str = "group.exchange";
+const STATE: &str = "group.state";
+
+/// How long a peer has to answer.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The bytes of records after which the rest waits for the next message. A message is at most this and one record, which every transport carries.
+const MESSAGE_BYTES: usize = 4 * MAX_RECORD_BYTES;
+
+const UNKNOWN_GROUP: &str = "unknown_group";
+const MALFORMED: &str = "malformed";
+const NOT_SIGNED: &str = "not_signed";
+const FAILED: &str = "failed";
+
+/// Why two devices did not finish an exchange. What was taken until then stays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExchangeError {
+    /// The peer refused, with the code of its answer. `unknown_group` is that of a device that does not keep the group.
+    Refused(String),
+    /// The connection ended, or nothing answered in time.
+    NoAnswer(String),
+    /// The answer cannot be read.
+    BadAnswer(String),
+    /// This device is no signer, or its signer signs no statement now.
+    Signer(SignerError),
+    /// The statement was not signed by enough signers.
+    Statement(SignerRefusal),
+    /// This device's storage failed.
+    Store(StoreError),
+}
+
+impl std::fmt::Display for ExchangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExchangeError::Refused(code) => write!(f, "the peer refused: {code}"),
+            ExchangeError::NoAnswer(why) => write!(f, "the peer did not answer: {why}"),
+            ExchangeError::BadAnswer(why) => {
+                write!(f, "the peer's answer cannot be read: {why}")
+            }
+            ExchangeError::Signer(error) => write!(f, "{error}"),
+            ExchangeError::Statement(refusal) => write!(f, "{refusal}"),
+            ExchangeError::Store(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for ExchangeError {}
+
+impl From<StoreError> for ExchangeError {
+    fn from(error: StoreError) -> Self {
+        ExchangeError::Store(error)
+    }
+}
+
+impl From<SignerError> for ExchangeError {
+    fn from(error: SignerError) -> Self {
+        ExchangeError::Signer(error)
+    }
+}
+
+type Params = CanonicalMap<String, CborValue>;
+
+fn params<const N: usize>(entries: [(&str, Option<CborValue>); N]) -> Params {
+    entries
+        .into_iter()
+        .filter_map(|(key, value)| Some((key.to_owned(), value?)))
+        .collect()
+}
+
+fn fields(params: &Params) -> Result<Fields, RecordError> {
+    let mut map = CanonicalMap::new();
+    for (key, value) in params.iter() {
+        map.insert(CborValue::Text(key.clone()), value.clone())
+            .map_err(|error| RecordError::Malformed(error.to_string()))?;
+    }
+    Fields::of(CborValue::Map(map))
+}
+
+/// The SHA-256 of an encoded signer record. Unlike [`SignerRecord::hash`] it tells copies with different signatures apart.
+type CopyHash = [u8; 32];
+
+fn copy_hash(encoded: &[u8]) -> CopyHash {
+    Sha256::digest(encoded).into()
+}
+
+/// What a device holds, in few enough bytes to say in every message.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Held {
+    /// The records that none held follows.
+    records: BTreeSet<RecordHash>,
+    signer_records: BTreeSet<CopyHash>,
+}
+
+/// One side of an exchange, in the request and in the answer alike.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Message {
+    held: Held,
+    records: Vec<Vec<u8>>,
+    signer_records: Vec<Vec<u8>>,
+    certificate: Option<CoseSign1>,
+}
+
+impl Message {
+    fn to_params(&self, verb: Option<&str>, group: Option<GroupId>) -> Params {
+        let list = |all: &[Vec<u8>]| CborValue::Array(all.iter().map(|one| bytes(one)).collect());
+        params([
+            ("verb", verb.map(|verb| CborValue::Text(verb.to_owned()))),
+            ("group", group.map(|group| bytes(&group.0))),
+            (
+                "held",
+                Some(hashes(self.held.records.iter().map(|hash| &hash.0))),
+            ),
+            ("held-signed", Some(hashes(&self.held.signer_records))),
+            ("records", Some(list(&self.records))),
+            ("signer-records", Some(list(&self.signer_records))),
+            ("certificate", certificate_value(self.certificate.as_ref())),
+        ])
+    }
+
+    fn read(fields: &mut Fields) -> Result<Self, RecordError> {
+        Ok(Message {
+            held: Held {
+                records: fields.record_hashes("held")?,
+                signer_records: fields
+                    .record_hashes("held-signed")?
+                    .into_iter()
+                    .map(|hash| hash.0)
+                    .collect(),
+            },
+            records: byte_strings(fields, "records")?,
+            signer_records: byte_strings(fields, "signer-records")?,
+            certificate: read_certificate(fields)?,
+        })
+    }
+}
+
+fn byte_strings(fields: &mut Fields, key: &str) -> Result<Vec<Vec<u8>>, RecordError> {
+    fields
+        .array(key)?
+        .into_iter()
+        .map(|value| match value {
+            CborValue::Bytes(bytes) => Ok(bytes),
+            _ => Err(RecordError::Malformed(format!(
+                "{key} holds something else than byte strings"
+            ))),
+        })
+        .collect()
+}
+
+fn certificate_value(certificate: Option<&CoseSign1>) -> Option<CborValue> {
+    certificate.map(|certificate| CborValue::Bytes(certificate.encode_to_vec()))
+}
+
+fn read_certificate(fields: &mut Fields) -> Result<Option<CoseSign1>, RecordError> {
+    if !fields.has("certificate") {
+        return Ok(None);
+    }
+    CoseSign1::decode_bytes(&fields.bytes("certificate")?)
+        .map(Some)
+        .map_err(|error| RecordError::Malformed(format!("certificate: {error}")))
+}
+
+/// What one device asks of another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ask {
+    Exchange(Message),
+    /// To sign a statement. The record carries the asker's own signature.
+    State {
+        statement: SignerRecord,
+        certificate: Option<CoseSign1>,
+    },
+}
+
+impl Ask {
+    fn to_command(&self, group: GroupId) -> ManageCommand {
+        let params = match self {
+            Ask::Exchange(message) => message.to_params(Some(EXCHANGE), Some(group)),
+            Ask::State {
+                statement,
+                certificate,
+            } => params([
+                ("verb", Some(CborValue::Text(STATE.to_owned()))),
+                ("group", Some(bytes(&group.0))),
+                ("statement", Some(CborValue::Bytes(statement.encode()))),
+                ("certificate", certificate_value(certificate.as_ref())),
+            ]),
+        };
+        ManageCommand {
+            verb: CapabilityVerb(GROUP_RECORDS_VERB.to_owned()),
+            params: ManageParams::Json(params),
+        }
+    }
+
+    fn from_command(command: &ManageCommand) -> Result<(GroupId, Self), RecordError> {
+        let ManageParams::Json(params) = &command.params else {
+            return Err(RecordError::Malformed("it is another command".to_owned()));
+        };
+        let mut fields = fields(params)?;
+        let verb = fields.text("verb")?;
+        let group = GroupId(fields.hash("group")?);
+        let ask = match verb.as_str() {
+            EXCHANGE => Ask::Exchange(Message::read(&mut fields)?),
+            STATE => Ask::State {
+                statement: SignerRecord::decode(&fields.bytes("statement")?)?,
+                certificate: read_certificate(&mut fields)?,
+            },
+            _ => return Err(RecordError::Malformed("it is another command".to_owned())),
+        };
+        fields.finish()?;
+        Ok((group, ask))
+    }
+}
+
+fn scope(group: GroupId) -> CapabilityScope {
+    CapabilityScope {
+        kind: "group".to_owned(),
+        path: Some(group.to_string()),
+    }
+}
+
+/// One group's records as this device passes them to others and takes them from others.
+///
+/// A device that takes a record tells its peers at once, and they theirs, so a removal reaches every device that is connected to another. An application runs [`Exchange::keep_up`] for each peer it is connected to, and answers with an [`ExchangeHandler`].
+///
+/// It takes records from anyone, for they prove themselves. It shows the group's records only to devices of those the group names: its members, its admins and its signers.
+pub struct Exchange {
+    freshness: Arc<Freshness>,
+    revocations: Arc<dyn RevocationCheck>,
+    signer: Option<Signer>,
+    certificate: Mutex<Option<CoseSign1>>,
+}
+
+impl Exchange {
+    /// The exchange of the group that `freshness` keeps. `revocations` ends device certificates. `signer` is this device's when it is one: it then acknowledges removals as it learns of them, stops for a change of the signers and signs others' statements.
+    #[must_use]
+    pub fn new(
+        freshness: Arc<Freshness>,
+        revocations: Arc<dyn RevocationCheck>,
+        signer: Option<Signer>,
+    ) -> Self {
+        Exchange {
+            freshness,
+            revocations,
+            signer,
+            certificate: Mutex::new(None),
+        }
+    }
+
+    /// Shows `certificate` to peers from now on, so that they see whose device this is. A device that connects with the very key the group names needs none. Set it again whenever it is renewed.
+    pub async fn show_certificate(&self, certificate: CoseSign1) {
+        *self.certificate.lock().await = Some(certificate);
+    }
+
+    fn store(&self) -> &Arc<GroupStore> {
+        self.freshness.store()
+    }
+
+    /// Whether the group's records may be shown to `device`, by the records held here. That does not depend on a current statement: a device without one has to be able to get it.
+    async fn may_show(&self, device: DeviceId, certificate: Option<&CoseSign1>) -> bool {
+        let (group, service) = self.freshness.view().await;
+        let mut named = group.members();
+        named.extend(group.terms().admins.keys());
+        named.extend(&group.terms().freshness_signers);
+        named.extend(&service.current.signers);
+        if named.contains(&device) {
+            return true;
+        }
+        let Some(certificate) = certificate else {
+            return false;
+        };
+        verify_device_certificate(
+            self.store().verifier(),
+            self.freshness.clock(),
+            &*self.revocations,
+            certificate,
+            device,
+        )
+        .await
+        .is_ok_and(|certified| named.contains(&certified.member))
+    }
+
+    /// Takes what a peer sent and does what it asks of this device's signer. Returns whether any of it was new.
+    async fn take(&self, message: &Message) -> Result<bool, StoreError> {
+        let mut gained = false;
+        let new = |accepted: &Accepted| *accepted != Accepted::Known;
+        for outcome in self.store().accept_all(&message.records).await? {
+            gained |= outcome.as_ref().is_ok_and(new);
+        }
+        for record in &message.signer_records {
+            match self.freshness.accept(record).await {
+                Ok(accepted) => gained |= new(&accepted),
+                Err(FreshnessError::Store(error)) => return Err(error),
+                // Whatever does not hold here changes nothing. What named a record that is not held comes again once it is.
+                Err(FreshnessError::Record(_) | FreshnessError::Refused(_)) => {}
+            }
+        }
+        if let Some(signer) = &self.signer {
+            match signer.attend().await {
+                Err(SignerError::Store(error)) => return Err(error),
+                // It lacks a record it has to start from, which the next peer may have.
+                Ok(()) | Err(_) => {}
+            }
+        }
+        Ok(gained)
+    }
+
+    /// What this device holds, and what of that a peer that holds `theirs` lacks. Nothing that is in `sent` already.
+    async fn message(&self, theirs: Option<&Held>, sent: &BTreeSet<CopyHash>) -> Message {
+        let (group, _) = self.freshness.view().await;
+        let vouched: Vec<(CopyHash, Vec<u8>)> = self
+            .freshness
+            .signer_records()
+            .await
+            .iter()
+            .map(SignerRecord::encode)
+            .map(|encoded| (copy_hash(&encoded), encoded))
+            .collect();
+        let mut message = Message {
+            held: Held {
+                records: group.ends(),
+                signer_records: vouched.iter().map(|(hash, _)| *hash).collect(),
+            },
+            certificate: self.certificate.lock().await.clone(),
+            ..Message::default()
+        };
+        let Some(theirs) = theirs else {
+            return message;
+        };
+        let (records, all) = lacking(&group, &theirs.records, sent);
+        message.records = records;
+        // They name records, so they come when the peer has those.
+        if all {
+            message.signer_records = vouched
+                .into_iter()
+                .filter(|(hash, _)| !theirs.signer_records.contains(hash) && !sent.contains(hash))
+                .map(|(_, encoded)| encoded)
+                .collect();
+        }
+        message
+    }
+
+    async fn ask(&self, via: &Via<'_>, ask: &Ask) -> Result<ManageOk, ExchangeError> {
+        let group = self.store().id();
+        let (command, scope, timeout) = (ask.to_command(group), scope(group), Some(ANSWER_TIMEOUT));
+        let outcome = match via.through_relay_to {
+            None => {
+                via.session
+                    .send_manage_request(command, scope, None, timeout)
+                    .await
+            }
+            Some(device) => {
+                via.session
+                    .send_manage_request_via(device, command, scope, None, timeout)
+                    .await
+            }
+        };
+        match outcome {
+            Err(error) => Err(ExchangeError::NoAnswer(error.to_string())),
+            Ok(ManageOutcome::Error(error)) if error.code == "timeout" => {
+                Err(ExchangeError::NoAnswer("no answer in time".to_owned()))
+            }
+            Ok(ManageOutcome::Error(error)) => Err(ExchangeError::Refused(error.code)),
+            Ok(ManageOutcome::Ok(ok)) => Ok(ok),
+        }
+    }
+
+    /// Exchanges with `peer`, the device that the connection of `via` authenticated, until neither has anything the other lacks. Afterwards both hold the same records, and a removal is complete here if the peer knows it to be.
+    ///
+    /// A peer that this device may not show the group to is only listened to.
+    ///
+    /// # Errors
+    ///
+    /// [`ExchangeError`].
+    pub async fn exchange(&self, peer: DeviceId, via: &Via<'_>) -> Result<(), ExchangeError> {
+        let mut sent = BTreeSet::new();
+        let mut message = self.message(None, &sent).await;
+        loop {
+            let ok = self.ask(via, &Ask::Exchange(message)).await?;
+            let answer = fields(&ok.extra)
+                .and_then(|mut fields| Message::read(&mut fields))
+                .map_err(|error| ExchangeError::BadAnswer(error.to_string()))?;
+            let gained = self.take(&answer).await?;
+            let shown = self.may_show(peer, answer.certificate.as_ref()).await;
+            message = self.message(shown.then_some(&answer.held), &sent).await;
+            if !gained && message.records.is_empty() && message.signer_records.is_empty() {
+                return Ok(());
+            }
+            // Each is sent once, so a peer that never takes one does not keep this going.
+            sent.extend(
+                message
+                    .records
+                    .iter()
+                    .chain(&message.signer_records)
+                    .map(|encoded| copy_hash(encoded)),
+            );
+        }
+    }
+
+    /// Exchanges with `peer` now and whenever this device holds something new, until that fails, and returns why. Run it for as long as the connection lasts, and again on the next one. It does not notice by itself that a connection has ended.
+    pub async fn keep_up(&self, peer: DeviceId, via: &Via<'_>) -> ExchangeError {
+        let mut changes = self.store().changes();
+        loop {
+            changes.borrow_and_update();
+            if let Err(error) = self.exchange(peer, via).await {
+                return error;
+            }
+            if changes.changed().await.is_err() {
+                unreachable!("this holds the store that sends them");
+            }
+        }
+    }
+
+    /// Makes a statement that the records held here are the last, has it signed by the signers among `peers`, asked in turn until enough have, and accepts it. A device that runs [`Exchange::keep_up`] then passes it on. Any signer can do this, well before the last statement ends.
+    ///
+    /// # Errors
+    ///
+    /// [`ExchangeError::Statement`] when too few signed.
+    pub async fn state(&self, peers: &[(DeviceId, Via<'_>)]) -> Result<(), ExchangeError> {
+        let signer = self
+            .signer
+            .as_ref()
+            .ok_or(ExchangeError::Signer(SignerError::NotInOffice))?;
+        for (peer, via) in peers {
+            // A signer signs what it holds, and whoever cannot be reached now signs nothing below.
+            if let Err(ExchangeError::Store(error)) = self.exchange(*peer, via).await {
+                return Err(error.into());
+            }
+        }
+        let claims = signer.propose().await?;
+        let mut statement = signer.sign(&claims).await?;
+        let mut peers = peers.iter();
+        loop {
+            let refusal = match self.freshness.accept(&statement.encode()).await {
+                Ok(_) => return Ok(()),
+                Err(FreshnessError::Refused(refusal)) => refusal,
+                Err(FreshnessError::Store(error)) => return Err(error.into()),
+                Err(FreshnessError::Record(error)) => return Err(StoreError::from(error).into()),
+            };
+            let Some((_, via)) = peers.next() else {
+                return Err(ExchangeError::Statement(refusal));
+            };
+            if let Some(signed) = self.signed_by(via, &statement).await {
+                statement.merge(&signed);
+            }
+        }
+    }
+
+    /// The signatures of signers in office that the peer adds to `statement`, or `None` when it gives none.
+    async fn signed_by(&self, via: &Via<'_>, statement: &SignerRecord) -> Option<SignerRecord> {
+        let certificate = self.certificate.lock().await.clone();
+        let ask = Ask::State {
+            statement: statement.clone(),
+            certificate,
+        };
+        let ok = self.ask(via, &ask).await.ok()?;
+        let encoded = fields(&ok.extra).and_then(|mut fields| fields.bytes("statement"));
+        let signed = SignerRecord::decode(&encoded.ok()?).ok()?;
+        let (_, service) = self.freshness.view().await;
+        // One that does not verify would take the place of the signer's own.
+        let verifier = self.store().verifier();
+        Some(signed.verified(verifier, &service.current.signers).await)
+    }
+
+    /// Answers `device`, which its connection authenticated.
+    async fn answer(&self, device: DeviceId, ask: &Ask) -> Result<ManageOk, Refused> {
+        match ask {
+            Ask::Exchange(message) => {
+                // First, because what it brings can be its own admission.
+                self.take(message).await?;
+                let certificate = message.certificate.as_ref();
+                let answer = if self.may_show(device, certificate).await {
+                    self.message(Some(&message.held), &BTreeSet::new()).await
+                } else {
+                    // It learns whose device this is, to bring what shows that it may see more.
+                    Message {
+                        certificate: self.certificate.lock().await.clone(),
+                        ..Message::default()
+                    }
+                };
+                Ok(ManageOk {
+                    extra: answer.to_params(None, None),
+                })
+            }
+            Ask::State {
+                statement,
+                certificate,
+            } => {
+                let refused = |why: String| Refused {
+                    code: NOT_SIGNED,
+                    why: Some(why),
+                };
+                let SignerClaims::Statement(claims) = statement.claims() else {
+                    return Err(refused("it is no statement".to_owned()));
+                };
+                if !self.may_show(device, certificate.as_ref()).await {
+                    return Err(refused("the group does not name the device".to_owned()));
+                }
+                let Some(signer) = &self.signer else {
+                    return Err(refused(SignerError::NotInOffice.to_string()));
+                };
+                match signer.sign(claims).await {
+                    Ok(signed) => Ok(ManageOk {
+                        extra: params([("statement", Some(CborValue::Bytes(signed.encode())))]),
+                    }),
+                    Err(SignerError::Store(error)) => Err(error.into()),
+                    Err(error) => Err(refused(error.to_string())),
+                }
+            }
+        }
+    }
+}
+
+/// The encoded records of `group` that a device lacks whose last ones are `theirs`, in the order to take them and as many as one message holds, and whether that is all of them.
+fn lacking(
+    group: &Group,
+    theirs: &BTreeSet<RecordHash>,
+    sent: &BTreeSet<CopyHash>,
+) -> (Vec<Vec<u8>>, bool) {
+    let known = group.before(theirs);
+    let (mut records, mut size) = (Vec::new(), 0);
+    for record in group.records() {
+        if known.contains(&record.hash()) {
+            continue;
+        }
+        let encoded = record.encode();
+        if sent.contains(&copy_hash(&encoded)) {
+            continue;
+        }
+        if size >= MESSAGE_BYTES {
+            return (records, false);
+        }
+        size += encoded.len();
+        records.push(encoded);
+    }
+    (records, true)
+}
+
+struct Refused {
+    code: &'static str,
+    why: Option<String>,
+}
+
+impl From<StoreError> for Refused {
+    fn from(_: StoreError) -> Self {
+        Refused {
+            code: FAILED,
+            why: None,
+        }
+    }
+}
+
+/// Answers a session's requests for the records of groups. Register it under [`GROUP_RECORDS_VERB`].
+pub struct ExchangeHandler {
+    /// One for each group this device keeps.
+    pub groups: Vec<Arc<Exchange>>,
+    /// The device a direct connection authenticated, or `None` on a session with a relay, whose own requests are then refused.
+    pub peer: Option<DeviceId>,
+}
+
+#[async_trait::async_trait]
+impl ManageRequestHandler for ExchangeHandler {
+    async fn handle(&self, request: IncomingManageRequest) -> ManageOutcome {
+        let malformed = |why: String| Refused {
+            code: MALFORMED,
+            why: Some(why),
+        };
+        // A relayed request names the device its secure channel authenticated.
+        let device = request.from_device.or(self.peer);
+        let answer = match (device, Ask::from_command(&request.command)) {
+            (None, _) => Err(malformed("it names no device".to_owned())),
+            (_, Err(error)) => Err(malformed(error.to_string())),
+            (Some(device), Ok((id, ask))) => {
+                match self.groups.iter().find(|group| group.store().id() == id) {
+                    Some(group) => group.answer(device, &ask).await,
+                    None => Err(Refused {
+                        code: UNKNOWN_GROUP,
+                        why: None,
+                    }),
+                }
+            }
+        };
+        match answer {
+            Ok(ok) => ManageOutcome::Ok(ok),
+            Err(refused) => ManageOutcome::Error(ManageError {
+                code: refused.code.to_owned(),
+                message: refused.why,
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire_mesh_core::domain::bytes_from_hex;
+    use wire_mesh_wire::{decode_frame, Frame};
+
+    #[test]
+    fn the_commands_are_the_ones_the_vectors_hold() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../conformance/frames.v1.json"))
+                .expect("json");
+        for name in [
+            "manage_request_v1_group_exchange",
+            "manage_request_v1_group_state",
+        ] {
+            let wire = vectors["vectors"]
+                .as_array()
+                .expect("vectors")
+                .iter()
+                .find(|vector| vector["name"] == name)
+                .and_then(|vector| vector["wire_hex"].as_str())
+                .and_then(bytes_from_hex)
+                .expect("the vector");
+            let Frame::ManageRequest(request) = decode_frame(&wire).expect("frame") else {
+                panic!("not a manage-request");
+            };
+            let (group, ask) = Ask::from_command(&request.command).expect(name);
+            assert_eq!(matches!(ask, Ask::State { .. }), name.ends_with("state"));
+            assert_eq!(ask.to_command(group), request.command);
+            assert_eq!(request.scope, scope(group));
+        }
+    }
+}

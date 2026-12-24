@@ -9,7 +9,7 @@ use wire_mesh_core::ports::{CoreError, Identity};
 use wire_mesh_wire::identity::DeviceId;
 
 use crate::freshness::{
-    heads_bytes, heads_from, Freshness, FreshnessError, Service, SignerRefusal,
+    heads_bytes, heads_from, Completion, Freshness, FreshnessError, Service, SignerRefusal,
 };
 use crate::group::{Group, Heads};
 use crate::record::RecordHash;
@@ -266,6 +266,36 @@ impl Signer {
         self.promise(&promised).await?;
         self.freshness.accept(&acknowledged.encode()).await?;
         Ok(acknowledged)
+    }
+
+    /// Does what waits for this signer: it stops for a change of the signers, or acknowledges the removals that are not complete. A key that is no signer's in office, or has stopped, has nothing to do.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerError`], as when a record is not held that the signers have to start from.
+    pub async fn attend(&self) -> Result<(), SignerError> {
+        let (group, service) = match self.serving().await {
+            Err(SignerError::NotInOffice | SignerError::Stopped) => return Ok(()),
+            serving => serving?,
+        };
+        if service.change.is_some() {
+            return self.stop().await.map(|_| ());
+        }
+        let incomplete = self.freshness.incomplete_removals().await;
+        for removal in &incomplete {
+            // Acknowledging the last of a log is enough for those before it.
+            let last = incomplete
+                .iter()
+                .all(|other| other == removal || !group.follows(other, removal));
+            let done = matches!(
+                self.freshness.completion(removal).await,
+                Some(Completion::Incomplete { acknowledged, .. }) if acknowledged.contains(&self.id())
+            );
+            if last && !done {
+                self.acknowledge(*removal).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Stops for the change of the signers that is waiting, and reports the last records held here for the new ones to start from. After this the signer signs and acknowledges nothing more until it is appointed again. Asking again gives the same.
