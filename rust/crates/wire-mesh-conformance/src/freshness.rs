@@ -49,21 +49,21 @@ impl Offered {
         }
     }
 
-    fn payload_rule(&self) -> &'static str {
+    pub(crate) fn payload_rule(&self) -> &'static str {
         match self {
             Offered::Group(_) => "group-claims",
             Offered::Signers(_) => "group-signer-claims",
         }
     }
 
-    fn payload(&self) -> &[u8] {
+    pub(crate) fn payload(&self) -> &[u8] {
         match self {
             Offered::Group(record) => record.payload(),
             Offered::Signers(record) => record.payload(),
         }
     }
 
-    fn hash(&self) -> RecordHash {
+    pub(crate) fn hash(&self) -> RecordHash {
         match self {
             Offered::Group(record) => record.hash(),
             Offered::Signers(record) => record.hash(),
