@@ -962,3 +962,115 @@ async fn signers_that_promised_different_branches_of_one_log_still_state_togethe
         assert!(node.current().await);
     }
 }
+
+/// Keeps what it was asked, and answers that it holds nothing.
+struct Listener(Arc<std::sync::Mutex<Vec<ManageCommand>>>);
+
+fn message(lists: [(&str, Vec<CborValue>); 4]) -> Vec<(String, CborValue)> {
+    let lists = lists.into_iter();
+    lists
+        .map(|(name, list)| (name.to_owned(), CborValue::Array(list)))
+        .collect()
+}
+
+fn holding_nothing() -> [(&'static str, Vec<CborValue>); 4] {
+    ["held", "held-signed", "records", "signer-records"].map(|name| (name, Vec::new()))
+}
+
+#[async_trait::async_trait]
+impl ManageRequestHandler for Listener {
+    async fn handle(&self, request: IncomingManageRequest) -> ManageOutcome {
+        self.0.lock().expect("lock").push(request.command);
+        ManageOutcome::Ok(ManageOk {
+            extra: message(holding_nothing()).into_iter().collect(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn whoever_is_not_named_learns_nothing_of_what_the_asking_device_holds() {
+    let (admins, signers) = (keys(3), keys(1));
+    let founding = founded(&admins, &signers).await;
+    let asking = named(&admins[0], &founding).await;
+    // An admin's device is shown at once what is held, and a stranger's never.
+    for (peer, sees) in [(Arc::clone(&admins[1]), true), (key(), false)] {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = Arc::clone(&asked);
+        let listening = listen(&peer, move |_| Arc::new(Listener(Arc::clone(&heard)))).await;
+        let session = asking.dial_at(id(&peer), &listening.address()).await;
+        let exchange = &asking.exchange;
+        exchange
+            .exchange(id(&peer), &direct(&session))
+            .await
+            .expect("exchange");
+        let asked = asked.lock().expect("lock");
+        assert!(!asked.is_empty());
+        for command in asked.iter() {
+            let ManageParams::Json(params) = &command.params else {
+                panic!("not a message");
+            };
+            let empty =
+                |part: &str| params.get(&part.to_owned()) == Some(&CborValue::Array(Vec::new()));
+            assert_eq!(empty("held"), !sees);
+            assert!(sees || empty("records"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_message_that_brings_more_than_one_may_is_refused_whole() {
+    let (admins, signers) = (keys(3), keys(1));
+    let founding = founded(&admins, &signers).await;
+    let answering = named(&admins[0], &founding).await;
+    let asking = named(&admins[1], &founding).await;
+    let session = asking.dial(&answering).await;
+    let ask = |records: Vec<CborValue>| {
+        let mut lists = holding_nothing();
+        lists[2].1 = records;
+        let mut params = message(lists);
+        params.push((
+            "verb".to_owned(),
+            CborValue::Text("group.exchange".to_owned()),
+        ));
+        params.push((
+            "group".to_owned(),
+            CborValue::Bytes(founding.group().0.to_vec()),
+        ));
+        let command = ManageCommand {
+            verb: CapabilityVerb(GROUP_RECORDS_VERB.to_owned()),
+            params: ManageParams::Json(params.into_iter().collect()),
+        };
+        let scope = CapabilityScope {
+            kind: "group".to_owned(),
+            path: Some(founding.group().to_string()),
+        };
+        session.send_manage_request(command, scope, None, Some(PATIENCE))
+    };
+    let removal = signed(
+        &[&admins[1]],
+        EntryClaims {
+            group: founding.group(),
+            admin: id(&admins[1]),
+            number: 0,
+            previous: None,
+            member: id(&key()),
+            action: Action::Remove,
+        },
+    )
+    .await;
+    let removal = CborValue::Bytes(removal.encode());
+    let filler = |bytes: usize| CborValue::Bytes(vec![0; bytes]);
+    for filling in [vec![filler(327_681)], vec![filler(0); 5000]] {
+        let mut records = vec![removal.clone()];
+        records.extend(filling);
+        let ManageOutcome::Error(error) = ask(records).await.expect("an answer") else {
+            panic!("it was taken");
+        };
+        assert_eq!(error.code, "malformed");
+        assert_eq!(answering.records().await.len(), 1);
+    }
+    // What does not hold and fits does not stop what does.
+    let answer = ask(vec![filler(1), removal]).await.expect("an answer");
+    assert!(matches!(answer, ManageOutcome::Ok(_)));
+    assert_eq!(answering.records().await.len(), 2);
+}
