@@ -106,7 +106,7 @@ impl GossipDirectory {
         if now_ms >= expiry {
             return false;
         }
-        if let Some(existing) = self.entries.get(&advert.peer_id) {
+        if let Some(existing) = self.entries.get(&advert.host_id) {
             if advert.epoch < existing.advert.epoch {
                 return false;
             }
@@ -119,7 +119,7 @@ impl GossipDirectory {
 
         self.purge_expired(now_ms);
 
-        while self.entries.len() >= self.max_entries && !self.entries.contains_key(&advert.peer_id)
+        while self.entries.len() >= self.max_entries && !self.entries.contains_key(&advert.host_id)
         {
             let Some((_, oldest)) = self.by_touch.pop_first() else {
                 break;
@@ -129,7 +129,7 @@ impl GossipDirectory {
 
         self.tick_counter = self.tick_counter.saturating_add(1);
         let tick = self.tick_counter;
-        let peer_id = advert.peer_id;
+        let peer_id = advert.host_id;
         let entry = DirectoryEntry {
             advert,
             last_touch_tick: tick,
@@ -699,7 +699,7 @@ impl MeshKernel {
             FramePayload::Gossip(sub) => match sub {
                 GossipSubFrame::Advert { signed_advert_cbor } => {
                     if let Ok(advert) = minicbor::decode::<PeerAdvert>(&signed_advert_cbor) {
-                        let peer_id = advert.peer_id;
+                        let peer_id = advert.host_id;
                         let epoch = advert.epoch;
                         if peer_id != from_peer {
                             actions.push(sender_rejected(from_peer));
@@ -905,13 +905,13 @@ mod tests {
     /// Every frame in which a peer states its own id.
     fn frames_naming(peer: [u8; 32]) -> Vec<FramePayload> {
         let advert = PeerAdvert {
-            peer_id: peer,
+            host_id: peer,
             epoch: 1,
-            addrs: Vec::new(),
-            residency_regions: Vec::new(),
+            underlays: Vec::new(),
+            wg_vip: [0; 16],
+            capabilities_digest: [0; 32],
             published_at_ms: 0,
             ttl_ms: 1_000,
-            ext: BTreeMap::new(),
         };
         vec![
             FramePayload::Hello {
@@ -935,6 +935,18 @@ mod tests {
                 candidate_id: peer,
             }),
         ]
+    }
+
+    /// The code is the one other implementations compute, so its input is written out here byte by byte.
+    #[test]
+    fn a_resume_code_is_keyed_blake3_of_the_domain_the_stream_and_the_sequence_number() {
+        let mut input = b"wire-mesh/stream-resume/v1".to_vec();
+        input.extend([2; 16]);
+        input.extend([4, 3, 2, 1, 0, 0, 0, 0]);
+        assert_eq!(
+            compute_resume_mac(&[1; 32], &[2; 16], 0x0102_0304),
+            *blake3::keyed_hash(&[1; 32], &input).as_bytes()
+        );
     }
 
     #[test]
@@ -1108,13 +1120,13 @@ mod tests {
         let mut directory = GossipDirectory::new(16);
         for epoch in 1..=1_000 {
             let advert = PeerAdvert {
-                peer_id: OWNER,
+                host_id: OWNER,
                 epoch,
-                addrs: Vec::new(),
-                residency_regions: Vec::new(),
+                underlays: Vec::new(),
+                wg_vip: [0; 16],
+                capabilities_digest: [0; 32],
                 published_at_ms: 0,
                 ttl_ms: 1_000,
-                ext: BTreeMap::new(),
             };
             assert!(directory.upsert(advert, 0));
         }

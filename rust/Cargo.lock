@@ -2840,6 +2840,7 @@ dependencies = [
  "blake3",
  "ed25519-dalek",
  "minicbor",
+ "p256",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -3005,6 +3006,7 @@ dependencies = [
  "minicbor",
  "serde",
  "serde_json",
+ "p256",
  "wire-mesh-kernel",
 ]
 
