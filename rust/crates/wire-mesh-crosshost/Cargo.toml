@@ -21,8 +21,8 @@ wire-mesh-invite = { path = "../wire-mesh-invite" }
 wire-mesh-kernel = { path = "../wire-mesh-kernel" }
 wire-mesh-tokio = { path = "../wire-mesh-tokio" }
 # The types of the kernel transport's own interface, at the revision wire-mesh-tokio uses.
-fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "e88d8d3c9f95805e465064389b3cbc48cc26a348" }
-fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "e88d8d3c9f95805e465064389b3cbc48cc26a348" }
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "09f13feb2fb9af232fe91f07fca7da5b01dea185" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "09f13feb2fb9af232fe91f07fca7da5b01dea185" }
 frost-ed25519 = { workspace = true }
 async-trait = { workspace = true }
 ed25519-dalek = { workspace = true }
