@@ -3,17 +3,17 @@
 
 use std::collections::BTreeMap;
 
-use ed25519_dalek::SigningKey;
-use fabric_schema::cose::{CapabilityToken, CoseSign1Envelope};
+use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::identity::HostId;
 use fabric_traits::{FabricError, FabricResult};
 use wire_mesh_core::adapters::SystemClock;
 use wire_mesh_core::ports::Clock;
+use wire_mesh_kernel::cose::{CapabilityToken, CoseSign1, EnvelopeSigner, NodeId};
 
 /// Signs a token that lets `subject`, and nobody else, open one stream in `domain_id` at a host that trusts `issuer` with the public half of `key`. It is valid from now until `expires_at_ms` (Unix milliseconds), in every region, and cannot be delegated. Opening a stream uses it up, so each stream needs its own.
 pub fn sign_stream_token(
     issuer: HostId,
-    key: &SigningKey,
+    key: &impl EnvelopeSigner,
     subject: HostId,
     domain_id: &str,
     expires_at_ms: u64,
@@ -21,8 +21,8 @@ pub fn sign_stream_token(
     let now = SystemClock.now_unix_ms();
     let token = CapabilityToken {
         token_id: rand::random(),
-        issuer_id: issuer,
-        subject_id: subject,
+        issuer_id: issuer.0,
+        subject_id: subject.0,
         capabilities: Vec::new(),
         issued_at_ms: now,
         not_before_ms: now,
@@ -32,18 +32,26 @@ pub fn sign_stream_token(
         audience: domain_id.to_owned(),
         residency_allow: Vec::new(),
         parent_token_digest: None,
-        charging_chain: vec![issuer],
+        charging_chain: vec![NodeId(issuer.0)],
         memoize_scope: None,
         nonce: rand::random(),
         extra: BTreeMap::new(),
     };
     let payload = minicbor::to_vec(&token)
         .map_err(|e| FabricError::InvalidState(format!("encode stream token: {e}")))?;
-    Ok(CoseSign1Envelope::sign_ed25519(
+    let envelope = CoseSign1::sign(
         key,
-        issuer,
+        issuer.0,
         Some("application/fabric-cap+cbor"),
         payload,
         b"",
-    )?)
+    )
+    .map_err(|e| FabricError::InvalidState(e.to_string()))?;
+    Ok(CoseSign1Envelope {
+        protected_bytes: envelope.protected_bytes,
+        // A freshly signed envelope has none.
+        unprotected: BTreeMap::new(),
+        payload: envelope.payload,
+        signature: envelope.signature,
+    })
 }

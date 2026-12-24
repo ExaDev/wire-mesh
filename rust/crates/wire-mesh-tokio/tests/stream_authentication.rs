@@ -312,6 +312,35 @@ async fn a_stream_opens_only_with_a_token_issued_to_the_peer_that_opens_it() {
 }
 
 #[tokio::test]
+async fn an_issuer_may_sign_with_either_algorithm_but_only_its_own() {
+    let (server, address) = serving().await;
+    let key = p256::ecdsa::SigningKey::from_slice(&[0x42; 32]).unwrap();
+    let issuer = HostId([0x78; 32]);
+    server.trust_issuer(issuer, *key.verifying_key()).unwrap();
+    let later = in_an_hour();
+
+    let mut peer = greeted(&server, address).await;
+    let token = sign_stream_token(issuer, &key, peer.id, DOMAIN_CORE_DATA, later).unwrap();
+    peer.send(&RawPeer::open(peer.own_stream(), &token)).await;
+    event(
+        &server,
+        |e| matches!(e, TransportEvent::StreamOpened { stream, .. } if stream.peer_id == peer.id),
+    )
+    .await;
+
+    let peer = greeted(&server, address).await;
+    let token = sign_stream_token(issuer, &issuer_key(), peer.id, DOMAIN_CORE_DATA, later).unwrap();
+    let open = RawPeer::open(peer.own_stream(), &token);
+    peer.refused("an Ed25519 signature for an ES256 issuer", &open)
+        .await;
+    let peer = greeted(&server, address).await;
+    let token = sign_stream_token(ISSUER, &key, peer.id, DOMAIN_CORE_DATA, later).unwrap();
+    let open = RawPeer::open(peer.own_stream(), &token);
+    peer.refused("an ES256 signature for an Ed25519 issuer", &open)
+        .await;
+}
+
+#[tokio::test]
 async fn only_a_streams_own_peer_can_act_on_it() {
     let (server, address) = serving().await;
     let client = transport(TlsIdentity::generate_p256());
