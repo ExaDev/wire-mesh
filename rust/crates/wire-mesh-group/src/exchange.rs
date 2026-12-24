@@ -125,18 +125,16 @@ struct Held {
 #[derive(Debug, Default)]
 struct Progress {
     sent: BTreeSet<CopyHash>,
-    /// The records the peer sent, which it therefore has.
+    /// The records the peer sent that hold, which it therefore has.
     received: BTreeSet<RecordHash>,
 }
 
-impl Progress {
-    /// Notes what the peer sent, and returns whether any of it came for the first time. It can be held already and still tell the peer where to go on from.
-    fn receive(&mut self, records: &[Vec<u8>]) -> bool {
-        let before = self.received.len();
-        let read = records.iter().filter_map(|one| Record::decode(one).ok());
-        self.received.extend(read.map(|record| record.hash()));
-        self.received.len() > before
-    }
+/// What came of a peer's message.
+struct Taken {
+    /// Whether any of it was new.
+    gained: bool,
+    /// The records in it that hold, new or not. One that holds already still tells the peer where to go on from. One that was refused does not count, for anybody can make those without end.
+    records: Vec<RecordHash>,
 }
 
 /// One side of an exchange, in the request and in the answer alike.
@@ -327,12 +325,16 @@ impl Exchange {
         .is_ok_and(|certified| named.contains(&certified.member))
     }
 
-    /// Takes what a peer sent and does what it asks of this device's signer. Returns whether any of it was new.
-    async fn take(&self, message: &Message) -> Result<bool, StoreError> {
-        let mut gained = false;
+    /// Takes what a peer sent and does what it asks of this device's signer.
+    async fn take(&self, message: &Message) -> Result<Taken, StoreError> {
+        let (mut gained, mut records) = (false, Vec::new());
         let new = |accepted: &Accepted| *accepted != Accepted::Known;
-        for outcome in self.store().accept_all(&message.records).await? {
-            gained |= outcome.as_ref().is_ok_and(new);
+        let outcomes = self.store().accept_all(&message.records).await?;
+        for (encoded, outcome) in message.records.iter().zip(outcomes) {
+            if let Ok(accepted) = outcome {
+                gained |= new(&accepted);
+                records.push(Record::decode(encoded)?.hash());
+            }
         }
         for record in &message.signer_records {
             match self.freshness.accept(record).await {
@@ -348,7 +350,7 @@ impl Exchange {
                 return Err(error);
             }
         }
-        Ok(gained)
+        Ok(Taken { gained, records })
     }
 
     /// What this device holds, and what of that a peer that holds `theirs` lacks, except what was sent already.
@@ -428,11 +430,13 @@ impl Exchange {
             let answer = fields(&ok.extra)
                 .and_then(|mut fields| Message::read(&mut fields))
                 .map_err(|error| ExchangeError::BadAnswer(error.to_string()))?;
-            let gained = self.take(&answer).await?;
-            let further = progress.receive(&answer.records);
+            let taken = self.take(&answer).await?;
+            let before = progress.received.len();
+            progress.received.extend(taken.records);
+            let further = progress.received.len() > before;
             let shown = self.may_show(peer, answer.certificate.as_ref()).await;
             message = self.message(shown.then_some(&answer.held), &progress).await;
-            if !gained
+            if !taken.gained
                 && !further
                 && message.records.is_empty()
                 && message.signer_records.is_empty()

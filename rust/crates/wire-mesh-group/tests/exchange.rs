@@ -1,6 +1,7 @@
 //! Removals, and what signers sign, passed between devices over mutual TLS on this machine.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use wire_mesh_group::{
 use wire_mesh_invite::{issue_device_certificate, Via, DEFAULT_CERTIFICATE_LIFETIME};
 use wire_mesh_relay::{dial, tls_identity};
 use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageCommand, ManageOutcome, ManageParams};
+use wire_mesh_wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageParams};
 use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
 use wire_mesh_wire::value::CborValue;
 
@@ -124,6 +125,33 @@ async fn named(key: &Key, founding: &Record) -> Node {
     node(key, Arc::clone(key), founding, None).await
 }
 
+/// Answers whoever connects to `device` with the handler that `answers` makes for them.
+async fn listen(
+    device: &Key,
+    answers: impl Fn(Option<DeviceId>) -> Arc<dyn ManageRequestHandler> + Send + Sync + 'static,
+) -> Box<dyn ListenGuard> {
+    TlsTransport::new(tls_identity(device).expect("tls"))
+        .require_client_cert(true)
+        .listen(
+            "127.0.0.1:0",
+            Arc::new(move |connection| {
+                let handler = answers(connection.peer_device_id());
+                tokio::spawn(async move {
+                    let registry = HandlerRegistry::new()
+                        .registered_only()
+                        .register(GROUP_RECORDS_VERB, handler);
+                    let (_session, mut events) =
+                        Session::accept(connection, ["core/management".to_owned()], registry)
+                            .await
+                            .expect("session");
+                    while events.recv().await.is_some() {}
+                });
+            }),
+        )
+        .await
+        .expect("listen")
+}
+
 async fn node(member: &Key, device: Key, founding: &Record, forges: Option<Key>) -> Node {
     let storage: Arc<dyn KeyValueStorage> = Arc::new(MemoryStorage::new());
     let store = GroupStore::found(
@@ -148,36 +176,20 @@ async fn node(member: &Key, device: Key, founding: &Record, forges: Option<Key>)
         Some(Signer::new(key(), Arc::clone(&freshness), DAY)),
     ));
     let answering = Arc::clone(&exchange);
-    let listening = TlsTransport::new(tls_identity(&device).expect("tls"))
-        .require_client_cert(true)
-        .listen(
-            "127.0.0.1:0",
-            Arc::new(move |connection| {
-                let honest = ExchangeHandler {
-                    groups: vec![Arc::clone(&answering)],
-                    peer: connection.peer_device_id(),
-                };
-                let handler: Arc<dyn ManageRequestHandler> = match &forges {
-                    None => Arc::new(honest),
-                    Some(other) => Arc::new(Forger {
-                        honest,
-                        other: Arc::clone(other),
-                    }),
-                };
-                tokio::spawn(async move {
-                    let registry = HandlerRegistry::new()
-                        .registered_only()
-                        .register(GROUP_RECORDS_VERB, handler);
-                    let (_session, mut events) =
-                        Session::accept(connection, ["core/management".to_owned()], registry)
-                            .await
-                            .expect("session");
-                    while events.recv().await.is_some() {}
-                });
+    let listening = listen(&device, move |peer| {
+        let honest = ExchangeHandler {
+            groups: vec![Arc::clone(&answering)],
+            peer,
+        };
+        match &forges {
+            None => Arc::new(honest),
+            Some(other) => Arc::new(Forger {
+                honest,
+                other: Arc::clone(other),
             }),
-        )
-        .await
-        .expect("listen");
+        }
+    })
+    .await;
     Node {
         admin: Admin::new(key(), Arc::clone(&store)),
         device,
@@ -190,9 +202,12 @@ async fn node(member: &Key, device: Key, founding: &Record, forges: Option<Key>)
 
 impl Node {
     async fn dial(&self, other: &Node) -> Session {
-        let connection = dial(&self.device, id(&other.device), &other.listening.address())
+        self.dial_at(id(&other.device), &other.listening.address())
             .await
-            .expect("dial");
+    }
+
+    async fn dial_at(&self, device: DeviceId, address: &str) -> Session {
+        let connection = dial(&self.device, device, address).await.expect("dial");
         let registry = HandlerRegistry::new().registered_only();
         let (session, mut events) =
             Session::accept(connection, ["core/management".to_owned()], registry)
@@ -564,4 +579,67 @@ async fn a_device_that_does_not_keep_the_group_says_so() {
         one.exchange(&other).await,
         Err(ExchangeError::Refused("unknown_group".to_owned()))
     );
+}
+
+/// Answers each of the first requests with another record that a stranger signed in an admin's name, and counts the requests.
+struct Flood {
+    founding: Record,
+    admin: DeviceId,
+    asked: Arc<AtomicU64>,
+}
+
+const FORGED: u64 = 5;
+
+#[async_trait::async_trait]
+impl ManageRequestHandler for Flood {
+    async fn handle(&self, _request: IncomingManageRequest) -> ManageOutcome {
+        let asked = self.asked.fetch_add(1, Ordering::SeqCst);
+        let mut records = Vec::new();
+        if asked < FORGED {
+            let claims = EntryClaims {
+                group: self.founding.group(),
+                admin: self.admin,
+                number: 0,
+                previous: None,
+                member: id(&key()),
+                action: Action::Remove,
+            };
+            let forged = Record::sign(&*key(), claims.into()).await.expect("sign");
+            records.push(CborValue::Bytes(forged.encode()));
+        }
+        let extra = [
+            ("held", Vec::new()),
+            ("held-signed", Vec::new()),
+            ("records", records),
+            ("signer-records", Vec::new()),
+        ];
+        ManageOutcome::Ok(ManageOk {
+            extra: extra
+                .into_iter()
+                .map(|(name, list)| (name.to_owned(), CborValue::Array(list)))
+                .collect(),
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forged_records_do_not_keep_an_exchange_going() {
+    let (admins, signers) = (keys(3), keys(1));
+    let founding = founded(&admins, &signers).await;
+    let asking = named(&admins[0], &founding).await;
+    let (flooding, asked) = (key(), Arc::new(AtomicU64::new(0)));
+    let flood: Arc<dyn ManageRequestHandler> = Arc::new(Flood {
+        founding,
+        admin: id(&admins[1]),
+        asked: Arc::clone(&asked),
+    });
+    let listening = listen(&flooding, move |_| Arc::clone(&flood)).await;
+    let session = asking.dial_at(id(&flooding), &listening.address()).await;
+    asking
+        .exchange
+        .exchange(id(&flooding), &direct(&session))
+        .await
+        .expect("exchange");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert_eq!(asking.records().await.len(), 1);
 }
