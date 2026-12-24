@@ -78,7 +78,7 @@ pub(crate) async fn read_introduction(
         && claims.capability.0 == PEER_INTRODUCE_CAPABILITY
         && claims.scope.kind == SCOPE_KIND
         && claims.scope.path.is_none())
-    .then(|| Vouch {
+    .then_some(Vouch {
         voucher: claims.issuer,
         introduced: claims.bearer,
         token_id: claims.token_id,
