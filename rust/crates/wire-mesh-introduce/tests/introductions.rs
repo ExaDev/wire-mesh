@@ -291,7 +291,7 @@ async fn a_withdrawn_introduction_lapses() {
     assert!(host.rights(&b).await.is_some());
 
     // The introducer revokes it.
-    let entry = mint_revocation_entry(&a.member, &SystemClock, b"one".to_vec(), None)
+    let entry = mint_revocation_entry(&a.member, b"one".to_vec(), SystemClock.now_unix_ms())
         .await
         .expect("revocation");
     host.revocations
