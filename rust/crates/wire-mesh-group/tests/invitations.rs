@@ -505,10 +505,13 @@ async fn a_book_learns_whom_a_kept_group_removed_and_that_the_invited_were_not()
     let (_, desks) = admins().await;
     let member = *key().device_id();
     let (store, admin) = &desks[0];
-    let groups = KeptGroups(vec![Arc::clone(store)]);
+    let groups = KeptGroups::default();
     let name = store.id().to_string();
     assert!(!groups.is_removed(&name, member).await);
     let removal = admin.remove(member).await.expect("remove");
+    assert!(!groups.is_removed(&name, member).await);
+    // A group the device came to keep after the book was made counts from then on.
+    groups.keep(Arc::clone(store));
     assert!(groups.is_removed(&name, member).await);
     assert!(!groups.is_removed("another group", member).await);
 

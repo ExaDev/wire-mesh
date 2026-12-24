@@ -1,7 +1,7 @@
 //! From a redeemed invitation to a request that admins answer.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use wire_mesh_core::domain::RevocationCheck;
 use wire_mesh_core::ports::{Clock, Identity};
@@ -35,17 +35,30 @@ pub struct VerifiedGroupGrant {
 }
 
 /// The groups this device keeps, for an [`InvitationBook`](wire_mesh_invite::InvitationBook) to ask whom they have removed. An invitation names a group by the text of its [`GroupId`](crate::GroupId).
-pub struct KeptGroups(pub Vec<Arc<GroupStore>>);
+///
+/// A group that is not here has removed nobody, so give each to [`KeptGroups::keep`] when the device starts to keep it.
+#[derive(Default)]
+pub struct KeptGroups(RwLock<BTreeMap<String, Arc<GroupStore>>>);
+
+impl KeptGroups {
+    /// Answers for the group in `store` from now on.
+    pub fn keep(&self, store: Arc<GroupStore>) {
+        let mut groups = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        groups.insert(store.id().to_string(), store);
+    }
+}
 
 #[async_trait::async_trait]
 impl Removals for KeptGroups {
     async fn is_removed(&self, group: &str, member: DeviceId) -> bool {
-        for store in &self.0 {
-            if store.id().to_string() == group {
-                return store.group().await.is_removed(&member);
-            }
+        let store = {
+            let groups = self.0.read().unwrap_or_else(PoisonError::into_inner);
+            groups.get(group).cloned()
+        };
+        match store {
+            Some(store) => store.group().await.is_removed(&member),
+            None => false,
         }
-        false
     }
 }
 
