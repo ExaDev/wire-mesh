@@ -134,7 +134,7 @@ The outcomes are written by hand from the rules, never produced by an implementa
 
 - `founding`: the names of the vectors that found the groups the host keeps.
 - `claims`: for each record, statement and grant, its payload written out and the SHA-256 of the payload. A grant is its own payload.
-- `cases`: the names of the records and statements a host is `offered` after the founding ones, in order, with its clock at `now`. Then come the `credential` it is shown, the `member` who shows it, what is `wanted`, what the host's owner `honours` and on whose word, and the `outcome`: until when it holds, or the reason it is refused.
+- `cases`: the names of the records and statements a host is `offered` after the founding ones, in order, with its clock at `now`. Then come the `credential` it is shown, the `member` who shows it, what is `wanted`, what the host's owner `honours` and on whose word, and the `outcome`: until when it holds, or the reason it is refused, the other being `null`.
 
 The outcomes are written by hand from the rules, never produced by an implementation.
 
