@@ -35,6 +35,8 @@ pub enum Refusal {
         /// The admins who signed both, which no honest admin does. Empty when it follows a rival.
         double_signers: BTreeSet<DeviceId>,
     },
+    /// The settled removal of its admin voids it, so it never counts.
+    Void,
 }
 
 impl std::fmt::Display for Refusal {
@@ -51,6 +53,7 @@ impl std::fmt::Display for Refusal {
                 wire_mesh_core::domain::device_id_to_hex(id)
             ),
             Refusal::BadSignature => f.write_str("the entry's signature does not verify"),
+            Refusal::Void => f.write_str("the removal of its admin voids the entry"),
             Refusal::Settled { .. } => f.write_str("another record is settled in its place"),
             Refusal::Invalid(why) => write!(f, "the record cannot follow the one before it: {why}"),
         }
@@ -129,10 +132,12 @@ impl Heads {
             .collect()
     }
 
-    /// Without what `group` no longer holds. A held record goes only when a rival of it is settled, or of the one that made its signer an admin, and then nobody is bound to name it.
-    pub(crate) fn still_held(mut self, group: &Group) -> Heads {
+    /// Without what a settled record has done away with, which nobody is bound to name any more: the rivals `group` therefore no longer holds, and the entries that never count again.
+    pub(crate) fn still_binding(mut self, group: &Group) -> Heads {
+        let void = group.void_for_good();
         self.chain.retain(|hash| group.record(hash).is_some());
-        self.entries.retain(|hash| group.record(hash).is_some());
+        self.entries
+            .retain(|hash| group.record(hash).is_some() && !void.contains(hash));
         self
     }
 
@@ -215,6 +220,8 @@ pub struct Group {
     settled: RecordHash,
     /// Those who signed a rival of a settled record as well as that record, as far as this has seen since it was opened.
     double_signers: BTreeSet<DeviceId>,
+    /// By freshness signer, what a stop of theirs names that was not held when it came. The stop counts once it is.
+    awaited: BTreeMap<DeviceId, BTreeSet<RecordHash>>,
     /// While there is a conflict: the members there were when it was found, without those since removed.
     kept: Option<BTreeSet<DeviceId>>,
 }
@@ -334,6 +341,7 @@ impl Group {
             entries: BTreeMap::new(),
             settled: RecordHash(id.0),
             double_signers: BTreeSet::new(),
+            awaited: BTreeMap::new(),
             kept: None,
         })
     }
@@ -578,6 +586,9 @@ impl Group {
             .find_map(|link| link.claims.terms.admins.get(&claims.admin))
             .ok_or(Refusal::NotAnAdmin(claims.admin))?;
         let signers = BTreeMap::from([(claims.admin, key.clone())]);
+        if self.voids_new_entries_of(&claims.admin) && !self.awaits_an_entry() {
+            return Err(Refusal::Void);
+        }
         if let Some(previous) = claims.previous {
             let previous = self
                 .entries
@@ -597,6 +608,76 @@ impl Group {
         record.set_signatures(valid);
         self.entries.insert(hash, Entry { record, claims });
         Ok(Accepted::New)
+    }
+
+    /// Whether the settled removal of `admin` voids every entry of their log that is not held yet. Not while the last that counts is missing, because those before it are then still to come.
+    fn voids_new_entries_of(&self, admin: &DeviceId) -> bool {
+        match self.chain[&self.settled].former.get(admin) {
+            None => false,
+            Some(None) => true,
+            Some(Some(last)) => self.entries.contains_key(last),
+        }
+    }
+
+    /// Whether something that new freshness signers start from is not held. It can be a void entry, and nothing says which ones lead to it.
+    fn awaits_an_entry(&self) -> bool {
+        let forced = self
+            .chain
+            .values()
+            .filter_map(|link| link.claims.forced_start.as_ref());
+        forced
+            .chain(self.awaited.values())
+            .flatten()
+            .any(|hash| self.record(hash).is_none())
+    }
+
+    /// Notes that a stop of `signers` names `missing`. Says whether that is news.
+    pub(crate) fn await_entries(
+        &mut self,
+        signers: impl Iterator<Item = DeviceId>,
+        missing: &BTreeSet<RecordHash>,
+    ) -> bool {
+        let mut news = false;
+        for signer in signers {
+            news |= self.awaited.insert(signer, missing.clone()).as_ref() != Some(missing);
+        }
+        news
+    }
+
+    /// The held entries that the settled removal of their admin voids, which therefore never count again.
+    pub(crate) fn void_for_good(&self) -> BTreeSet<RecordHash> {
+        let former = &self.chain[&self.settled].former;
+        let counted = self.entries_to(former.values().flatten());
+        let void = self.entries.iter().filter(|(hash, entry)| {
+            self.voids_new_entries_of(&entry.claims.admin) && !counted.contains(hash)
+        });
+        void.map(|(hash, _)| *hash).collect()
+    }
+
+    /// Those of `heads` that are held entries, and every entry before them.
+    pub(crate) fn entries_to<'a>(
+        &self,
+        heads: impl Iterator<Item = &'a RecordHash>,
+    ) -> BTreeSet<RecordHash> {
+        let mut all = BTreeSet::new();
+        for head in heads {
+            let mut at = Some(*head);
+            while let Some((hash, entry)) =
+                at.and_then(|hash| Some((hash, self.entries.get(&hash)?)))
+            {
+                at = if all.insert(hash) {
+                    entry.claims.previous
+                } else {
+                    None
+                };
+            }
+        }
+        all
+    }
+
+    /// Whose log the held entry `hash` is in.
+    pub(crate) fn admin_of(&self, hash: &RecordHash) -> Option<DeviceId> {
+        self.entries.get(hash).map(|entry| entry.claims.admin)
     }
 
     /// The group's id.
@@ -1066,19 +1147,23 @@ impl Group {
         }
     }
 
-    /// Names that tell another device what is held: the records that no other held one follows, void ones among them, and some before each, ever further apart. A device that lacks the last ones finds the latest it shares among the others, or one at most as far again before it.
+    /// Names that tell another device what is held, leaving out `but`: the records that no other held one follows, and some before each, ever further apart. A device that lacks the last ones finds the latest it shares among the others, or one at most as far again before it.
     #[cfg(feature = "invitations")]
-    pub(crate) fn landmarks(&self) -> BTreeSet<RecordHash> {
+    pub(crate) fn landmarks(&self, but: &BTreeSet<RecordHash>) -> BTreeSet<RecordHash> {
         let followed: BTreeSet<RecordHash> = self
             .entries
-            .values()
-            .filter_map(|entry| entry.claims.previous)
+            .iter()
+            .filter(|(hash, _)| !but.contains(hash))
+            .filter_map(|(_, entry)| entry.claims.previous)
             .collect();
         let chain = self
             .chain
             .keys()
             .filter(|hash| !self.next.contains_key(hash));
-        let entries = self.entries.keys().filter(|hash| !followed.contains(hash));
+        let entries = self
+            .entries
+            .keys()
+            .filter(|hash| !followed.contains(hash) && !but.contains(hash));
         let mut landmarks = BTreeSet::new();
         for last in chain.chain(entries) {
             let (mut at, mut apart) = (Some(*last), 1);

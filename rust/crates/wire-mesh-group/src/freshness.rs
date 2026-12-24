@@ -11,7 +11,7 @@ use wire_mesh_wire::value::CborValue;
 
 use crate::group::{Accepted, Group, Heads, Unreached};
 use crate::record::{bytes, hashes, map, AdminClaims, Fields, GroupId, RecordError, RecordHash};
-use crate::signer_record::{SignerClaims, SignerRecord, StatementClaims};
+use crate::signer_record::{SignerClaims, SignerRecord, StatementClaims, StopClaims};
 use crate::store::{GroupStore, StoreError};
 
 /// Why a host does not take what signers signed. It changes nothing.
@@ -204,18 +204,37 @@ pub(crate) struct Service {
 /// What signers signed that is kept, by its hash: acknowledgements and stops.
 type Vouched = BTreeMap<RecordHash, SignerRecord>;
 
-/// The signers of `term` who stopped for `replacement`, and what they reported. Only stops whose records are held are kept.
+/// What each signer of `term` said on stopping. One who said two things is dishonest.
+fn stops_in(vouched: &Vouched, term: RecordHash) -> BTreeMap<DeviceId, Vec<&StopClaims>> {
+    let mut said: BTreeMap<DeviceId, Vec<&StopClaims>> = BTreeMap::new();
+    for record in vouched.values() {
+        if let SignerClaims::Stop(claims) = record.claims() {
+            if claims.term == term {
+                for signer in record.signers() {
+                    said.entry(*signer).or_default().push(claims);
+                }
+            }
+        }
+    }
+    said
+}
+
+/// The signers of `term` who stopped for `replacement`, and what they reported. One who said two things signs nothing honestly any more, so they count as stopped for whatever waits, and what they report does not count. Only stops whose records are held are kept.
 fn stops(
     vouched: &Vouched,
     term: RecordHash,
     replacement: RecordHash,
 ) -> (BTreeSet<DeviceId>, Heads) {
     let (mut stopped, mut reported) = (BTreeSet::new(), Heads::default());
-    for record in vouched.values() {
-        if let SignerClaims::Stop(claims) = record.claims() {
-            if claims.term == term && claims.replacement == replacement {
-                stopped.extend(record.signers());
+    for (signer, said) in stops_in(vouched, term) {
+        match said[..] {
+            [claims] if claims.replacement == replacement => {
+                stopped.insert(signer);
                 reported.extend(&claims.heads);
+            }
+            [_] => {}
+            _ => {
+                stopped.insert(signer);
             }
         }
     }
@@ -491,15 +510,18 @@ impl Freshness {
         Ok(freshness)
     }
 
-    /// Settles what the acknowledgements and stops in `state` do, and forgets those that rest on a record that went.
+    /// Settles what the acknowledgements and stops in `state` do, and forgets those that rest on a record that went or never counts again.
     async fn settle(&self, state: &mut State) -> Result<(), StoreError> {
         loop {
             let group = self.store.group().await;
+            let void = group.void_for_good();
             let gone: Vec<RecordHash> = state
                 .vouched
                 .iter()
                 .filter(|(_, record)| match record.claims() {
-                    SignerClaims::Acknowledgement(claims) => group.record(&claims.record).is_none(),
+                    SignerClaims::Acknowledgement(claims) => {
+                        group.record(&claims.record).is_none() || void.contains(&claims.record)
+                    }
                     SignerClaims::Stop(claims) => {
                         group.admin_claims(&claims.replacement).is_none()
                             || claims.heads.all().any(|head| group.record(head).is_none())
@@ -594,6 +616,10 @@ impl Freshness {
                 if group.record(&claims.record).is_none() {
                     return Err(SignerRefusal::Missing(BTreeSet::from([claims.record])).into());
                 }
+                if group.void_for_good().contains(&claims.record) {
+                    let why = "it acknowledges an entry that never counts again";
+                    return Err(SignerRefusal::Invalid(why.to_owned()).into());
+                }
                 let accepted = self.vouch(&group, &mut state, record).await?;
                 self.settle(&mut state).await?;
                 Ok(accepted)
@@ -602,7 +628,13 @@ impl Freshness {
                 if group.admin_claims(&claims.replacement).is_none() {
                     return Err(SignerRefusal::Missing(BTreeSet::from([claims.replacement])).into());
                 }
-                group.reach(&claims.heads).map_err(SignerRefusal::from)?;
+                if let Err(unreached) = group.reach(&claims.heads) {
+                    if let Unreached::Missing(missing) = &unreached {
+                        let signers = record.signers().copied();
+                        self.store.await_entries(signers, missing).await;
+                    }
+                    return Err(SignerRefusal::from(unreached).into());
+                }
                 let accepted = self.vouch(&group, &mut state, record).await?;
                 self.settle(&mut state).await?;
                 Ok(accepted)
@@ -628,7 +660,7 @@ impl Freshness {
         let reach = group.reach(&claims.heads)?;
         let mut seen = before
             .map_or_else(Heads::default, |stated| stated.seen.clone())
-            .still_held(group);
+            .still_binding(group);
         let mut named = seen.clone();
         named.chain.extend([claims.term, group.settled()]);
         let behind = named.beyond(&reach);
@@ -664,21 +696,16 @@ impl Freshness {
     ) -> Result<Accepted, FreshnessError> {
         let hash = record.hash();
         if let SignerClaims::Stop(claims) = record.claims() {
-            // A signer stops once. One who says two things has its first word counted.
-            let already: BTreeSet<DeviceId> = state
-                .vouched
-                .iter()
-                .filter(|(held, _)| **held != hash)
-                .filter(|(_, held)| {
-                    matches!(held.claims(), SignerClaims::Stop(held) if held.term == claims.term)
-                })
-                .flat_map(|(_, held)| held.signers())
-                .copied()
+            // Two different stops prove that a signer is dishonest, and a third would add nothing.
+            let already: BTreeSet<DeviceId> = stops_in(&state.vouched, claims.term)
+                .into_iter()
+                .filter(|(_, said)| said.iter().filter(|said| **said != claims).count() > 1)
+                .map(|(signer, _)| signer)
                 .collect();
             record.drop_signatures(&already);
             if record.signature_count() == 0 {
                 return Err(SignerRefusal::Invalid(
-                    "its signer already stopped, and said something else".to_owned(),
+                    "its signer already stopped twice, and said two other things".to_owned(),
                 )
                 .into());
             }
@@ -760,6 +787,29 @@ impl Freshness {
         let state = self.state.lock().await;
         let stated = state.stated.as_ref().map(|stated| &stated.statement);
         state.vouched.values().chain(stated).cloned().collect()
+    }
+
+    /// The held entries that never count again and that nothing kept from the signers names, for no peer to be told of.
+    #[cfg(feature = "invitations")]
+    pub(crate) async fn done_with(&self) -> BTreeSet<RecordHash> {
+        let state = self.state.lock().await;
+        let group = self.store.group().await;
+        let stops = state.vouched.values().map(SignerRecord::claims);
+        let stated = state
+            .stated
+            .as_ref()
+            .map(|stated| stated.statement.claims());
+        let named = stops.chain(stated).filter_map(|claims| match claims {
+            SignerClaims::Stop(claims) => Some(&claims.heads.entries),
+            SignerClaims::Statement(claims) => Some(&claims.heads.entries),
+            SignerClaims::Acknowledgement(_) => None,
+        });
+        let line = group.line();
+        let forced = line
+            .iter()
+            .filter_map(|(_, claims)| claims.forced_start.as_ref());
+        let needed = group.entries_to(named.chain(forced).flatten());
+        &group.void_for_good() - &needed
     }
 
     /// Whether the records held are known to be current.

@@ -869,3 +869,26 @@ async fn being_granted_something_opens_nobodys_records() {
         .expect("answered");
     assert_eq!(curious.nodes[1].records().await.len(), 1);
 }
+
+#[tokio::test]
+async fn an_entry_that_a_settled_removal_voids_is_not_passed_on() {
+    let (admins, signers) = (keys(3), keys(1));
+    let founding = founded(&admins, &signers).await;
+    let signer = named(&signers[0], &founding).await;
+    let counts = admission(&admins[2], &founding, None, BTreeSet::new()).await;
+    let void = admission(&admins[2], &founding, Some(&counts), BTreeSet::new()).await;
+    signer.told(&counts).await;
+    signer.told(&void).await;
+    let group = signer.store.group().await;
+    let mut terms = group.terms().clone();
+    terms.admins.remove(&id(&admins[2]));
+    let removed = BTreeMap::from([(id(&admins[2]), Some(counts.hash()))]);
+    let undo = signed(&[&admins[0], &admins[1]], group.propose(terms, removed)).await;
+    signer.told(&undo).await;
+    signer.state(&[]).await.expect("state");
+    let other = named(&admins[0], &founding).await;
+    other.exchange(&signer).await.expect("exchange");
+    assert!(other.current().await);
+    let held = [&founding, &counts, &undo].map(Record::hash);
+    assert_eq!(other.records().await, BTreeSet::from(held));
+}

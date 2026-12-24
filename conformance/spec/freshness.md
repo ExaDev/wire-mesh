@@ -53,6 +53,8 @@ A signature is by `key` over the UTF-8 bytes of `"wire-mesh group freshness"` fo
 
 A set of heads **covers** a record when it leads back to it, or when the chain it names voids it. That is judged by the chain it names, because a device that holds no later record cannot know of a later voiding. The entries of a removed admin that still count are covered by the chain itself.
 
+A signer names, and acknowledges, at most 8 branches of any one admin's log, so that no admin can make statements too long to sign. Those it promised something on come first, and it goes on naming them. A removal on another branch stays incomplete, and what ends that is the removal of the admin whose log it is. A receiver does not count the branches: what it refuses would depend on what the signers had seen.
+
 ## Statements
 
 A receiver accepts a statement when all of these hold, and otherwise it changes nothing:
@@ -77,7 +79,7 @@ A record of the admin chain is settled ([`groups.md`](groups.md)) for a receiver
 
 While the receiver holds rivals, the signers in office are those at the record that the rivals follow, so signers that one of the rivals appoints do not decide for it.
 
-A receiver MUST store what is settled. It MUST refuse a statement that does not cover what is settled for it, or that names a rival of that. What named only a record it has done away with binds nobody any more.
+A receiver MUST store what is settled. It MUST refuse a statement that does not cover what is settled for it, or that names a rival of that. What named only a record it has done away with, or an entry that a settled record voids, binds nobody any more.
 
 No signer signs for two rivals, below, so while no more than f are dishonest no two receivers settle on different ones by the word of the same signers.
 
@@ -113,9 +115,9 @@ While no more than f of 3f+1 signers are dishonest, none of this fails. With a s
 
 A record of the admin chain that changes `freshness-signers` takes effect for the signers later than for everything else. Until then the signers before it stay in office.
 
-**In turn.** It takes effect once 2f+1 signers in office have stopped for it. A signer that stops signs a `group-stop-claims` that names the last records it holds, everything it promised among them, and after that MUST neither sign statements nor acknowledge anything under that `term`. It stops once in a term. A receiver counts a stop once it holds every record the stop names, and counts only the first of a signer that signs two. When the admins change the signers again before a change has taken effect, the later one waits for the earlier.
+**In turn.** It takes effect once 2f+1 signers in office have stopped for it. A signer that stops signs a `group-stop-claims` that names the last records it holds, everything it promised among them, and after that MUST neither sign statements nor acknowledge anything under that `term`. It stops once in a term. A receiver counts a stop once it holds every record the stop names. Two different stops by one signer for one `term` prove it dishonest. A receiver keeps two and refuses any more, counts that signer as stopped for whichever change waits, and passes over what its stops name. So receivers that hold the same two agree, whichever came first. When the admins change the signers again before a change has taken effect, the later one waits for the earlier.
 
-The new signers are in office for a device once it holds the 2f+1 stops and what they name. They MUST start from those: a statement of theirs covers every record that the stops name. A completed removal is in at least one of them, so it stays complete.
+The new signers are in office for a device once it holds the 2f+1 stops and what they name, but for what is passed over. They MUST start from those: a statement of theirs covers every record that those stops name. A completed removal is in at least one of them, so it stays complete.
 
 **By force.** When the old signers cannot be reached, the record carries `forced-start`: the last entries of the admins' logs that the admins hold, from which the new signers start. It takes effect at once, also over changes that still wait. A device that holds it MUST go by no statement of the signers before it. A device cut off from it can go by the old signers for longer than the window, so an implementation MUST report the change as not holding the window. A removal that the old signers completed stays complete only if `forced-start` leads back to it.
 
@@ -156,7 +158,7 @@ group-state = {
 group-state-ok = { result: "ok", statement: bstr, * tstr => any }
 ```
 
-**Exchange.** Each message says what its sender holds and carries what the other is then known to lack. `held` stands for every record that `previous` links lead back to from those it names. It names every record held that no other held one follows, the last entries of voided branches too, and SHOULD name some before each, such as those 1, 3, 7 and 15 back and so on, so that a device which lacks the last still finds how far it has the rest. The device that asks SHOULD also name the records that the other sent it in this exchange and that hold. `held` and `held-signed` are in strictly ascending order of their bytes. A device sends the records in an order in which each follows the one it needs, and the entries of an admin before the next record of the admin chain, so that a removal made again arrives before the record that voids the first. It sends signer records once the other lacks no record. A message SHOULD hold no more than 327680 bytes of records, and what is left over goes in the next.
+**Exchange.** Each message says what its sender holds and carries what the other is then known to lack. `held` stands for every record that `previous` links lead back to from those it names. It names every record held that no other held one follows, the last entries of voided branches too unless they are void for good ([`groups.md`](groups.md)), and SHOULD name some before each, such as those 1, 3, 7 and 15 back and so on, so that a device which lacks the last still finds how far it has the rest. The device that asks SHOULD also name the records that the other sent it in this exchange and that hold. `held` and `held-signed` are in strictly ascending order of their bytes. A device sends the records in an order in which each follows the one it needs, and the entries of an admin before the next record of the admin chain, so that a removal made again arrives before the record that voids the first. It sends signer records once the other lacks no record. A message SHOULD hold no more than 327680 bytes of records, and what is left over goes in the next.
 
 The device that asks sends no records at first, and goes on until neither side has anything the other lacks and an answer brings no record that holds and did not come before. A record that does not hold MUST NOT keep it going, for anybody can make those without end. A receiver takes what holds and passes over the rest, before it answers.
 
