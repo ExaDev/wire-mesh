@@ -756,7 +756,10 @@ mod tests {
         let admin = Admin::new(Arc::clone(&key) as _, Arc::clone(ahead.store()));
         let mut log = Vec::new();
         for n in 0..20 {
-            let entry = admin.admit(DeviceId([n; 32])).await.expect("admit");
+            let entry = admin
+                .admit(DeviceId([n; 32]), &BTreeSet::new())
+                .await
+                .expect("admit");
             log.push(entry.encode());
         }
         let shared = 16;

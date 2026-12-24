@@ -1,20 +1,35 @@
 //! From a redeemed invitation to a request that admins answer.
 
+use std::collections::BTreeSet;
+
 use wire_mesh_core::domain::RevocationCheck;
 use wire_mesh_core::ports::{Clock, Identity};
 use wire_mesh_invite::{verify_peer_grant, CredentialRefusal};
 use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::tokens::CoseSign1;
 
+use crate::freshness::{Freshness, Standing};
 use crate::group::Group;
+use crate::record::RecordHash;
 
 /// Someone who was invited into the group and is not a member until enough admins admit them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MembershipRequest {
     /// Who would become a member.
     pub member: DeviceId,
     /// The member or admin who invited them.
     pub inviter: DeviceId,
+    /// The removals of `member` that count. Show them to the admin, who admits someone removed only by confirming each to [`Admin::admit`](crate::Admin::admit).
+    pub removals: BTreeSet<RecordHash>,
+}
+
+/// A peer grant that holds in a group, and how far the group's records can be relied on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedGroupGrant {
+    /// When the grant ends, in milliseconds since the Unix epoch.
+    pub expires: u64,
+    /// Whether the records it was judged by are known to be current. While they are not, the peer may have been removed since, and the connection is for passing on the group's records alone.
+    pub standing: Standing,
 }
 
 /// Why a grant is no request to join the group, or does not hold in it.
@@ -75,14 +90,17 @@ pub async fn read_membership_request(
     if !group.terms().admins.contains_key(&inviter) && !group.is_member(&inviter) {
         return Err(RequestRefusal::Inviter);
     }
-    Ok(MembershipRequest { member, inviter })
+    let removals = group.removals_of(&member);
+    Ok(MembershipRequest {
+        member,
+        inviter,
+        removals,
+    })
 }
 
 /// Checks a peer grant that an invitation into `group` gave, as [`verify_peer_grant`] does, and that nobody's removal has ended it: `granter` has to be a member or an admin still, and `peer` not removed. An invitee whom no admin has answered yet was never removed, so the grant lets them connect and ask.
 ///
-/// It lets the peer connect and no more. Work between the two takes a [`Gate`](crate::Gate).
-///
-/// Returns when the grant ends, in milliseconds since the Unix epoch.
+/// It lets the peer connect and no more. Work between the two takes a [`Gate`](crate::Gate). A lapsed statement is no refusal, because a connection is how a host gets the next one, but the result says so.
 ///
 /// # Errors
 ///
@@ -91,11 +109,12 @@ pub async fn verify_group_grant(
     verifier: &dyn Identity,
     clock: &dyn Clock,
     revocations: &dyn RevocationCheck,
-    group: &Group,
+    freshness: &Freshness,
     grant: &CoseSign1,
     granter: DeviceId,
     peer: DeviceId,
-) -> Result<u64, RequestRefusal> {
+) -> Result<VerifiedGroupGrant, RequestRefusal> {
+    let (group, standing) = freshness.standing_group().await;
     let granted = verify_peer_grant(verifier, clock, revocations, grant, granter, peer)
         .await
         .map_err(RequestRefusal::Grant)?;
@@ -108,5 +127,8 @@ pub async fn verify_group_grant(
     if !group.is_member(&peer) && !group.removals_of(&peer).is_empty() {
         return Err(RequestRefusal::Removed);
     }
-    Ok(granted.expires)
+    Ok(VerifiedGroupGrant {
+        expires: granted.expires,
+        standing,
+    })
 }

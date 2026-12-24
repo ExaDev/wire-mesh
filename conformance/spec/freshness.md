@@ -178,6 +178,6 @@ What rested on the membership ends with it, by the same records and with nothing
 
 - A capability-token ([`tokens.md`](tokens.md)) that is honoured on the strength of the group holds only while its bearer, and everyone who passed it on, are members. Who issued the first token of the chain is the receiver's own rule to judge.
 - What a grant of another group gave the members of this one ends for the removed member, with all they passed on ([`grants.md`](grants.md)).
-- A peer grant that names the group holds only while its issuer is a member or an admin, and while its bearer has not been removed. An invitee whom no admin has answered was never removed, so the grant lets them connect and ask to join.
+- A peer grant that names the group holds only while its issuer is a member or an admin, and while its bearer has not been removed. An invitee whom no admin has answered was never removed, so the grant lets them connect and ask to join. A device without a current statement can still let such a peer connect, since that is how it gets one, but only to pass on the group's records.
 
 None of them says when it was issued, so one that has not expired holds again if whoever was removed is admitted again, or if the removal is voided. A revocation-entry ends a token for good.

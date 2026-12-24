@@ -775,8 +775,8 @@ impl Freshness {
         Ok(self.store.storage().set(key, value).await?)
     }
 
-    /// The group with whether its records are known to be current, both at one moment.
-    pub(crate) async fn standing_group(&self) -> (Group, Standing) {
+    /// The group with whether its records are known to be current, both at one moment. Whoever lets a peer do something on the strength of the records takes both from here.
+    pub async fn standing_group(&self) -> (Group, Standing) {
         let state = self.state.lock().await;
         let group = self.store.group().await;
         let service = Service::of(&group, &state.vouched);
@@ -806,12 +806,17 @@ impl Freshness {
         (group, named)
     }
 
-    /// All that is kept, for another device to take in this order. The statement comes last, because it can need stops.
+    /// All that is kept, for another device to take in this order: the stops, the statement, which can need them, and the acknowledgements, which are the most.
     #[cfg(feature = "invitations")]
     pub(crate) async fn signer_records(&self) -> Vec<SignerRecord> {
         let state = self.state.lock().await;
         let stated = state.stated.as_ref().map(|stated| &stated.statement);
-        state.vouched.values().chain(stated).cloned().collect()
+        let (stops, acknowledgements): (Vec<_>, Vec<_>) = state
+            .vouched
+            .values()
+            .partition(|record| matches!(record.claims(), SignerClaims::Stop(_)));
+        let all = stops.into_iter().chain(stated).chain(acknowledgements);
+        all.cloned().collect()
     }
 
     /// Who signs now, with the entries that a statement has to name for any of them to sign it, as far as is known here: what the last statement named, what they started from, and what each acknowledged.
