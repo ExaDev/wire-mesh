@@ -924,6 +924,11 @@ async fn an_old_signer_that_stopped_signs_and_acknowledges_nothing_more() {
     let desk = fixture.pool.desks.remove(0);
     let stop = desk.signer.stop().await.expect("stop");
     assert_eq!(desk.signer.stop().await, Ok(stop.clone()), "said again");
+    // It reports what it only held as well.
+    let wire_mesh_group::SignerClaims::Stop(reported) = stop.claims() else {
+        panic!("not a stop");
+    };
+    assert!(reported.heads.entries.contains(&removal.hash()));
     // A dishonest one that says something else as well is not heard twice.
     let otherwise = StopClaims {
         group: fixture.pool.founding.group(),
