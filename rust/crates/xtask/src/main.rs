@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust workspace tooling for `ExaDev/wire-mesh`:
 //! - `emit-vectors`: emits `conformance/kernel-vectors.json`
-//! - `check-pure-rust`: rejects `.c`, `.h`, `.ts`, `.js`, `.py`, `.sh`, `.cddl`, `.udl`, etc. in git/workspace
+//! - `check-pure-rust`: rejects every file its allowlist does not admit
 //! - `check-references`: rejects a mention of a repository path that does not exist
 //! - `emit-c-header`: generates `rust/target/bindings/wire_mesh.h` via `cbindgen`
+
+mod pure_rust;
+#[cfg(test)]
+mod testutil;
 
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
@@ -31,7 +35,7 @@ struct Cli {
 enum Command {
     /// Emit pure-Rust kernel golden vectors into conformance/kernel-vectors.json.
     EmitVectors,
-    /// Check that zero non-Rust source files exist outside git/target directories.
+    /// Check that every file outside git/target directories is one the allowlist admits.
     CheckPureRust,
     /// Check that every repository path named in Markdown, Rust, TOML and YAML files exists.
     CheckReferences,
@@ -260,43 +264,6 @@ fn emit_vectors(root: &Path) -> Result<(), String> {
     fs::write(&out_file, kernel_vectors()?).map_err(|e| e.to_string())?;
     println!("Emitted {}", out_file.display());
     Ok(())
-}
-
-fn check_pure_rust(root: &Path) -> Result<(), Vec<String>> {
-    const FORBIDDEN: &[&str] = &[
-        "c", "h", "cc", "cpp", "cxx", "hpp", "ts", "tsx", "js", "mjs", "cjs", "py", "go", "java",
-        "proto", "udl", "cddl", "cue", "swift", "kt", "kts", "sh",
-    ];
-    let mut violations = Vec::new();
-    walk_pure_rust(root, root, FORBIDDEN, &mut violations);
-    if violations.is_empty() {
-        Ok(())
-    } else {
-        Err(violations)
-    }
-}
-
-fn walk_pure_rust(root: &Path, dir: &Path, forbidden: &[&str], out: &mut Vec<String>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name == ".git" || name == "target" {
-            continue;
-        }
-        if p.is_dir() {
-            walk_pure_rust(root, &p, forbidden, out);
-        } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-            if forbidden.contains(&ext.to_ascii_lowercase().as_str()) {
-                let rel = p.strip_prefix(root).unwrap_or(&p);
-                out.push(rel.display().to_string());
-            }
-        }
-    }
 }
 
 /// The top-level directories a reference may start with, those that have been removed included, so that a mention of one is caught.
@@ -1004,13 +971,16 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::CheckPureRust => match check_pure_rust(&root) {
+        Command::CheckPureRust => match pure_rust::run(&root) {
             Ok(()) => {
-                println!("check-pure-rust PASSED (0 forbidden non-Rust files)");
+                println!("check-pure-rust PASSED");
                 ExitCode::SUCCESS
             }
             Err(v) => {
-                eprintln!("check-pure-rust FAILED: {v:#?}");
+                eprintln!(
+                    "check-pure-rust FAILED: {v:#?}\nadmitted:\n{}",
+                    pure_rust::describe_allowlist()
+                );
                 ExitCode::FAILURE
             }
         },
@@ -1043,11 +1013,7 @@ fn main() -> ExitCode {
                 println!("Emitted all 6 consumer SDKs under {}", dir.display());
                 ExitCode::SUCCESS
             }
-            Err(e) => {
-                eprintln!("emit-all-sdks failed: {e}");
-                ExitCode::FAILURE
-            }
-        },
+        }
         Command::VerifySdks => match verify_sdks(&root) {
             Ok(()) => {
                 println!("verify-sdks PASSED (all 6 consumer SDKs verified cleanly)");
@@ -1118,7 +1084,7 @@ mod tests {
     #[test]
     fn kernel_golden_vectors_and_pure_rust_guard_pass() {
         let root = repo_root();
-        assert_eq!(check_pure_rust(&root), Ok(()));
+        assert_eq!(pure_rust::run(&root), Ok(()));
 
         let committed = fs::read_to_string(kernel_vectors_file(&root)).unwrap();
         assert_eq!(committed, kernel_vectors().unwrap());
