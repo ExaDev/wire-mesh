@@ -1,0 +1,21 @@
+[package]
+name = "wire-mesh-introduce"
+description = "Introductions: a host learns a peer from one it marked as an introducer, and gives it no more than it set for that introducer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+
+[dependencies]
+wire-mesh-wire = { path = "../wire-mesh-wire" }
+wire-mesh-core = { path = "../wire-mesh-core", default-features = false }
+wire-mesh-group = { path = "../wire-mesh-group", default-features = false }
+wire-mesh-invite = { path = "../wire-mesh-invite" }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

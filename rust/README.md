@@ -47,6 +47,8 @@ crates/
                                a mesh session (conformance/spec/signed-http.md).
   wire-mesh-group/             Groups with no coordinator: an admin chain that M of N admins sign, one log of
                                admissions and removals per admin, and who is a member by them (see Groups).
+  wire-mesh-introduce/         Peers learned from a peer or a group marked as an introducer, given no more than
+                               the host set for it (see Introductions).
   wire-mesh-hub-worker/        The hosted relay hub as a Cloudflare Worker: RelayHub and HubMailbox over
                                the hibernating WebSockets and storage of one Durable Object.
   wire-mesh-hub-deploy/        The hub-deploy binary: rolls a hub version out in stages and checks a
@@ -174,6 +176,16 @@ Each connection has its own flow control, so one that is read slowly holds up no
 - `read_membership_request` reads the grant from a redeemed invitation whose group was the group's id. The invitee is a member once enough admins admit them.
 
 Watch `Group::conflict` and `Group::forks`: a conflict ends the group, and a fork means that an admin's key is in other hands. Keep an admin's key and store on one device, and never put back an old copy of the store. `accept` stores what it is given; sending records to other hosts is the application's to do, for which `Group::records` lists them. A host that is sent several takes them with `accept_all`, so that it never shows a member whom one of them removes.
+
+## Introductions
+
+`wire-mesh-introduce` lets a host learn a peer from one it already trusts. [`introductions.md`](../conformance/spec/introductions.md) has the rules.
+
+- `Rules` is what the host allows: rights set for members by name, the members and groups marked as introducers, with the rights and depth for each, and blocks.
+- `mint_introduction` vouches for a member. `Passed` is what one host sends another about a peer, over any channel: the peer's own certificate and advert, and the introduction.
+- `Records::take` keeps what proves itself. `Records::peers` says whom the host may deal with now, and with what rights.
+
+The rules and the records are the application's to keep. A peer that rests on a group needs the host's records of that group to be current, which `Peer::introduced_by` shows.
 
 ## The hosted hub
 
