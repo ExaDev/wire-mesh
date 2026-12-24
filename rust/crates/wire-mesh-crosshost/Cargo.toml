@@ -16,6 +16,7 @@ path = "src/main.rs"
 wire-mesh-wire = { path = "../wire-mesh-wire" }
 wire-mesh-core = { path = "../wire-mesh-core", features = ["hole-punching", "websocket"] }
 wire-mesh-threshold = { path = "../wire-mesh-threshold" }
+wire-mesh-group = { path = "../wire-mesh-group", default-features = false }
 wire-mesh-kernel = { path = "../wire-mesh-kernel" }
 wire-mesh-tokio = { path = "../wire-mesh-tokio" }
 # The types of the kernel transport's own interface, at the revision wire-mesh-tokio uses.

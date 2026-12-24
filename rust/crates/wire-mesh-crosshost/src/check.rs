@@ -2,7 +2,7 @@
 //!
 //! Each check proves the module does its job between the processes, and that it refuses what it must. A module known not to work is still run, and a run fails when one starts to pass, until its entry in [`KNOWN_FAILURES`] is removed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -34,6 +34,7 @@ use wire_mesh_core::domain::session::{
 };
 use wire_mesh_core::domain::stream::{ByteStream, StreamError, StreamEvent, StreamExit};
 use wire_mesh_core::ports::{Clock, CoreError, Identity, Transport};
+use wire_mesh_group::{Action, AdminClaims, Claims, EntryClaims, GroupId, Record, Terms};
 use wire_mesh_kernel::frame::FramePayload;
 use wire_mesh_threshold::identifiers::identifier_for_device;
 use wire_mesh_threshold::identity::ThresholdCoordinator;
@@ -71,6 +72,7 @@ const KERNEL_DOMAIN: &str = "core/data";
 struct Context {
     hub: String,
     node: String,
+    second: String,
     node_id: DeviceId,
     second_id: DeviceId,
     identity: Arc<NodeIdentity>,
@@ -1359,6 +1361,104 @@ async fn threshold(cx: &Context) -> Outcome<String> {
 }
 
 /// Runs every check against the hub and the nodes, printing a line for each, and returns whether all went as expected.
+/// The entry `admin` adds to its log after `after`.
+async fn log_entry(
+    group: GroupId,
+    admin: &NodeIdentity,
+    after: Option<&Record>,
+    member: DeviceId,
+    action: Action,
+) -> Outcome<Record> {
+    let number = match after.map(Record::claims) {
+        Some(Claims::Entry(entry)) => entry.number + 1,
+        _ => 0,
+    };
+    let claims = EntryClaims {
+        group,
+        admin: *admin.device_id(),
+        number,
+        previous: after.map(Record::hash),
+        member,
+        action,
+    };
+    Ok(Record::sign(admin, claims.into()).await?)
+}
+
+/// Each node is sent the same records in an order of its own, passed on by a device that is no admin.
+async fn groups(cx: &Context) -> Outcome<String> {
+    let admins: [NodeIdentity; 3] = std::array::from_fn(|_| NodeIdentity::generate_ed25519());
+    let [admitted, on_a_branch, removed]: [DeviceId; 3] =
+        std::array::from_fn(|_| *NodeIdentity::generate_ed25519().device_id());
+    let keys = || admins.iter().map(|admin| admin.identity_key().clone());
+    let terms = Terms::new(keys(), 2, [*admins[0].device_id()]);
+    let nonce = std::array::from_fn(|i| admins[0].device_id().0[i]);
+    let founding = Claims::Admin(AdminClaims::founding(nonce, terms.clone()));
+    let mut founding_record = Record::sign(&admins[0], founding.clone()).await?;
+    founding_record.merge(&Record::sign(&admins[1], founding).await?);
+    let group = founding_record.group();
+    let admit = || Action::Admit {
+        removals: BTreeSet::new(),
+    };
+    let first = log_entry(group, &admins[0], None, admitted, admit()).await?;
+    let removal = log_entry(group, &admins[0], Some(&first), removed, Action::Remove).await?;
+    let branch = log_entry(group, &admins[0], Some(&first), on_a_branch, admit()).await?;
+    let concurrent = log_entry(group, &admins[1], None, removed, admit()).await?;
+    // One admin alone, who would have nobody else's admissions count.
+    let mut own_terms = terms;
+    own_terms.member_threshold = 3;
+    let alone = wire_mesh_group::Group::found(&admins[0], group, founding_record.clone())
+        .await?
+        .propose(own_terms, BTreeMap::new());
+    let alone = Record::sign(&admins[0], alone.into()).await?;
+
+    let expected: BTreeSet<DeviceId> = BTreeSet::from([admitted, on_a_branch]);
+    let expected: Vec<u8> = expected.iter().flat_map(|member| member.0).collect();
+    for (address, id, order) in [
+        (
+            &cx.node,
+            cx.node_id,
+            [&alone, &first, &removal, &branch, &concurrent],
+        ),
+        (
+            &cx.second,
+            cx.second_id,
+            [&concurrent, &first, &branch, &removal, &alone],
+        ),
+    ] {
+        let carrier = *NodeIdentity::generate_ed25519().device_id();
+        let log = MemoryStorage::new();
+        let mut have = append_own_entry(&log, &carrier, founding_record.encode())
+            .await?
+            .1;
+        for record in order {
+            have = append_own_entry(&log, &carrier, record.encode()).await?.1;
+        }
+        let (session, events) =
+            tls_session(&cx.identity, address, id, HandlerRegistry::new()).await?;
+        serve_log(Arc::clone(&session), events, log.clone(), None);
+        session.send_data_frame(DataFrame::Have(have)).await?;
+        same_log(&session, None, &carrier, &log).await?;
+        let seen = drive(
+            &session,
+            None,
+            "group-members",
+            vec![("peer", bytes(carrier.0)), ("group", bytes(group.0))],
+            None,
+        )
+        .await?;
+        ensure(
+            seen.bytes("members")? == expected,
+            "a node made other members of the records",
+        )?;
+        ensure(
+            seen.uint("refused")? == 1,
+            "a node took a change that one admin of three signed",
+        )?;
+        session.close().await?;
+    }
+    Ok("two nodes sent a forked log in opposite orders agree who is a member; one admin of three cannot change the group".to_owned())
+}
+
 pub async fn run(hub: &str, node: &str, second: &str) -> Outcome<bool> {
     let mut ids = Vec::new();
     for address in [node, second] {
@@ -1381,6 +1481,7 @@ pub async fn run(hub: &str, node: &str, second: &str) -> Outcome<bool> {
     let cx = CONTEXT.get_or_init(|| Context {
         hub: hub.to_owned(),
         node: node.to_owned(),
+        second: second.to_owned(),
         node_id: ids[0],
         second_id: ids[1],
         identity: Arc::new(NodeIdentity::generate_es256()),
@@ -1430,5 +1531,6 @@ pub async fn run(hub: &str, node: &str, second: &str) -> Outcome<bool> {
     check!("kernel stream authentication", kernel_authentication);
     check!("kernel stream resumption", kernel_resumption);
     check!("threshold signing", threshold);
+    check!("groups", groups);
     Ok(as_expected)
 }

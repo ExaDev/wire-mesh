@@ -29,6 +29,7 @@ use wire_mesh_core::domain::session::{
 use wire_mesh_core::domain::stream::{ByteStream, StreamError, StreamEvent, StreamExit};
 use wire_mesh_core::domain::tokens::{verdict_authorises, verify_capability_token, TokenVerdict};
 use wire_mesh_core::ports::{Clock, Connection, CoreError, Identity, KeyValueStorage, Transport};
+use wire_mesh_group::{Group, GroupId, Record};
 use wire_mesh_threshold::keygen_network::{
     handle_keygen_confirm, handle_keygen_round1, handle_keygen_round2, run_fresh_threshold_dkg,
     KeygenRoundCollectors, RunFreshThresholdDkg,
@@ -257,6 +258,23 @@ impl Node {
     async fn log_state(&self, peer: &DeviceId) -> Outcome<(u64, Vec<u8>)> {
         let entries = read_entries(&self.logs, peer, 0).await?;
         Ok((head_seq_for(&self.logs, peer).await?, sha256(&entries)))
+    }
+
+    /// The members of the group `id`, one device-id after another, by the records in `peer`'s log, and how many of those the group refused.
+    async fn group_members(&self, peer: &DeviceId, id: Vec<u8>) -> Outcome<(Vec<u8>, u64)> {
+        let id = GroupId(id.as_slice().try_into()?);
+        let mut records = read_entries(&self.logs, peer, 0).await?.into_iter();
+        let founding = Record::decode(&records.next().ok_or("the log is empty")?)?;
+        let mut group = Group::found(self.identity.as_ref(), id, founding).await?;
+        let mut refused = 0;
+        for record in records {
+            let record = Record::decode(&record)?;
+            if group.accept(self.identity.as_ref(), record).await.is_err() {
+                refused += 1;
+            }
+        }
+        let members = group.members().iter().flat_map(|member| member.0).collect();
+        Ok((members, refused))
     }
 
     /// Reads `owner`'s log out of the hub's mailbox as a device the hub has never seen, on a connection of its own.
@@ -530,6 +548,16 @@ impl Driver {
                 ok(vec![
                     ("head", CborValue::UInt(head)),
                     ("digest", bytes(digest)),
+                ])
+            }
+            // What this node makes of the group records in `peer`'s log, taken in the order the log has them.
+            "group-members" => {
+                let (members, refused) = node
+                    .group_members(&fields.device("peer")?, fields.bytes("group")?)
+                    .await?;
+                ok(vec![
+                    ("members", bytes(members)),
+                    ("refused", CborValue::UInt(refused)),
                 ])
             }
             "fetch-mailbox" => {
