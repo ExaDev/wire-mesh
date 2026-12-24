@@ -2723,6 +2723,7 @@ dependencies = [
  "tokio",
  "wire-mesh-core",
  "wire-mesh-group",
+ "wire-mesh-invite",
  "wire-mesh-kernel",
  "wire-mesh-threshold",
  "wire-mesh-tokio",

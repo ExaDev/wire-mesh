@@ -34,7 +34,10 @@ use wire_mesh_core::domain::session::{
 };
 use wire_mesh_core::domain::stream::{ByteStream, StreamError, StreamEvent, StreamExit};
 use wire_mesh_core::ports::{Clock, CoreError, Identity, Transport};
-use wire_mesh_group::{Action, AdminClaims, Claims, EntryClaims, GroupId, Record, Terms};
+use wire_mesh_group::{
+    Action, Admin, AdminClaims, Claims, Completion, EntryClaims, GroupId, Record, Terms,
+};
+use wire_mesh_invite::Via;
 use wire_mesh_kernel::frame::FramePayload;
 use wire_mesh_threshold::identifiers::identifier_for_device;
 use wire_mesh_threshold::identity::ThresholdCoordinator;
@@ -55,8 +58,8 @@ use wire_mesh_wire::{encode_frame, Frame};
 
 use crate::hub::AUDIT_OFFSET;
 use crate::node::{
-    deliver_keygen, RelaySender, GRANTED_ROOT, GRANTED_VERB, KERNEL_OFFSET, LOG_BATCH, REGION,
-    STREAM_WINDOW, TLS_OFFSET, TOKEN_LIFETIME_MS,
+    deliver_keygen, KeptGroup, RelaySender, GRANTED_ROOT, GRANTED_VERB, KERNEL_OFFSET, LOG_BATCH,
+    REGION, STREAM_WINDOW, TLS_OFFSET, TOKEN_LIFETIME_MS,
 };
 use crate::support::{
     direct_session, drive, drive_command, eventually, hex, join_hub, node_scope, sha256, shifted,
@@ -1360,7 +1363,6 @@ async fn threshold(cx: &Context) -> Outcome<String> {
     Ok("three hosts made one group key, two of them signed for it, and one share alone makes no signature".to_owned())
 }
 
-/// Runs every check against the hub and the nodes, printing a line for each, and returns whether all went as expected.
 /// The entry `admin` adds to its log after `after`.
 async fn log_entry(
     group: GroupId,
@@ -1459,6 +1461,102 @@ async fn groups(cx: &Context) -> Outcome<String> {
     Ok("two nodes sent a forked log in opposite orders agree who is a member; one admin of three cannot change the group".to_owned())
 }
 
+/// Whether the node that `session` reaches, directly or as `via`, would work for `member`.
+async fn admits(
+    session: &Session,
+    via: Option<DeviceId>,
+    group: GroupId,
+    member: DeviceId,
+) -> Outcome<()> {
+    let asked = vec![("group", bytes(group.0)), ("member", bytes(member.0))];
+    drive(session, via, "group-admits", asked, None)
+        .await
+        .map(|_| ())
+}
+
+/// The check is the admin and the first node the only signer. The second node, a member, hears of everything from the check alone, over the relay.
+async fn group_removal(cx: &Context) -> Outcome<String> {
+    let member = *NodeIdentity::generate_ed25519().device_id();
+    let terms = Terms::new([cx.identity.identity_key().clone()], 1, [cx.node_id]);
+    let nonce = std::array::from_fn(|i| member.0[i]);
+    let founding = AdminClaims::founding(nonce, terms);
+    let founding = Record::sign(cx.identity.as_ref(), founding.into()).await?;
+    let group = founding.group();
+
+    let (node, _events) =
+        tls_session(&cx.identity, &cx.node, cx.node_id, HandlerRegistry::new()).await?;
+    let hub = join_hub(&cx.hub, &cx.identity, HandlerRegistry::new()).await?;
+    let second = Some(cx.second_id);
+    let to_node = Via {
+        session: &node,
+        through_relay_to: None,
+    };
+    let to_second = Via {
+        session: &hub.session,
+        through_relay_to: second,
+    };
+    let keep = || vec![("founding", bytes(founding.encode()))];
+    drive(&node, None, "group-keep", keep(), None).await?;
+    drive(&hub.session, second, "group-keep", keep(), None).await?;
+
+    let own = KeptGroup::new(&cx.identity, founding.clone()).await?;
+    let admin = Admin::new(
+        Arc::clone(&cx.identity) as Arc<dyn Identity>,
+        Arc::clone(own.freshness.store()),
+    );
+    for admitted in [cx.second_id, member] {
+        admin.admit(admitted).await?;
+    }
+    own.exchange.exchange(cx.node_id, &to_node).await?;
+    own.exchange.exchange(cx.second_id, &to_second).await?;
+    refused_with(
+        admits(&hub.session, second, group, member).await,
+        "no_statement",
+        "a member whom no statement vouches for",
+    )?;
+    let of_group = vec![("group", bytes(group.0))];
+    drive(&node, None, "group-state", of_group, None).await?;
+    own.exchange.exchange(cx.node_id, &to_node).await?;
+    own.exchange.exchange(cx.second_id, &to_second).await?;
+    admits(&hub.session, second, group, member).await?;
+
+    let removal = admin.remove(member).await?.hash();
+    ensure(
+        own.freshness.incomplete_removals().await == [removal],
+        "a removal that no signer has seen is not shown as incomplete",
+    )?;
+    own.exchange.exchange(cx.node_id, &to_node).await?;
+    ensure(
+        own.freshness.completion(&removal).await == Some(Completion::Complete),
+        "the signer did not acknowledge the removal",
+    )?;
+    own.exchange.exchange(cx.second_id, &to_second).await?;
+    refused_with(
+        admits(&hub.session, second, group, member).await,
+        "not_a_member",
+        "a removed member",
+    )?;
+
+    let stranger = Arc::new(NodeIdentity::generate_es256());
+    let (session, _stranger_events) =
+        tls_session(&stranger, &cx.node, cx.node_id, HandlerRegistry::new()).await?;
+    let theirs = KeptGroup::new(&stranger, founding).await?;
+    let via = Via {
+        session: &session,
+        through_relay_to: None,
+    };
+    theirs.exchange.exchange(cx.node_id, &via).await?;
+    ensure(
+        theirs.freshness.store().group().await.records().len() == 1,
+        "a stranger was shown the group's records",
+    )?;
+    for session in [&session, &node, &hub.session] {
+        session.close().await?;
+    }
+    Ok("a removal acknowledged by the signer on one host is complete, and another host that hears of it over the relay refuses the member; a stranger is shown nothing".to_owned())
+}
+
+/// Runs every check against the hub and the nodes, printing a line for each, and returns whether all went as expected.
 pub async fn run(hub: &str, node: &str, second: &str) -> Outcome<bool> {
     let mut ids = Vec::new();
     for address in [node, second] {
@@ -1532,5 +1630,6 @@ pub async fn run(hub: &str, node: &str, second: &str) -> Outcome<bool> {
     check!("kernel stream resumption", kernel_resumption);
     check!("threshold signing", threshold);
     check!("groups", groups);
+    check!("group removal", group_removal);
     Ok(as_expected)
 }

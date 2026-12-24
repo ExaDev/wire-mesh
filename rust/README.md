@@ -78,7 +78,7 @@ The root `justfile` already dispatches the workspace checks (`just build`, `just
 
 ## Checking across machines
 
-`cross-host` runs identity, tokens and delegation, revocation, gossip, data sync, the hub mailbox, the relay, the secure channel, bulk transfer, streams, the kernel transport, threshold signing and group records between separate processes, each with the cases it must refuse. CI runs it on one machine, which cannot show what a network does. To run it across machines, start a hub and two nodes, each on an address the others can reach, then the check:
+`cross-host` runs identity, tokens and delegation, revocation, gossip, data sync, the hub mailbox, the relay, the secure channel, bulk transfer, streams, the kernel transport, threshold signing, group records and their removals between separate processes, each with the cases it must refuse. CI runs it on one machine, which cannot show what a network does. To run it across machines, start a hub and two nodes, each on an address the others can reach, then the check:
 
 ```
 cross-host hub 192.0.2.1:7000
