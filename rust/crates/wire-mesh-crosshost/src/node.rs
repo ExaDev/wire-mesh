@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::ToSocketAddrs;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use fabric_schema::identity::HostId;
@@ -21,7 +22,7 @@ use wire_mesh_core::domain::data_sync::{
     DataEntriesOutcome,
 };
 use wire_mesh_core::domain::mint::{mint_capability_token, MintCapabilityToken};
-use wire_mesh_core::domain::revocation::RevocationStore;
+use wire_mesh_core::domain::revocation::{RevocationStore, RevocationView};
 use wire_mesh_core::domain::session::{
     BulkFrame, DataFrame, HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
     SessionEvent,
@@ -29,7 +30,10 @@ use wire_mesh_core::domain::session::{
 use wire_mesh_core::domain::stream::{ByteStream, StreamError, StreamEvent, StreamExit};
 use wire_mesh_core::domain::tokens::{verdict_authorises, verify_capability_token, TokenVerdict};
 use wire_mesh_core::ports::{Clock, Connection, CoreError, Identity, KeyValueStorage, Transport};
-use wire_mesh_group::{Group, GroupId, Record};
+use wire_mesh_group::{
+    Exchange, ExchangeHandler, Freshness, Gate, GateRefusal, Group, GroupId, GroupStore, Record,
+    Signer, GROUP_RECORDS_VERB,
+};
 use wire_mesh_threshold::keygen_network::{
     handle_keygen_confirm, handle_keygen_round1, handle_keygen_round2, run_fresh_threshold_dkg,
     KeygenRoundCollectors, RunFreshThresholdDkg,
@@ -74,10 +78,40 @@ const BULK_WINDOW: u64 = 1024 * 1024;
 /// The region both ends of the kernel transport state, which its relay policy reads.
 pub const REGION: &str = "check";
 
+/// How long after its statement a device goes by the group records it holds.
+const FRESHNESS_WINDOW: Duration = Duration::from_secs(60 * 60);
+
 type Slot = Arc<OnceLock<Arc<Session>>>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A group that a device keeps, and passes on.
+#[derive(Clone)]
+pub struct KeptGroup {
+    pub freshness: Arc<Freshness>,
+    pub exchange: Arc<Exchange>,
+}
+
+impl KeptGroup {
+    /// Keeps the group that `founding` founds for the device `identity`, which signs for it if the group says so.
+    pub async fn new(identity: &Arc<NodeIdentity>, founding: Record) -> Outcome<Self> {
+        let key = || Arc::clone(identity) as Arc<dyn Identity>;
+        let storage = Arc::new(MemoryStorage::new());
+        let store = GroupStore::found(storage, key(), founding.group(), founding).await?;
+        let freshness = Arc::new(Freshness::open(Arc::new(store), Arc::new(SystemClock)).await?);
+        let signer = Signer::new(key(), Arc::clone(&freshness), FRESHNESS_WINDOW);
+        let exchange = Exchange::new(
+            Arc::clone(&freshness),
+            Arc::new(RevocationView::new()),
+            Some(signer),
+        );
+        Ok(KeptGroup {
+            freshness,
+            exchange: Arc::new(exchange),
+        })
+    }
 }
 
 struct Participant {
@@ -106,6 +140,7 @@ struct Node {
     relayed_bulk: Mutex<HashMap<DeviceId, BulkConnection>>,
     ceremonies: Mutex<HashMap<u64, Arc<KeygenRoundCollectors>>>,
     participants: Mutex<HashMap<u64, Result<Arc<Participant>, String>>>,
+    groups: Mutex<HashMap<GroupId, KeptGroup>>,
     kernel: TokioMeshTransport,
     kernel_events: Mutex<Vec<TransportEvent>>,
     /// Signs the tokens that open kernel streams here, under this node's own id.
@@ -258,6 +293,12 @@ impl Node {
     async fn log_state(&self, peer: &DeviceId) -> Outcome<(u64, Vec<u8>)> {
         let entries = read_entries(&self.logs, peer, 0).await?;
         Ok((head_seq_for(&self.logs, peer).await?, sha256(&entries)))
+    }
+
+    fn kept_group(&self, id: Vec<u8>) -> Outcome<KeptGroup> {
+        let id = GroupId(id.as_slice().try_into()?);
+        let groups = lock(&self.groups);
+        Ok(groups.get(&id).ok_or("it does not keep the group")?.clone())
     }
 
     /// The members of the group `id`, one device-id after another, by the records in `peer`'s log, and how many of those the group refused.
@@ -560,6 +601,30 @@ impl Driver {
                     ("refused", CborValue::UInt(refused)),
                 ])
             }
+            "group-keep" => {
+                let founding = Record::decode(&fields.bytes("founding")?)?;
+                let id = founding.group();
+                let kept = KeptGroup::new(&node.identity, founding).await?;
+                lock(&node.groups).insert(id, kept);
+                ok(vec![])
+            }
+            // Signs, as the group's only signer, that the records held here are the last.
+            "group-state" => {
+                let kept = node.kept_group(fields.bytes("group")?)?;
+                kept.exchange.state(&[]).await?;
+                ok(vec![])
+            }
+            // Whether this node would work for `member`.
+            "group-admits" => {
+                let kept = node.kept_group(fields.bytes("group")?)?;
+                let gate = Gate::new(kept.freshness, Arc::new(RevocationView::new()));
+                match gate.member(fields.device("member")?).await {
+                    Ok(_) => ok(vec![]),
+                    Err(GateRefusal::NoStatement) => Ok(refused("no_statement", String::new())),
+                    Err(GateRefusal::NotAMember) => Ok(refused("not_a_member", String::new())),
+                    Err(other) => Err(other.into()),
+                }
+            }
             "fetch-mailbox" => {
                 let (head, digest) = node.fetch_mailbox(fields.device("owner")?).await?;
                 ok(vec![
@@ -689,6 +754,24 @@ impl ManageRequestHandler for Driver {
     }
 }
 
+/// Passes on the groups the node keeps when it is asked, to `peer` on a direct connection.
+struct GroupRecords {
+    node: Arc<Node>,
+    peer: Option<DeviceId>,
+}
+
+#[async_trait::async_trait]
+impl ManageRequestHandler for GroupRecords {
+    async fn handle(&self, request: IncomingManageRequest) -> ManageOutcome {
+        let groups = lock(&self.node.groups)
+            .values()
+            .map(|kept| Arc::clone(&kept.exchange))
+            .collect();
+        let peer = self.peer;
+        ExchangeHandler { groups, peer }.handle(request).await
+    }
+}
+
 /// The handlers of the relay session, which need the device the secure channel authenticated.
 struct Relayed(Arc<Node>);
 
@@ -758,6 +841,13 @@ async fn serve_direct(node: Arc<Node>, connection: Box<dyn Connection>) -> Outco
             BULK_WRITE_CAPABILITY,
             node.receiver
                 .write_handler(peer, bulk.clone(), accept_all()),
+        )
+        .register(
+            GROUP_RECORDS_VERB,
+            Arc::new(GroupRecords {
+                node: Arc::clone(&node),
+                peer,
+            }),
         );
     let (session, events) = direct_session(connection, registry).await?;
     link.attach(Arc::clone(&session));
@@ -787,6 +877,7 @@ pub async fn run(listen: &str, hub: &str) -> Outcome<()> {
         relayed_bulk: Mutex::default(),
         ceremonies: Mutex::default(),
         participants: Mutex::default(),
+        groups: Mutex::default(),
         kernel: kernel.clone(),
         kernel_events: Mutex::default(),
         kernel_issuer,
@@ -828,7 +919,14 @@ pub async fn run(listen: &str, hub: &str) -> Outcome<()> {
         )
         .register(BULK_WRITE_CAPABILITY, Arc::clone(&relayed) as Arc<_>)
         .register(THRESHOLD_KEYGEN_VERB, Arc::clone(&relayed) as Arc<_>)
-        .register(THRESHOLD_SIGN_VERB, relayed);
+        .register(THRESHOLD_SIGN_VERB, relayed)
+        .register(
+            GROUP_RECORDS_VERB,
+            Arc::new(GroupRecords {
+                node: Arc::clone(&node),
+                peer: None,
+            }),
+        );
     // The hub may be starting at the same time as this node.
     let joined = eventually("reaching the hub", || async {
         match TcpTransport::new().connect(hub).await {
