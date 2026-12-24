@@ -53,7 +53,9 @@ A signature is by `key` over the UTF-8 bytes of `"wire-mesh group freshness"` fo
 
 A set of heads **covers** a record when it leads back to it, or when the chain it names voids it. That is judged by the chain it names, because a device that holds no later record cannot know of a later voiding. The entries of a removed admin that still count are covered by the chain itself.
 
-A signer names, and acknowledges, at most 8 branches of any one admin's log, so that no admin can make statements too long to sign. Those it promised something on come first, and it goes on naming them. A removal on another branch stays incomplete, and what ends that is the removal of the admin whose log it is. A receiver does not count the branches: what it refuses would depend on what the signers had seen.
+Of a log with more than 8 branches a statement names other entries instead, so that no admin can make statements too long to sign: the last of those that its proposer promised, that the statement before named, that the signers started from, or that a signer in office acknowledged. A signer acknowledges entries on at most 8 branches of such a log, and nobody counts more than 8 of one signer. It names no other entry of the log, because the others would not know that it is then bound to it. What it promised while the log had fewer branches, by a statement that others may never have seen, it MUST acknowledge before it proposes. So every signer learns what each of them has to name, and they can still sign the same statement.
+
+A removal on a branch that too few acknowledge stays incomplete, and what ends that is the removal of the admin whose log it is. A receiver does not count the branches: what it refuses would depend on what the signers had seen.
 
 ## Statements
 
