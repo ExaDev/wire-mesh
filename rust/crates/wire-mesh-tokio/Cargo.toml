@@ -29,6 +29,7 @@ rustix = { version = "1", features = ["fs"] }
 # "test-util" lets a test move the clock past a timeout instead of waiting for it.
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
+p256.workspace = true
 
 [lints]
 workspace = true

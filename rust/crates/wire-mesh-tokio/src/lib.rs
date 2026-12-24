@@ -25,9 +25,8 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
-use ed25519_dalek::VerifyingKey;
 use events::Events;
-use fabric_schema::cose::{CapabilityVerifier, CoseSign1Envelope, VerificationContext};
+use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::identity::HostId;
 use fabric_schema::otel::W3cTraceContext;
 use fabric_traits::{
@@ -45,6 +44,7 @@ use wire_mesh_core::adapters::{
 use wire_mesh_core::ports::Stopped;
 use wire_mesh_core::ports::{Clock, CoreError};
 use wire_mesh_domains::DomainMux;
+use wire_mesh_kernel::cose::{CapabilityVerifier, CoseSign1, PublicKey, VerificationParams};
 use wire_mesh_kernel::frame::{
     BinaryFrameHeader, FramePayload, GossipSubFrame, Opcode, RelaySubFrame, FRAME_HEADER_LEN,
 };
@@ -241,7 +241,7 @@ impl PeerLanes {
 /// Whose capability tokens open a stream here. It starts empty, and an empty one admits nobody.
 #[derive(Debug, Default)]
 struct StreamAdmission {
-    issuers: BTreeMap<HostId, VerifyingKey>,
+    issuers: BTreeMap<[u8; 32], PublicKey>,
     revoked: BTreeSet<[u8; 16]>,
     verifier: CapabilityVerifier,
 }
@@ -311,8 +311,8 @@ impl TokioMeshTransport {
     }
 
     /// Accepts capability tokens `issuer` signs with `key` for opening streams here.
-    pub fn trust_issuer(&self, issuer: HostId, key: VerifyingKey) -> FabricResult<()> {
-        self.admission()?.issuers.insert(issuer, key);
+    pub fn trust_issuer(&self, issuer: HostId, key: impl Into<PublicKey>) -> FabricResult<()> {
+        self.admission()?.issuers.insert(issuer.0, key.into());
         Ok(())
     }
 
@@ -659,7 +659,7 @@ impl TokioMeshTransport {
                 "a stream id must start with its opener's host id".into(),
             ));
         }
-        let envelope: CoseSign1Envelope = minicbor::decode(cap_token)
+        let envelope: CoseSign1 = minicbor::decode(cap_token)
             .map_err(|e| FabricError::Denied(format!("capability token: {e}")))?;
         let mut admission = self.admission()?;
         let StreamAdmission {
@@ -667,19 +667,21 @@ impl TokioMeshTransport {
             revoked,
             verifier,
         } = &mut *admission;
-        verifier.verify_chain(
-            &[&envelope],
-            &VerificationContext {
-                now_ms: SystemClock.now_unix_ms(),
-                max_clock_skew_ms: MAX_CLOCK_SKEW_MS,
-                expected_audience: domain_id,
-                presenter_id: peer,
-                target_region: Some(&self.local_region),
-                trusted_keys: issuers,
-                revoked_token_ids: revoked,
-                external_aad: b"",
-            },
-        )?;
+        verifier
+            .verify_chain(
+                &[&envelope],
+                &VerificationParams {
+                    now_ms: SystemClock.now_unix_ms(),
+                    max_clock_skew_ms: MAX_CLOCK_SKEW_MS,
+                    expected_audience: domain_id,
+                    presenter_id: peer.0,
+                    target_region: Some(&self.local_region),
+                    trusted_keys: issuers,
+                    revoked_ids: revoked,
+                    external_aad: b"",
+                },
+            )
+            .map_err(|refused| FabricError::Denied(refused.to_string()))?;
         Ok(())
     }
 
