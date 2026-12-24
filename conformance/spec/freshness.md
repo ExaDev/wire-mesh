@@ -63,7 +63,7 @@ A receiver accepts a statement when all of these hold, and otherwise it changes 
 4. The receiver holds every record it names, and the `last-entry` of every admin that its chain removes. A receiver that lacks some asks for them, and may be offered the statement again. A statement that names records which do not exist therefore changes nothing.
 5. It covers its `term` and every record that a statement accepted before it named. A receiver stores what it accepted, so that a restart does not let an older one in.
 
-A device has a **current** statement while the last to expire of those it accepted has not expired. Without one it MUST take no new work on the strength of the group, renew no lease, and send no work, data, key or key share to a peer it knows through the group. The group's own records are not such data. The same rule binds both sides. When its statement has expired for as long as the grace it gives running jobs, it stops those of the group. What rests on several groups needs a current statement of each.
+A device has a **current** statement while the last to expire of those it accepted has not expired. Without one it MUST take no new work on the strength of the group, renew no lease, and send no work, data, key or key share to a peer it knows through the group. The group's own records are not such data. The same rule binds both sides. When its statement has expired for as long as the grace it gives running jobs, it stops those of the group. What rests on several groups, as under a grant of one to another, needs a current statement of each.
 
 A current statement says nothing of what a member may do, which is the owner's own rule. A grant that an owner made outside any group does not depend on one.
 
@@ -86,7 +86,7 @@ A signer MUST store what it promises before the signature leaves its device. One
 
 An acknowledgement says that its signer holds the record, and binds the signer as signing a statement that names it would. It brings along the records that `previous` links lead back to.
 
-A removal is an entry that removes a member, or a record of the admin chain that removes an admin. It is **complete** once 2f+1 signers of one term have acknowledged it. Any 2f+1 that sign a later statement include an honest one of those, so no later statement leaves it out. A host that is cut off from then on takes no new work once the window has passed. Until a removal is complete the window does not bound it, and an implementation MUST show whoever made the removal that it is not. Any other record is completed in the same way, such as one that withdraws a grant.
+A removal is an entry that removes a member, or a record of the admin chain that removes an admin or withdraws a grant ([`grants.md`](grants.md)). It is **complete** once 2f+1 signers of one term have acknowledged it. Any 2f+1 that sign a later statement include an honest one of those, so no later statement leaves it out. A host that is cut off from then on takes no new work once the window has passed. Until a removal is complete the window does not bound it, and an implementation MUST show whoever made the removal that it is not. Any other record is completed in the same way.
 
 Both limits stretch by twice the largest error of any signer's or host's clock.
 
@@ -127,6 +127,7 @@ group-held = (
   records: [* bstr],                ; each a group-record
   signer-records: [* bstr],         ; each a group-signer-record
   ? certificate: bstr,              ; the sender's device certificate (invitations.md)
+  ? grant: bstr,                    ; bstr .cbor grant-credential: by which the sender may see the records of a group it is not in (grants.md)
 )
 
 group-state = {
@@ -144,9 +145,9 @@ The device that asks sends no records at first, and goes on until neither side h
 
 A device that takes something new exchanges at once with every device it is connected to. A removal therefore reaches every device that is connected to it through others.
 
-**Who is shown what.** Passing on records and what signers sign takes no current statement, for a device gets one this way. It is the one exception to the rule under Statements that nothing is sent without. A device MUST show the records only to a device that is, or whose certificate names, a member, an admin or a freshness signer of the group by the records it holds, after it has taken those in the message. To any other it answers with nothing held, and MAY show its own certificate. Someone newly admitted then sends the records that admit them. A device that does not keep the group refuses with `unknown_group`.
+**Who is shown what.** Passing on records and what signers sign takes no current statement, for a device gets one this way. It is the one exception to the rule under Statements that nothing is sent without. A device MUST show the records only to a device that is, or whose certificate names, a member, an admin or a freshness signer of the group by the records it holds, after it has taken those in the message, or whose `grant` lets it see them ([`grants.md`](grants.md)). To any other it answers with nothing held, and MAY show its own certificate and grant. Someone newly admitted then sends the records that admit them. A device that does not keep the group refuses with `unknown_group`.
 
-**Signers.** A signer that learns of a removal acknowledges it, and one that learns of a change of the signers stops for it, before it answers. `group-state` asks a signer to sign the statement it carries. The answer is the same statement with that signer's signature, or a refusal with `not_signed`. Whoever gathers signatures MUST check each before it counts it.
+**Signers.** A signer that learns of a removal acknowledges it, and one that learns of a change of the signers stops for it, before it answers. It signs a statement only for a device that the group itself names, and not for one that a grant lets see the records. `group-state` asks a signer to sign the statement it carries. The answer is the same statement with that signer's signature, or a refusal with `not_signed`. Whoever gathers signatures MUST check each before it counts it.
 
 ## What a removal ends
 
@@ -155,6 +156,7 @@ A removed member's device certificates ([`invitations.md`](invitations.md)) no l
 What rested on the membership ends with it, by the same records and with nothing further to send:
 
 - A capability-token ([`tokens.md`](tokens.md)) that is honoured on the strength of the group holds only while its bearer, and everyone who passed it on, are members. Who issued the first token of the chain is the receiver's own rule to judge.
+- What a grant of another group gave the members of this one ends for the removed member, with all they passed on ([`grants.md`](grants.md)).
 - A peer grant that names the group holds only while its issuer is a member or an admin, and while its bearer has not been removed. An invitee whom no admin has answered was never removed, so the grant lets them connect and ask to join.
 
-Neither kind of token says when it was issued, so one that has not expired holds again if whoever was removed is admitted again, or if the removal is voided. A revocation-entry ends a token for good.
+None of them says when it was issued, so one that has not expired holds again if whoever was removed is admitted again, or if the removal is voided. A revocation-entry ends a token for good.

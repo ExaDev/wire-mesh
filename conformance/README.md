@@ -128,6 +128,16 @@ The outcomes are written by hand from the rules, never produced by an implementa
 
 The outcomes are written by hand from the rules, never produced by an implementation.
 
+## grants.v1.json
+
+`grants.v1.json` pins what one group grants another, how members pass it on and when a host goes by it (`conformance/spec/grants.md`). Its top-level `vectors` are the records and statements of two groups, their grants and the tokens that pass them on, signed with fixed keys by a program that shares no code with an implementation. The `grants` section holds:
+
+- `founding`: the names of the vectors that found the groups the host keeps.
+- `claims`: for each record, statement and grant, its payload written out and the SHA-256 of the payload. A grant is its own payload.
+- `cases`: the names of the records and statements a host is `offered` after the founding ones, in order, with its clock at `now`. Then come the `credential` it is shown, the `member` who shows it, what is `wanted`, what the host's owner `honours` and on whose word, and the `outcome`: until when it holds, or the reason it is refused.
+
+The outcomes are written by hand from the rules, never produced by an implementation.
+
 The Rust binary checks every file: the round trip of each, `adverts.v1.json`'s extra fields, and `secure-channel.v1.json`'s `secure_channel` section, which it recomputes from the fixed inputs and runs step by step against `wire_mesh_core::domain::secure_channel` (the intermediate keys, every sealed ciphertext, every verdict and every open step with its expected class), failing on any field of the section it does not read.
 
 ## Changing the specification or the vectors

@@ -39,7 +39,7 @@ group-admin-claims = {
   admin-threshold: uint,            ; M
   member-threshold: uint,           ; K
   freshness-signers: [* device-id],
-  grants: [* bstr .size 32],        ; the SHA-256 of each grant in force in the group's name
+  grants: [* bstr .size 32],        ; the SHA-256 of each group-grant in force (grants.md)
   removed: [* removed-admin],
   ? forced-start: [* group-record-hash], ; when it replaces freshness signers who cannot be reached (freshness.md)
 }
@@ -58,11 +58,11 @@ Each record states in full what holds from then on. A receiver MUST refuse one t
 5. `number` is one more than that of the record it follows.
 6. `removed` names exactly the admins of that record who are not admins any more. The key of a removed admin is never an admin again.
 
-A grant is withdrawn by a record that leaves it out.
+[`grants.md`](grants.md) says what a grant is. It is withdrawn by a record that leaves it out.
 
 **Conflict.** Two records that follow the same one, each with its M signatures, end the group. A host MUST keep following the last record that has no such rival, name the admins who signed both, and take no new member. No record says when a host learned of the conflict, so the host keeps the members it had at that moment, across restarts too, and drops whoever the records it follows no longer make one. The group has to be founded again.
 
-An admin MUST NOT sign two different records with one `number`, and MUST store which one they sign before the signature leaves their device. An admin signs only a record whose `last-entry` values and `forced-start` entries they hold.
+An admin MUST NOT sign two different records with one `number`, and MUST store which one they sign before the signature leaves their device. An admin signs only a record whose `last-entry` values and `forced-start` entries they hold, and whose new grants they have read.
 
 ## Admins' logs
 

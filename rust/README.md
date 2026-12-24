@@ -78,7 +78,7 @@ The root `justfile` already dispatches the workspace checks (`just build`, `just
 
 ## Checking across machines
 
-`cross-host` runs identity, tokens and delegation, revocation, gossip, data sync, the hub mailbox, the relay, the secure channel, bulk transfer, streams, the kernel transport, threshold signing, group records and their removals between separate processes, each with the cases it must refuse. CI runs it on one machine, which cannot show what a network does. To run it across machines, start a hub and two nodes, each on an address the others can reach, then the check:
+`cross-host` runs identity, tokens and delegation, revocation, gossip, data sync, the hub mailbox, the relay, the secure channel, bulk transfer, streams, the kernel transport, threshold signing, group records and their removals, and what one group grants another, between separate processes, each with the cases it must refuse. CI runs it on one machine, which cannot show what a network does. To run it across machines, start a hub and two nodes, each on an address the others can reach, then the check:
 
 ```
 cross-host hub 192.0.2.1:7000
@@ -182,6 +182,8 @@ Members are not to be served on the records alone, which cannot say that a remov
 - `Signer` signs for one of the group's freshness signers. `propose` makes a statement of the records held, `sign` signs it on each signer's device, and `SignerRecord::merge` gathers the signatures. `acknowledge` promises never to leave a record out.
 - `Freshness` keeps what signers signed. `accept` takes it from anyone. `completion` says whether a removal is complete, and `incomplete_removals` lists those that are not, for whoever made them to see.
 - `Gate` is what to ask before taking work from a member and before sending one work, data or a key. It refuses without a current statement, and refuses someone removed, or whose device certificate has ended. `delegation` reads a token that members passed on, and `verify_group_grant` a peer grant from an invitation into the group.
+- `GroupGrant` is what the group grants to another group or to one member: the capability, the scope that is its ceiling, how often it may be passed on and when it ends ([`grants.md`](../conformance/spec/grants.md)). Add its hash to the `grants` of the terms you propose, and have enough admins sign with `Admin::sign_granting`, each shown the grant. Leaving the hash out of a later record withdraws it. A member passes it on with `Credential::pass_on`.
+- `Federation` keeps the groups that a host deals with. `check` says whether a `Credential` lets a member do what they ask, by the owner's `Rules`, which allow nothing until told to.
 - A record that changes the signers waits until enough of the old ones have called `stop`. `Freshness::office` shows who is in office, what a change waits for, and whether the last one was forced and so does not hold the window.
 
 `Exchange` passes all of this between devices. `keep_up` exchanges with a connected peer at once and whenever something new is held, so run it for every connection, and `ExchangeHandler` answers. A device that is a signer gives the exchange its `Signer`, which then acknowledges removals and stops for a change as it hears of them, and `state` has the other signers sign a new statement. Call it well before the last one ends.
