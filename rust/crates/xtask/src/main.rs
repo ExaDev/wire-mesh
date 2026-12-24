@@ -6,6 +6,7 @@
 //! - `check-references`: rejects a mention of a repository path that does not exist
 //! - `emit-c-header`: generates `rust/target/bindings/wire_mesh.h` via `cbindgen`
 
+mod native;
 mod pure_rust;
 #[cfg(test)]
 mod testutil;
@@ -399,14 +400,14 @@ fn emit_c_header(root: &Path) -> Result<PathBuf, String> {
     Ok(c_header)
 }
 
-fn emit_all_sdks(root: &Path) -> Result<PathBuf, String> {
+fn emit_all_sdks(root: &Path, libraries: &native::Libraries) -> Result<PathBuf, String> {
     let c_header = emit_c_header(root)?;
     let header_text = fs::read_to_string(&c_header).map_err(|e| e.to_string())?;
     let bindings_dir = root.join("rust/target/bindings");
 
     // 1. C SDK already written to target/bindings/c/wire_mesh.h
 
-    // 2. Python / PyPI SDK (ctypes binding against libwire_mesh_bindings.so)
+    // 2. Python / PyPI SDK (ctypes binding against the shared library)
     let py_dir = bindings_dir.join("python");
     fs::create_dir_all(&py_dir).map_err(|e| e.to_string())?;
     fs::write(
@@ -414,12 +415,13 @@ fn emit_all_sdks(root: &Path) -> Result<PathBuf, String> {
         "[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[project]\nname = \"exadev-wire-mesh\"\nversion = \"0.1.0\"\ndescription = \"CI-emitted Python ctypes wrapper for ExaDev/wire-mesh\"\nrequires-python = \">=3.10\"\n",
     )
     .map_err(|e| e.to_string())?;
+    // A Python string literal, which JSON's escapes are valid in.
+    let shared_literal = serde_json::to_string(&libraries.shared).map_err(|e| e.to_string())?;
     fs::write(
         py_dir.join("wire_mesh.py"),
         r#""""CI-emitted Python bindings for ExaDev/wire-mesh (do not commit)."""
 import ctypes
 import os
-from pathlib import Path
 
 
 class WireMeshFrameHeader(ctypes.Structure):
@@ -431,32 +433,24 @@ class WireMeshFrameHeader(ctypes.Structure):
 
 
 def _load_lib():
-    override = os.environ.get("WIRE_MESH_LIB")
-    candidates = [Path(override)] if override else [
-        Path(__file__).resolve().parents[2] / "debug" / "libwire_mesh_bindings.so",
-        Path(__file__).resolve().parents[2] / "release" / "libwire_mesh_bindings.so",
+    lib = ctypes.CDLL(os.environ.get("WIRE_MESH_LIB", @SHARED_LIBRARY@))
+    lib.wire_mesh_abi_version.restype = ctypes.c_uint32
+    lib.wire_mesh_gf256_mul.argtypes = [ctypes.c_uint8, ctypes.c_uint8]
+    lib.wire_mesh_gf256_mul.restype = ctypes.c_uint8
+    lib.wire_mesh_encode_frame_header.argtypes = [
+        ctypes.c_uint8,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
     ]
-    for cand in candidates:
-        if cand.exists():
-            lib = ctypes.CDLL(str(cand))
-            lib.wire_mesh_abi_version.restype = ctypes.c_uint32
-            lib.wire_mesh_gf256_mul.argtypes = [ctypes.c_uint8, ctypes.c_uint8]
-            lib.wire_mesh_gf256_mul.restype = ctypes.c_uint8
-            lib.wire_mesh_encode_frame_header.argtypes = [
-                ctypes.c_uint8,
-                ctypes.c_uint32,
-                ctypes.POINTER(ctypes.c_uint8),
-                ctypes.c_size_t,
-            ]
-            lib.wire_mesh_encode_frame_header.restype = ctypes.c_int32
-            lib.wire_mesh_decode_frame_header.argtypes = [
-                ctypes.POINTER(ctypes.c_uint8),
-                ctypes.c_size_t,
-                ctypes.POINTER(WireMeshFrameHeader),
-            ]
-            lib.wire_mesh_decode_frame_header.restype = ctypes.c_int32
-            return lib
-    raise FileNotFoundError("libwire_mesh_bindings.so not found")
+    lib.wire_mesh_encode_frame_header.restype = ctypes.c_int32
+    lib.wire_mesh_decode_frame_header.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
+        ctypes.POINTER(WireMeshFrameHeader),
+    ]
+    lib.wire_mesh_decode_frame_header.restype = ctypes.c_int32
+    return lib
 
 
 _LIB = _load_lib()
@@ -485,11 +479,12 @@ def decode_frame_header(raw: bytes) -> tuple[int, int, int]:
     if rc != 0:
         raise ValueError(f"wire_mesh_decode_frame_header failed: {rc}")
     return (int(hdr.version), int(hdr.opcode), int(hdr.body_len))
-"#,
+"#
+        .replace("@SHARED_LIBRARY@", &shared_literal),
     )
     .map_err(|e| e.to_string())?;
 
-    // 3. Go cgo SDK (linking static libwire_mesh_bindings.a + wire_mesh.h)
+    // 3. Go cgo SDK (linking the static library)
     let go_dir = bindings_dir.join("go");
     fs::create_dir_all(&go_dir).map_err(|e| e.to_string())?;
     fs::write(
@@ -504,7 +499,7 @@ package wiremesh
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/../c
-#cgo LDFLAGS: ${SRCDIR}/../../debug/libwire_mesh_bindings.a -lpthread -ldl -lm
+#cgo LDFLAGS: @LINK_ARGUMENTS@
 #include "wire_mesh.h"
 */
 import "C"
@@ -550,7 +545,8 @@ func DecodeFrameHeader(raw []byte) (uint8, uint8, uint32, error) {
 	}
 	return uint8(hdr.version), uint8(hdr.opcode), uint32(hdr.body_len), nil
 }
-"#,
+"#
+        .replace("@LINK_ARGUMENTS@", &libraries.cgo_arguments()?),
     )
     .map_err(|e| e.to_string())?;
 
@@ -727,20 +723,13 @@ fn run_checked(cmd: &mut std::process::Command, label: &str) -> Result<(), Strin
 }
 
 fn verify_sdks(root: &Path) -> Result<(), String> {
-    let vec_path = root.join("conformance/kernel-vectors.json");
-    if !vec_path.exists() {
-        emit_vectors(root)?;
-    }
-    let bindings_dir = emit_all_sdks(root)?;
-    let rust_target_debug = root.join("rust/target/debug");
-    let static_lib = rust_target_debug.join("libwire_mesh_bindings.a");
-    let shared_lib = rust_target_debug.join("libwire_mesh_bindings.so");
-    if !static_lib.exists() || !shared_lib.exists() {
-        return Err(format!(
-            "missing compiled bindings libs in {}; run `cargo build -p wire-mesh-bindings` first",
-            rust_target_debug.display()
-        ));
-    }
+    let vec_path = kernel_vectors_file(root);
+    let vectors: KernelGoldenVectors =
+        serde_json::from_slice(&fs::read(&vec_path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let frames = vectors.frames.len();
+    let libraries = native::build(root)?;
+    let bindings_dir = emit_all_sdks(root, &libraries)?;
 
     // 1. C SDK round-trip with gcc
     let c_dir = bindings_dir.join("c");
@@ -764,13 +753,14 @@ int main(void) {
 "#,
     )
     .map_err(|e| e.to_string())?;
-    let c_bin = c_dir.join("verify_c");
+    let c_bin = c_dir.join(format!("verify_c{}", std::env::consts::EXE_SUFFIX));
     run_checked(
         std::process::Command::new("gcc")
             .current_dir(&c_dir)
             .args(["verify.c", "-I", "."])
-            .arg(&static_lib)
-            .args(["-lpthread", "-ldl", "-lm", "-o"])
+            .arg(&libraries.archive)
+            .args(&libraries.link_flags)
+            .arg("-o")
             .arg(&c_bin),
         "C SDK gcc compile",
     )?;
@@ -782,13 +772,13 @@ int main(void) {
     // 2. Python / PyPI SDK verification against conformance/kernel-vectors.json
     let py_dir = bindings_dir.join("python");
     let py_script = format!(
-        "import json\nimport wire_mesh as wm\nassert wm.abi_version() == 1\nassert wm.gf256_mul(2, 0x80) == 0x1d\nvecs = json.load(open({vec:?}))\nassert len(vecs['frames']) == 11\nfor f in vecs['frames']:\n    raw = bytes.fromhex(f['frame_hex'])\n    assert wm.encode_frame_header(f['opcode'], len(raw) - 6) == raw[:6]\n    assert wm.decode_frame_header(raw) == (1, f['opcode'], len(raw) - 6)\nprint('python_sdk_verified=11_frames_ok')\n",
+        "import json\nimport wire_mesh as wm\nassert wm.abi_version() == 1\nassert wm.gf256_mul(2, 0x80) == 0x1d\nvecs = json.load(open({vec:?}))\nassert len(vecs['frames']) == {frames}\nfor f in vecs['frames']:\n    raw = bytes.fromhex(f['frame_hex'])\n    assert wm.encode_frame_header(f['opcode'], len(raw) - 6) == raw[:6]\n    assert wm.decode_frame_header(raw) == (1, f['opcode'], len(raw) - 6)\nprint('python_sdk_verified={frames}_frames_ok')\n",
         vec = vec_path
     );
     run_checked(
         std::process::Command::new("python3")
             .current_dir(&py_dir)
-            .env("WIRE_MESH_LIB", &shared_lib)
+            .env("WIRE_MESH_LIB", &libraries.shared)
             .arg("-c")
             .arg(py_script),
         "Python SDK ctypes verify",
@@ -842,6 +832,9 @@ func TestWireMeshVectors(t *testing.T) {{
 			t.Fatalf("encode mismatch for opcode %d", f.Opcode)
 		}}
 	}}
+	if len(v.Frames) != {frames} {{
+		t.Fatalf("read %d frames", len(v.Frames))
+	}}
 }}
 "#,
             vec = vec_path.display().to_string()
@@ -889,8 +882,8 @@ public class VerifyJavaSdk {{
             if (dec[1] != op || dec[2] != raw.length - 6) throw new AssertionError("dec mismatch");
             count++;
         }}
-        if (count != 11) throw new AssertionError("expected 11 vectors, got " + count);
-        System.out.println("java_sdk_verified=11_frames_ok");
+        if (count != {frames}) throw new AssertionError("expected {frames} vectors, got " + count);
+        System.out.println("java_sdk_verified={frames}_frames_ok");
     }}
 }}
 "#,
@@ -922,7 +915,7 @@ import {{ PROTOCOL_VERSION, encodeFrameHeader, decodeFrameHeader, gf256Mul }} fr
 assert.equal(PROTOCOL_VERSION, 1);
 assert.equal(gf256Mul(2, 0x80), 0x1d);
 const vecs = JSON.parse(fs.readFileSync({vec:?}, "utf8"));
-assert.equal(vecs.frames.length, 11);
+assert.equal(vecs.frames.length, {frames});
 for (const f of vecs.frames) {{
   const raw = Uint8Array.from(Buffer.from(f.frame_hex, "hex"));
   const dec = decodeFrameHeader(raw);
@@ -931,7 +924,7 @@ for (const f of vecs.frames) {{
   const enc = encodeFrameHeader(f.opcode, raw.length - 6);
   assert.deepEqual(enc, raw.subarray(0, 6));
 }}
-console.log("npm_sdk_verified=11_frames_ok");
+console.log("npm_sdk_verified={frames}_frames_ok");
 "#,
             vec = vec_path.display().to_string()
         ),
@@ -1026,10 +1019,16 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::EmitAllSdks => match emit_all_sdks(&root) {
-            Ok(dir) => {
-                println!("Emitted all 6 consumer SDKs under {}", dir.display());
-                ExitCode::SUCCESS
+        Command::EmitAllSdks => {
+            match native::build(&root).and_then(|libraries| emit_all_sdks(&root, &libraries)) {
+                Ok(dir) => {
+                    println!("Emitted all 6 consumer SDKs under {}", dir.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("emit-all-sdks failed: {e}");
+                    ExitCode::FAILURE
+                }
             }
         }
         Command::VerifySdks => match verify_sdks(&root) {
