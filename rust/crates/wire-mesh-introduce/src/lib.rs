@@ -15,6 +15,6 @@ mod rules;
 pub use passed::{
     mint_introduction, Passed, PassedError, MAX_PASSED_BYTES, PEER_INTRODUCE_CAPABILITY,
 };
-pub use records::{Records, Refusal};
+pub use records::{Records, Refusal, MAX_DEVICES_PER_MEMBER, MAX_HELD, MAX_VOUCHES_PER_VOUCHER};
 pub use rules::{GroupIntroducer, Introducer, Marked, Peer, Rules};
 pub use wire_mesh_group::Group;
