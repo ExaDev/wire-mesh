@@ -2748,6 +2748,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wire-mesh-group"
+version = "0.1.0"
+dependencies = [
+ "sha2 0.11.3",
+ "tokio",
+ "wire-mesh-core",
+ "wire-mesh-invite",
+ "wire-mesh-relay",
+ "wire-mesh-wire",
+]
+
+[[package]]
 name = "wire-mesh-http"
 version = "0.1.0"
 dependencies = [

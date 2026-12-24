@@ -1,0 +1,238 @@
+//! A group kept in storage.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use tokio::sync::{Mutex, MutexGuard};
+use wire_mesh_core::domain::{device_id_from_hex, device_id_to_hex};
+use wire_mesh_core::ports::{CoreError, Identity, KeyValueStorage};
+use wire_mesh_wire::identity::DeviceId;
+
+use crate::group::{Accepted, Group, Refusal};
+use crate::record::{Claims, GroupId, Record, RecordError, RecordHash};
+
+/// Why a kept group could not do as asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    /// The bytes are not a record.
+    Record(RecordError),
+    /// The record is not one to take.
+    Refused(Refusal),
+    /// Storage failed.
+    Core(CoreError),
+    /// What storage holds is not a group that was kept there.
+    Corrupt(String),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::Record(error) => write!(f, "{error}"),
+            StoreError::Refused(refusal) => write!(f, "{refusal}"),
+            StoreError::Core(error) => write!(f, "{error}"),
+            StoreError::Corrupt(why) => write!(f, "the stored group cannot be read: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<RecordError> for StoreError {
+    fn from(error: RecordError) -> Self {
+        StoreError::Record(error)
+    }
+}
+
+impl From<Refusal> for StoreError {
+    fn from(refusal: Refusal) -> Self {
+        StoreError::Refused(refusal)
+    }
+}
+
+impl From<CoreError> for StoreError {
+    fn from(error: CoreError) -> Self {
+        StoreError::Core(error)
+    }
+}
+
+/// One group's records, kept in storage. One store at a time may use a group's part of it.
+pub struct GroupStore {
+    storage: Arc<dyn KeyValueStorage>,
+    verifier: Arc<dyn Identity>,
+    id: GroupId,
+    group: Mutex<Group>,
+    /// Held while an admin of this device decides what to sign and until that is kept.
+    signing: Mutex<()>,
+}
+
+fn records_prefix(id: &GroupId) -> String {
+    format!("groups/{id}/record/")
+}
+
+fn kept_key(id: &GroupId) -> String {
+    format!("groups/{id}/kept-in-conflict")
+}
+
+fn signed_key(id: &GroupId, admin: &DeviceId, number: u64) -> String {
+    format!("groups/{id}/signed/{}/{number}", device_id_to_hex(admin))
+}
+
+impl GroupStore {
+    /// Starts keeping the group `id`, which `founding` founds. `verifier` lends its signature check and nothing of its own.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`], as when `founding` is another group's.
+    pub async fn found(
+        storage: Arc<dyn KeyValueStorage>,
+        verifier: Arc<dyn Identity>,
+        id: GroupId,
+        founding: Record,
+    ) -> Result<Self, StoreError> {
+        if let Some(store) = Self::open(Arc::clone(&storage), Arc::clone(&verifier), id).await? {
+            return Ok(store);
+        }
+        let group = Group::found(&*verifier, id, founding).await?;
+        let store = Self::new(storage, verifier, group);
+        let founding = store.group().await.records()[0].clone();
+        store.keep(&founding).await?;
+        Ok(store)
+    }
+
+    /// The group `id` as it was kept, or `None` when it never was.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`], as when a stored record is damaged.
+    pub async fn open(
+        storage: Arc<dyn KeyValueStorage>,
+        verifier: Arc<dyn Identity>,
+        id: GroupId,
+    ) -> Result<Option<Self>, StoreError> {
+        let corrupt = |why: String| StoreError::Corrupt(why);
+        let mut chain = Vec::new();
+        let mut entries = Vec::new();
+        for key in storage.keys(&records_prefix(&id)).await? {
+            let Some(bytes) = storage.get(&key).await? else {
+                return Err(corrupt(format!("{key} is gone")));
+            };
+            let record =
+                Record::decode(&bytes).map_err(|error| corrupt(format!("{key}: {error}")))?;
+            match record.claims() {
+                Claims::Admin(claims) => chain.push((claims.number(), record)),
+                Claims::Entry(claims) => entries.push((claims.number, record)),
+            }
+        }
+        chain.sort_by_key(|(number, _)| *number);
+        entries.sort_by_key(|(number, _)| *number);
+        let mut records = chain.into_iter().chain(entries).map(|(_, record)| record);
+        let Some(founding) = records.next() else {
+            return Ok(None);
+        };
+        let damaged = |refusal: Refusal| corrupt(refusal.to_string());
+        let mut group = Group::found(&*verifier, id, founding)
+            .await
+            .map_err(damaged)?;
+        for record in records {
+            group.insert(&*verifier, record).await.map_err(damaged)?;
+        }
+        if group.conflict().is_some() {
+            let kept = storage
+                .get(&kept_key(&id))
+                .await?
+                .and_then(|text| {
+                    std::str::from_utf8(&text)
+                        .ok()?
+                        .lines()
+                        .map(device_id_from_hex)
+                        .collect::<Option<BTreeSet<_>>>()
+                })
+                .ok_or_else(|| corrupt("it has a conflict and no list of members".to_owned()))?;
+            group.restore_kept(kept);
+        }
+        Ok(Some(Self::new(storage, verifier, group)))
+    }
+
+    fn new(storage: Arc<dyn KeyValueStorage>, verifier: Arc<dyn Identity>, group: Group) -> Self {
+        GroupStore {
+            storage,
+            verifier,
+            id: group.id(),
+            group: Mutex::new(group),
+            signing: Mutex::new(()),
+        }
+    }
+
+    async fn keep(&self, record: &Record) -> Result<(), CoreError> {
+        let key = format!("{}{}", records_prefix(&self.id), record.hash());
+        self.storage.set(&key, record.encode()).await
+    }
+
+    /// The group as it stands.
+    pub async fn group(&self) -> Group {
+        self.group.lock().await.clone()
+    }
+
+    /// Takes an encoded record if it proves itself, whoever passed it on, and has stored it when it returns.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`], which leaves the group as it was.
+    pub async fn accept(&self, encoded: &[u8]) -> Result<Accepted, StoreError> {
+        let record = Record::decode(encoded)?;
+        let hash = record.hash();
+        let mut held = self.group.lock().await;
+        let mut group = held.clone();
+        let accepted = group.accept(&*self.verifier, record).await?;
+        if accepted == Accepted::Known {
+            return Ok(accepted);
+        }
+        // Before the record, because a stored conflict with no list of members could not be opened.
+        if let Some(kept) = group.kept() {
+            let list: Vec<String> = kept.iter().map(device_id_to_hex).collect();
+            self.storage
+                .set(&kept_key(&self.id), list.join("\n").into_bytes())
+                .await?;
+        }
+        let Some(record) = group.record(&hash) else {
+            unreachable!("it was just taken");
+        };
+        self.keep(record).await?;
+        *held = group;
+        Ok(accepted)
+    }
+
+    pub(crate) async fn sign_one_at_a_time(&self) -> MutexGuard<'_, ()> {
+        self.signing.lock().await
+    }
+
+    /// The record of the admin chain that `admin` signed at `number` on this device.
+    pub(crate) async fn signed(
+        &self,
+        admin: &DeviceId,
+        number: u64,
+    ) -> Result<Option<RecordHash>, StoreError> {
+        let key = signed_key(&self.id, admin, number);
+        self.storage
+            .get(&key)
+            .await?
+            .map(|bytes| {
+                bytes
+                    .try_into()
+                    .map(RecordHash)
+                    .map_err(|_| StoreError::Corrupt(format!("{key} is not a hash")))
+            })
+            .transpose()
+    }
+
+    pub(crate) async fn remember_signing(
+        &self,
+        admin: &DeviceId,
+        number: u64,
+        hash: &RecordHash,
+    ) -> Result<(), CoreError> {
+        self.storage
+            .set(&signed_key(&self.id, admin, number), hash.0.to_vec())
+            .await
+    }
+}
