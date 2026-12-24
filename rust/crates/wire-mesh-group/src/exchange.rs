@@ -343,10 +343,9 @@ impl Exchange {
             }
         }
         if let Some(signer) = &self.signer {
-            match signer.attend().await {
-                Err(SignerError::Store(error)) => return Err(error),
-                // It lacks a record it has to start from, which the next peer may have.
-                Ok(()) | Err(_) => {}
+            // Any other error says that it lacks a record it has to start from, which the next peer may have.
+            if let Err(SignerError::Store(error)) = signer.attend().await {
+                return Err(error);
             }
         }
         Ok(gained)
