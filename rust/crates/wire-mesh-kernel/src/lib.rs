@@ -19,7 +19,8 @@ pub mod state;
 mod tests {
     use super::cose::{
         CapabilityToken, CapabilityVerifier, CborBstr, CoseAlg, CoseError, CoseProtectedHeader,
-        CoseSign1, HandleRecord, PeerAdvert, RevocationEntry, VerificationParams,
+        CoseSign1, HandleRecord, NodeId, PeerAdvert, RevocationEntry, TargetKind,
+        VerificationParams,
     };
     use super::erasure::{encode_scalar, encode_table, gf_mul_scalar, gf_mul_table, reconstruct};
     use super::frame::{
@@ -134,11 +135,11 @@ mod tests {
         let (leaf_id, _) = test_key(3);
 
         let mut trusted = BTreeMap::new();
-        trusted.insert(root_id, root_sk.verifying_key());
-        trusted.insert(mid_id, mid_sk.verifying_key());
+        trusted.insert(root_id, root_sk.verifying_key().into());
+        trusted.insert(mid_id, mid_sk.verifying_key().into());
 
-        let mut ext = BTreeMap::new();
-        ext.insert(
+        let mut extra = BTreeMap::new();
+        extra.insert(
             String::from("fabric/tier"),
             CborBstr::from(b"tier-a".to_vec()),
         );
@@ -156,12 +157,14 @@ mod tests {
             audience: String::from("fabric/l3-tunnel"),
             residency_allow: vec![String::from("eu-west"), String::from("uk-lon")],
             parent_token_digest: None,
+            charging_chain: vec![NodeId(root_id)],
+            memoize_scope: None,
             nonce: [10u8; 16],
-            ext: ext.clone(),
+            extra: extra.clone(),
         };
         let root_cbor = minicbor::to_vec(&root_tok).unwrap();
         assert_eq!(root_cbor[0] >> 5, 5);
-        let root_env = CoseSign1::sign_ed25519(&root_sk, root_id, None, root_cbor, b"wm").unwrap();
+        let root_env = CoseSign1::sign(&root_sk, root_id, None, root_cbor, b"wm").unwrap();
         let root_env_bytes = minicbor::to_vec(&root_env).unwrap();
         assert_eq!(root_env_bytes[0], 0x84);
 
@@ -178,10 +181,12 @@ mod tests {
             audience: String::from("fabric/l3-tunnel"),
             residency_allow: vec![String::from("uk-lon")],
             parent_token_digest: Some(root_tok.canonical_digest().unwrap()),
+            charging_chain: vec![NodeId(root_id)],
+            memoize_scope: None,
             nonce: [11u8; 16],
-            ext,
+            extra,
         };
-        let child_env = CoseSign1::sign_ed25519(
+        let child_env = CoseSign1::sign(
             &mid_sk,
             mid_id,
             None,
@@ -244,7 +249,7 @@ mod tests {
         let mut esc = child_tok.clone();
         esc.capabilities.push(String::from("admin.root"));
         esc.nonce = [12u8; 16];
-        let esc_env = CoseSign1::sign_ed25519(
+        let esc_env = CoseSign1::sign(
             &mid_sk,
             mid_id,
             None,
@@ -276,19 +281,19 @@ mod tests {
             reason: String::from("test"),
         };
         let adv = PeerAdvert {
-            peer_id: root_id,
+            host_id: root_id,
             epoch: 2,
-            addrs: vec![String::from("127.0.0.1:4433")],
-            residency_regions: vec![String::from("uk-lon")],
+            underlays: vec![String::from("127.0.0.1:4433")],
+            wg_vip: [0; 16],
+            capabilities_digest: [0; 32],
             published_at_ms: 500,
             ttl_ms: 10_000,
-            ext: BTreeMap::new(),
         };
         let handle = HandleRecord {
             handle_id: [7u8; 16],
-            domain_id: String::from("fabric/lease-fs"),
-            root_hash: [8u8; 32],
-            owner_peer_id: root_id,
+            target_kind: TargetKind::Volume,
+            cas_root: [8u8; 32],
+            owner_host_id: root_id,
             epoch: 2,
             expires_at_ms: 20_000,
         };
@@ -314,13 +319,13 @@ mod tests {
             let mut peer_id = [0u8; 32];
             peer_id[0..4].copy_from_slice(&i.to_le_bytes());
             let advert = PeerAdvert {
-                peer_id,
+                host_id: peer_id,
                 epoch: 1,
-                addrs: vec![String::from("[fd00::1]:9000")],
-                residency_regions: vec![String::from("eu-west")],
+                underlays: vec![String::from("[fd00::1]:9000")],
+                wg_vip: [0; 16],
+                capabilities_digest: [0; 32],
                 published_at_ms: (i as u64) * 10,
                 ttl_ms: 100_000,
-                ext: BTreeMap::new(),
             };
             assert!(dir.upsert(advert, (i as u64) * 10));
         }
@@ -332,13 +337,13 @@ mod tests {
 
         // Stale advert rejection (lower epoch or timestamp).
         let stale = PeerAdvert {
-            peer_id: last,
+            host_id: last,
             epoch: 1,
-            addrs: vec![],
-            residency_regions: vec![],
+            underlays: vec![],
+            wg_vip: [0; 16],
+            capabilities_digest: [0; 32],
             published_at_ms: 70_000,
             ttl_ms: 100_000,
-            ext: BTreeMap::new(),
         };
         assert!(!dir.upsert(stale, 75_000));
     }

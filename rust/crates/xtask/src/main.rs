@@ -13,7 +13,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use wire_mesh_kernel::cose::{
-    CapabilityToken, CborBstr, CoseSign1, HandleRecord, PeerAdvert, RevocationEntry,
+    CapabilityToken, CborBstr, CoseSign1, EnvelopeSigner, HandleRecord, NodeId, PeerAdvert,
+    RevocationEntry, TargetKind,
 };
 use wire_mesh_kernel::erasure::encode_table;
 use wire_mesh_kernel::frame::{CipherSuite, FramePayload, GossipSubFrame, RelaySubFrame};
@@ -54,10 +55,15 @@ pub struct KernelGoldenVectors {
     pub frames: Vec<FrameVectorEntry>,
     pub capability_cose1_cbor_hex: String,
     pub issuer_verifying_key_hex: String,
+    /// The same token signed with ES256.
+    pub capability_es256_cose1_cbor_hex: String,
+    /// The ES256 key as an uncompressed SEC1 point.
+    pub es256_verifying_key_hex: String,
     pub peer_advert_cbor_hex: String,
     pub revocation_cbor_hex: String,
     pub handle_record_cbor_hex: String,
-    pub stream_resume_mac_hex: String,
+    /// The session key of the stream the `STREAM_RESUME` frame resumes.
+    pub stream_resume_key_hex: String,
     pub cauchy_4_2_shards_hex: Vec<String>,
 }
 
@@ -86,17 +92,25 @@ fn kernel_vectors_file(root: &Path) -> PathBuf {
     root.join("conformance/kernel-vectors.json")
 }
 
+/// `token` in an envelope its issuer signs with `key`.
+fn sign_capability(key: &impl EnvelopeSigner, token: &CapabilityToken) -> Result<Vec<u8>, String> {
+    let envelope = CoseSign1::sign(
+        key,
+        token.issuer_id,
+        Some("application/wire-mesh-cap+cbor"),
+        minicbor::to_vec(token).map_err(|e| e.to_string())?,
+        b"wm-v1",
+    )
+    .map_err(|e| e.to_string())?;
+    minicbor::to_vec(&envelope).map_err(|e| e.to_string())
+}
+
 /// The kernel's golden vectors as they are committed. Every input is fixed, so the text is the same on every run.
 fn kernel_vectors() -> Result<String, String> {
     let issuer_sk = SigningKey::from_bytes(&[0x11u8; 32]);
     let issuer_id = issuer_sk.verifying_key().to_bytes();
     let subject_id = [0x22u8; 32];
 
-    let mut ext = BTreeMap::new();
-    ext.insert(
-        String::from("fabric/domain"),
-        CborBstr::from(b"sched".to_vec()),
-    );
     let cap = CapabilityToken {
         token_id: [0x33u8; 16],
         issuer_id,
@@ -110,27 +124,26 @@ fn kernel_vectors() -> Result<String, String> {
         audience: String::from("fabric/l3-tunnel"),
         residency_allow: vec![String::from("uk-lon")],
         parent_token_digest: None,
+        charging_chain: vec![NodeId(issuer_id)],
+        memoize_scope: Some(String::from("sched")),
         nonce: [0x44u8; 16],
-        ext: ext.clone(),
+        extra: BTreeMap::from([(
+            String::from("fabric/domain"),
+            CborBstr::from(b"sched".to_vec()),
+        )]),
     };
-    let cap_env = CoseSign1::sign_ed25519(
-        &issuer_sk,
-        issuer_id,
-        Some("application/wire-mesh-cap+cbor"),
-        minicbor::to_vec(&cap).map_err(|e| e.to_string())?,
-        b"wm-v1",
-    )
-    .map_err(|e| e.to_string())?;
-    let cap_bytes = minicbor::to_vec(&cap_env).map_err(|e| e.to_string())?;
+    let es256_sk = p256::ecdsa::SigningKey::from_slice(&[0x12u8; 32]).map_err(|e| e.to_string())?;
+    let cap_bytes = sign_capability(&issuer_sk, &cap)?;
+    let es256_cap_bytes = sign_capability(&es256_sk, &cap)?;
 
     let advert = PeerAdvert {
-        peer_id: issuer_id,
+        host_id: issuer_id,
         epoch: 4,
-        addrs: vec![String::from("[fd00::1]:9443")],
-        residency_regions: vec![String::from("uk-lon")],
+        underlays: vec![String::from("[2001:db8::1]:9443")],
+        wg_vip: [0x66u8; 16],
+        capabilities_digest: [0x67u8; 32],
         published_at_ms: 2_000,
         ttl_ms: 30_000,
-        ext,
     };
     let revocation = RevocationEntry {
         token_id: [0xffu8; 16],
@@ -141,9 +154,9 @@ fn kernel_vectors() -> Result<String, String> {
     };
     let handle = HandleRecord {
         handle_id: [0x77u8; 16],
-        domain_id: String::from("fabric/lease-fs"),
-        root_hash: [0x88u8; 32],
-        owner_peer_id: issuer_id,
+        target_kind: TargetKind::Volume,
+        cas_root: [0x88u8; 32],
+        owner_host_id: issuer_id,
         epoch: 4,
         expires_at_ms: 90_000,
     };
@@ -232,10 +245,12 @@ fn kernel_vectors() -> Result<String, String> {
         frames,
         capability_cose1_cbor_hex: hex(&cap_bytes),
         issuer_verifying_key_hex: hex(issuer_sk.verifying_key().as_bytes()),
+        capability_es256_cose1_cbor_hex: hex(&es256_cap_bytes),
+        es256_verifying_key_hex: hex(es256_sk.verifying_key().to_sec1_point(false).as_bytes()),
         peer_advert_cbor_hex: hex(&minicbor::to_vec(&advert).map_err(|e| e.to_string())?),
         revocation_cbor_hex: hex(&minicbor::to_vec(&revocation).map_err(|e| e.to_string())?),
         handle_record_cbor_hex: hex(&minicbor::to_vec(&handle).map_err(|e| e.to_string())?),
-        stream_resume_mac_hex: hex(&resume_mac),
+        stream_resume_key_hex: hex(&session_key),
         cauchy_4_2_shards_hex: shards.iter().map(|s| hex(s)).collect(),
     };
 
@@ -1123,7 +1138,7 @@ mod tests {
         let vk = VerifyingKey::from_bytes(&vk_bytes).unwrap();
         let cap_env: CoseSign1 = minicbor::decode(&unhex(&vecs.capability_cose1_cbor_hex)).unwrap();
         let mut trusted = BTreeMap::new();
-        trusted.insert(vk_bytes, vk);
+        trusted.insert(vk_bytes, vk.into());
 
         let mut verifier = CapabilityVerifier::new();
         let verified = verifier

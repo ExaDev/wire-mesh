@@ -369,13 +369,13 @@ async fn a_peer_speaks_only_for_itself() {
     let (server, address) = serving().await;
     let other = [9; 32];
     let advert = PeerAdvert {
-        peer_id: other,
+        host_id: other,
         epoch: 1,
-        addrs: Vec::new(),
-        residency_regions: Vec::new(),
+        underlays: Vec::new(),
+        wg_vip: [0; 16],
+        capabilities_digest: [0; 32],
         published_at_ms: 0,
         ttl_ms: 1_000,
-        ext: Default::default(),
     };
     let frames = [
         FramePayload::Relay(RelaySubFrame::Offer {
