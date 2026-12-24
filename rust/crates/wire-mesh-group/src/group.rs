@@ -95,6 +95,77 @@ pub struct MembershipChange {
     pub joining: BTreeSet<DeviceId>,
 }
 
+/// The last records that a host or a freshness statement goes by, which stand for every record before them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Heads {
+    /// The last record of the admin chain, or each of the last ones when two conflict.
+    pub chain: BTreeSet<RecordHash>,
+    /// The last entry on every branch of every admin's log, and of a removed admin's the last that counts.
+    pub entries: BTreeSet<RecordHash>,
+}
+
+impl Heads {
+    /// Every record named.
+    pub(crate) fn all(&self) -> impl Iterator<Item = &RecordHash> {
+        self.chain.iter().chain(&self.entries)
+    }
+
+    pub(crate) fn extend(&mut self, other: &Heads) {
+        self.chain.extend(&other.chain);
+        self.entries.extend(&other.entries);
+    }
+
+    /// Those of `self` that `reach` does not cover.
+    pub(crate) fn beyond(&self, reach: &Reach<'_>) -> BTreeSet<RecordHash> {
+        self.all()
+            .filter(|hash| !reach.covers(hash))
+            .copied()
+            .collect()
+    }
+
+    /// Puts `newer`, which `reach` follows back, in place of what it covers. What it only voids stays: a conflict can take back the record that voided it.
+    pub(crate) fn advance(&mut self, newer: &Heads, reach: &Reach<'_>) {
+        self.chain.retain(|hash| !reach.holds(hash));
+        self.entries.retain(|hash| !reach.holds(hash));
+        self.extend(newer);
+    }
+}
+
+/// Everything that some [`Heads`] lead back to, in a group that holds it all.
+pub(crate) struct Reach<'a> {
+    group: &'a Group,
+    records: BTreeSet<RecordHash>,
+    /// Who the chain of the heads says is an admin no more.
+    former: &'a BTreeMap<DeviceId, Option<RecordHash>>,
+}
+
+impl Reach<'_> {
+    /// Whether the heads lead back to `hash`.
+    pub(crate) fn holds(&self, hash: &RecordHash) -> bool {
+        self.records.contains(hash)
+    }
+
+    /// Whether the heads lead back to `hash`, or the chain they name voids it.
+    pub(crate) fn covers(&self, hash: &RecordHash) -> bool {
+        self.holds(hash)
+            // What still counts of a removed admin's log is among the records already.
+            || self
+                .group
+                .entries
+                .get(hash)
+                .is_some_and(|entry| self.former.contains_key(&entry.claims.admin))
+    }
+}
+
+/// Why heads cannot be followed back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unreached {
+    /// These are not held.
+    Missing(BTreeSet<RecordHash>),
+    /// It names an entry as a record of the chain, or the other way round.
+    Misplaced,
+}
+
 /// A record of the admin chain with what holds after it.
 #[derive(Debug, Clone)]
 struct Link {
@@ -183,6 +254,11 @@ fn former_after(
     if !dropped.into_iter().eq(claims.removed.keys()) {
         return invalid("those it removes are not the admins it leaves out");
     }
+    if claims.forced_start.is_some()
+        && claims.terms.freshness_signers == parent.claims.terms.freshness_signers
+    {
+        return invalid("it forces a change of the freshness signers and changes none");
+    }
     let mut former = parent.former.clone();
     former.extend(claims.removed.iter().map(|(admin, last)| (*admin, *last)));
     if claims.terms.admins.keys().any(|id| former.contains_key(id)) {
@@ -214,9 +290,9 @@ impl Group {
         else {
             return Err(Refusal::Invalid("it does not found a group".to_owned()));
         };
-        if !claims.removed.is_empty() {
+        if !claims.removed.is_empty() || claims.forced_start.is_some() {
             return Err(Refusal::Invalid(
-                "it removes admins of no record".to_owned(),
+                "it removes admins or replaces signers of no record".to_owned(),
             ));
         }
         let record = agreed(verifier, founding, &claims.terms).await?;
@@ -493,6 +569,150 @@ impl Group {
         chain
     }
 
+    /// `last`, which is a held record of the admin chain, and every record before it.
+    fn line_to(&self, last: RecordHash) -> BTreeSet<RecordHash> {
+        let mut line = BTreeSet::new();
+        let mut at = Some(last);
+        while let Some(hash) = at {
+            line.insert(hash);
+            at = match self.chain[&hash].claims.place {
+                Place::Founding { .. } => None,
+                Place::Following { previous, .. } => Some(previous),
+            };
+        }
+        line
+    }
+
+    /// The records of the admin chain from the founding one to the one that holds.
+    pub(crate) fn line(&self) -> Vec<(RecordHash, &AdminClaims)> {
+        let mut line: Vec<_> = self
+            .line_to(self.head())
+            .into_iter()
+            .map(|hash| (hash, &self.chain[&hash].claims))
+            .collect();
+        line.sort_by_key(|(_, claims)| claims.number());
+        line
+    }
+
+    /// What the record `hash` of the admin chain says, if it is held.
+    pub(crate) fn admin_claims(&self, hash: &RecordHash) -> Option<&AdminClaims> {
+        self.chain.get(hash).map(|link| &link.claims)
+    }
+
+    /// Whether `later` is `earlier` or follows it. Both are held.
+    pub(crate) fn follows(&self, later: &RecordHash, earlier: &RecordHash) -> bool {
+        if self.chain.contains_key(later) {
+            self.line_to(*later).contains(earlier)
+        } else {
+            self.chain_to(*later).contains(earlier)
+        }
+    }
+
+    /// The last records held, for a freshness statement to name.
+    #[must_use]
+    pub fn heads(&self) -> Heads {
+        let former = &self.current().former;
+        let followed: BTreeSet<RecordHash> = self
+            .entries
+            .values()
+            .filter_map(|entry| entry.claims.previous)
+            .collect();
+        Heads {
+            chain: self
+                .chain
+                .keys()
+                .filter(|hash| !self.next.contains_key(hash))
+                .copied()
+                .collect(),
+            entries: self
+                .entries
+                .iter()
+                .filter(|(hash, entry)| {
+                    !followed.contains(hash) && !former.contains_key(&entry.claims.admin)
+                })
+                .map(|(hash, _)| *hash)
+                .chain(former.values().flatten().copied())
+                .collect(),
+        }
+    }
+
+    /// Follows `heads` back, by the chain they name and not the one held here, which may be longer.
+    pub(crate) fn reach(&self, heads: &Heads) -> Result<Reach<'_>, Unreached> {
+        if heads
+            .chain
+            .iter()
+            .any(|hash| self.entries.contains_key(hash))
+            || heads
+                .entries
+                .iter()
+                .any(|hash| self.chain.contains_key(hash))
+        {
+            return Err(Unreached::Misplaced);
+        }
+        let missing: BTreeSet<RecordHash> = heads
+            .all()
+            .filter(|hash| self.record(hash).is_none())
+            .copied()
+            .collect();
+        if !missing.is_empty() {
+            return Err(Unreached::Missing(missing));
+        }
+        let mut records: BTreeSet<RecordHash> = heads
+            .chain
+            .iter()
+            .flat_map(|hash| self.line_to(*hash))
+            .collect();
+        let mut at = &self.chain[&RecordHash(self.id.0)];
+        loop {
+            let mut following = self
+                .next
+                .get(&at.record.hash())
+                .into_iter()
+                .flatten()
+                .filter(|hash| records.contains(hash));
+            match (following.next(), following.next()) {
+                (Some(only), None) => at = &self.chain[only],
+                _ => break,
+            }
+        }
+        // The chain names these, so the heads need not.
+        let last: BTreeSet<RecordHash> = at.former.values().flatten().copied().collect();
+        let missing: BTreeSet<RecordHash> = last
+            .iter()
+            .filter(|hash| !self.entries.contains_key(hash))
+            .copied()
+            .collect();
+        if !missing.is_empty() {
+            return Err(Unreached::Missing(missing));
+        }
+        for hash in heads.entries.iter().chain(&last) {
+            records.extend(self.chain_to(*hash));
+        }
+        Ok(Reach {
+            group: self,
+            records,
+            former: &at.former,
+        })
+    }
+
+    /// The removals that count.
+    pub(crate) fn removals(&self) -> BTreeSet<RecordHash> {
+        self.counting(self.current())
+            .into_iter()
+            .filter(|(_, entry)| entry.action == Action::Remove)
+            .map(|(hash, _)| hash)
+            .collect()
+    }
+
+    /// Whether `hash` is an entry that is held and does not count.
+    pub(crate) fn is_void(&self, hash: &RecordHash) -> bool {
+        self.entries.contains_key(hash)
+            && !self
+                .counting(self.current())
+                .iter()
+                .any(|(counted, _)| counted == hash)
+    }
+
     /// The entries that count once the record of `link` holds.
     fn counting(&self, link: &Link) -> Vec<(RecordHash, &EntryClaims)> {
         // `None` for the log of an admin removed at an entry that is not held.
@@ -607,6 +827,7 @@ impl Group {
             },
             terms,
             removed,
+            forced_start: None,
         }
     }
 
