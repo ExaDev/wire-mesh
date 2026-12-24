@@ -1,5 +1,6 @@
 //! Signing as an admin, without ever contradicting what was signed before.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use wire_mesh_core::ports::{CoreError, Identity};
@@ -27,6 +28,8 @@ pub enum AdminError {
     BadGrant(GrantError),
     /// This admin's own log is forked: something else signs with the key. The other admins have to remove it.
     OwnLogForked,
+    /// Whoever is to be admitted was removed by these too, which the admin was not shown.
+    Removed(BTreeSet<RecordHash>),
     /// The record could not be taken or stored.
     Store(StoreError),
 }
@@ -49,6 +52,9 @@ impl std::fmt::Display for AdminError {
             }
             AdminError::BadGrant(error) => write!(f, "the grant cannot be made: {error}"),
             AdminError::OwnLogForked => f.write_str("something else signs with this admin's key"),
+            AdminError::Removed(_) => f.write_str(
+                "they were removed from the group, and the admin has not confirmed that",
+            ),
             AdminError::Store(error) => write!(f, "{error}"),
         }
     }
@@ -163,13 +169,19 @@ impl Admin {
         Ok(record)
     }
 
-    /// Admits `member` as far as this admin goes, naming every removal of them that counts here. They are a member once as many admins have as the group's terms say.
+    /// Admits `member` as far as this admin goes. They are a member once as many admins have as the group's terms say.
+    ///
+    /// `confirmed` holds the removals of `member` that the admin was shown and means to undo, from [`MembershipRequest::removals`](crate::MembershipRequest::removals) or [`Group::removals_of`](crate::Group::removals_of). It is empty for someone who was never removed.
     ///
     /// # Errors
     ///
-    /// [`AdminError`].
-    pub async fn admit(&self, member: DeviceId) -> Result<Record, AdminError> {
-        self.append(member, true).await
+    /// [`AdminError`], which is [`AdminError::Removed`] when a removal that counts is not among those.
+    pub async fn admit(
+        &self,
+        member: DeviceId,
+        confirmed: &BTreeSet<RecordHash>,
+    ) -> Result<Record, AdminError> {
+        self.append(member, Some(confirmed)).await
     }
 
     /// Removes `member`, whoever admitted them and however many admins it takes to admit.
@@ -178,15 +190,19 @@ impl Admin {
     ///
     /// [`AdminError`].
     pub async fn remove(&self, member: DeviceId) -> Result<Record, AdminError> {
-        self.append(member, false).await
+        self.append(member, None).await
     }
 
     /// Adds an entry to this admin's log. It is stored here before it is returned.
-    async fn append(&self, member: DeviceId, admits: bool) -> Result<Record, AdminError> {
+    async fn append(
+        &self,
+        member: DeviceId,
+        admits: Option<&BTreeSet<RecordHash>>,
+    ) -> Result<Record, AdminError> {
         let _one = self.store.sign_one_at_a_time().await;
         let group = self.store.group().await;
         let id = self.id();
-        if admits && group.conflict().is_some() {
+        if admits.is_some() && group.conflict().is_some() {
             return Err(AdminError::InConflict);
         }
         if !group.terms().admins.contains_key(&id) {
@@ -195,6 +211,17 @@ impl Admin {
         if group.forks().iter().any(|fork| fork.admin == id) {
             return Err(AdminError::OwnLogForked);
         }
+        let action = match admits {
+            None => Action::Remove,
+            Some(confirmed) => {
+                let removals = group.removals_of(&member);
+                let unconfirmed = &removals - confirmed;
+                if !unconfirmed.is_empty() {
+                    return Err(AdminError::Removed(unconfirmed));
+                }
+                Action::Admit { removals }
+            }
+        };
         let previous = group.last_entry(&id);
         let record = Record::sign(
             &*self.key,
@@ -206,13 +233,7 @@ impl Admin {
                     .map_or(0, |number| number + 1),
                 previous,
                 member,
-                action: if admits {
-                    Action::Admit {
-                        removals: group.removals_of(&member),
-                    }
-                } else {
-                    Action::Remove
-                },
+                action,
             }),
         )
         .await?;

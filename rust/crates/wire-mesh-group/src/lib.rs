@@ -42,7 +42,10 @@ pub use record::{
     RecordHash, Terms, MAX_ADMINS, MAX_RECORD_BYTES, MAX_SIGNERS,
 };
 #[cfg(feature = "invitations")]
-pub use request::{read_membership_request, verify_group_grant, MembershipRequest, RequestRefusal};
+pub use request::{
+    read_membership_request, verify_group_grant, MembershipRequest, RequestRefusal,
+    VerifiedGroupGrant,
+};
 pub use signer::{Signer, SignerError};
 pub use signer_record::{
     AcknowledgementClaims, SignerClaims, SignerRecord, StatementClaims, StopClaims,

@@ -1506,7 +1506,7 @@ async fn group_removal(cx: &Context) -> Outcome<String> {
         Arc::clone(own.freshness.store()),
     );
     for admitted in [cx.second_id, member] {
-        admin.admit(admitted).await?;
+        admin.admit(admitted, &BTreeSet::new()).await?;
     }
     own.exchange.exchange(cx.node_id, &to_node).await?;
     own.exchange.exchange(cx.second_id, &to_second).await?;
@@ -1628,9 +1628,11 @@ async fn group_grants(cx: &Context) -> Outcome<String> {
             Arc::clone(kept.freshness.store()),
         )
     });
-    our_admin.admit(cx.second_id).await?;
+    our_admin.admit(cx.second_id, &BTreeSet::new()).await?;
     for member in [bob, eve] {
-        their_admin.admit(*member.device_id()).await?;
+        their_admin
+            .admit(*member.device_id(), &BTreeSet::new())
+            .await?;
     }
     grants(&our_admin, &kept[0], &[&work]).await?;
     grants(&their_admin, &kept[1], &[&sees]).await?;

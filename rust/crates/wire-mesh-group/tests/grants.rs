@@ -269,7 +269,10 @@ async fn pool() -> Pool {
     let clock = Arc::new(ManualClock(AtomicU64::new(START)));
     let (ours, theirs) = (Circle::new(&clock).await, Circle::new(&clock).await);
     let (bob, cat) = (key(), key());
-    theirs.admins[0].admit(id(&bob)).await.expect("admit");
+    theirs.admins[0]
+        .admit(id(&bob), &BTreeSet::new())
+        .await
+        .expect("admit");
     let grant = granting(ours.id(), theirs.bears(), 1);
     ours.grant(&grant).await;
     let host = Host {

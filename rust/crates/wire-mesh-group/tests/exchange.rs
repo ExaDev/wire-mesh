@@ -345,7 +345,11 @@ async fn a_removal_crosses_every_connection_at_once_and_is_shown_to_be_complete(
     let host = device_of(&owner, &founding).await;
     for admitted in [id(&owner), id(&member)] {
         for node in [&remover, &second] {
-            let admission = node.admin.admit(admitted).await.expect("admit");
+            let admission = node
+                .admin
+                .admit(admitted, &BTreeSet::new())
+                .await
+                .expect("admit");
             remover.told(&admission).await;
         }
     }
@@ -452,7 +456,11 @@ async fn only_whom_the_group_names_is_shown_its_records() {
     let admin = named(&admins[0], &founding).await;
     let second = named(&admins[1], &founding).await;
     for node in [&admin, &second] {
-        let admission = node.admin.admit(id(&member)).await.expect("admit");
+        let admission = node
+            .admin
+            .admit(id(&member), &BTreeSet::new())
+            .await
+            .expect("admit");
         admin.told(&admission).await;
     }
     let outsider = device_of(&key(), &founding).await;
@@ -525,12 +533,22 @@ async fn a_new_member_brings_its_own_admission() {
     let founding = founded(&admins, &signers).await;
     // A third admin who has not heard of it, and has admitted somebody else.
     let unaware = named(&admins[2], &founding).await;
-    let other = unaware.admin.admit(id(&key())).await.expect("admit");
+    let other = unaware
+        .admin
+        .admit(id(&key()), &BTreeSet::new())
+        .await
+        .expect("admit");
     let joining = device_of(&member, &founding).await;
     for admin in &admins[..2] {
         let desk = named(admin, &founding).await;
         joining
-            .told(&desk.admin.admit(id(&member)).await.expect("admit"))
+            .told(
+                &desk
+                    .admin
+                    .admit(id(&member), &BTreeSet::new())
+                    .await
+                    .expect("admit"),
+            )
             .await;
     }
     joining.exchange(&unaware).await.expect("exchange");
@@ -582,7 +600,13 @@ async fn an_admission_is_found_behind_more_shared_records_than_a_message_holds()
     for admin in &admins[1..] {
         let desk = named(admin, &founding).await;
         joining
-            .told(&desk.admin.admit(id(&member)).await.expect("admit"))
+            .told(
+                &desk
+                    .admin
+                    .admit(id(&member), &BTreeSet::new())
+                    .await
+                    .expect("admit"),
+            )
             .await;
     }
     assert!(!ahead.store.group().await.is_member(&id(&member)));
@@ -768,7 +792,10 @@ async fn a_removal_in_one_group_reaches_the_hosts_of_another_it_deals_with() {
         (&our_admin.nodes[OURS], &owner),
         (&their_admin.nodes[THEIRS], &bob),
     ] {
-        node.admin.admit(id(member)).await.expect("admit");
+        node.admin
+            .admit(id(member), &BTreeSet::new())
+            .await
+            .expect("admit");
     }
     grants(
         &admins[OURS],
@@ -862,7 +889,11 @@ async fn being_granted_something_opens_nobodys_records() {
     for node in [&curious.nodes[0], &asked.nodes[0]] {
         grants(&our_admins, node, &[sees, claimed]).await;
     }
-    asked.nodes[1].admin.admit(id(&key())).await.expect("admit");
+    asked.nodes[1]
+        .admin
+        .admit(id(&key()), &BTreeSet::new())
+        .await
+        .expect("admit");
     curious.nodes[1]
         .exchange(&asked.nodes[1])
         .await

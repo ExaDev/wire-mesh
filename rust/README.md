@@ -171,9 +171,9 @@ Each connection has its own flow control, so one that is read slowly holds up no
 
 - `Record::sign` with `AdminClaims::founding` founds a group. The admins each sign the same claims, `Record::merge` gathers the signatures, and the record's hash is the group's id.
 - `GroupStore` keeps the records. `accept` takes one from anyone who passes it on, and `group().await.members()` says who is a member.
-- `Admin` signs for one admin. `admit` and `remove` add to that admin's log, and `sign` signs a change that `Group::propose` made, once for each number.
+- `Admin` signs for one admin. `admit` and `remove` add to that admin's log, where `admit` takes the removals that the admin confirms when it lets someone back in, and `sign` signs a change that `Group::propose` made, once for each number.
 - `Group::effect_of` shows whose membership a change would end or bring back, before anyone signs it.
-- `read_membership_request` reads the grant from a redeemed invitation whose group was the group's id. The invitee is a member once enough admins admit them.
+- `read_membership_request` reads the grant from a redeemed invitation whose group was the group's id, and says which removals of its bearer count. The invitee is a member once enough admins admit them.
 
 Watch `Group::conflict` and `Group::forks`: a conflict stops the group from taking members, and ends it unless the freshness signers settle on one side, and a fork means that an admin's key is in other hands. Keep an admin's key and store on one device, and never put back an old copy of the store. `accept` stores what it is given; `Exchange` below sends records to other hosts, and `Group::records` lists them for an application that has a channel of its own. A host that is sent several takes them with `accept_all`, so that it never shows a member whom one of them removes.
 
@@ -181,7 +181,7 @@ Members are not to be served on the records alone, which cannot say that a remov
 
 - `Signer` signs for one of the group's freshness signers. `propose` makes a statement of the records held, `sign` signs it on each signer's device, and `SignerRecord::merge` gathers the signatures. `acknowledge` promises never to leave a record out.
 - `Freshness` keeps what signers signed. `accept` takes it from anyone. `completion` says whether a removal is complete, and `incomplete_removals` lists those that are not, for whoever made them to see.
-- `Gate` is what to ask before taking work from a member and before sending one work, data or a key. It refuses without a current statement, and refuses someone removed, or whose device certificate has ended. `delegation` reads a token that members passed on, and `verify_group_grant` a peer grant from an invitation into the group.
+- `Gate` is what to ask before taking work from a member and before sending one work, data or a key. It refuses without a current statement, and refuses someone removed, or whose device certificate has ended. `delegation` reads a token that members passed on, and `verify_group_grant` a peer grant from an invitation into the group, with whether the records it was judged by are current.
 - `GroupGrant` is what the group grants to another group or to one member: the capability, the scope that is its ceiling, how often it may be passed on and when it ends ([`grants.md`](../conformance/spec/grants.md)). Add its hash to the `grants` of the terms you propose, and have enough admins sign with `Admin::sign_granting`, each shown the grant. Leaving the hash out of a later record withdraws it. A member passes it on with `Credential::pass_on`.
 - `Federation` keeps the groups that a host deals with. `check` says whether a `Credential` lets a member do what they ask, by the owner's `Rules`, which allow nothing until told to.
 - A record that changes the signers waits until enough of the old ones have called `stop`. `Freshness::office` shows who is in office, what a change waits for, and whether the last one was forced and so does not hold the window.

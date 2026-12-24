@@ -341,7 +341,11 @@ async fn a_connected_host_refuses_a_removed_member_at_once_as_worker_and_as_send
     let pool = pool(1).await;
     let member = id(&key());
     let desk = pool.desk(&pool.admins[0]).await;
-    let admission = desk.admin.admit(member).await.expect("admit");
+    let admission = desk
+        .admin
+        .admit(member, &BTreeSet::new())
+        .await
+        .expect("admit");
     pool.tell_all(&[&admission]).await;
     let statement = pool.stated(&pool.desks[0].claims().await, 1).await;
     pool.host.shown(&statement).await.expect("fresh");
@@ -601,7 +605,11 @@ async fn one_dishonest_signer_of_four_cannot_make_a_completed_removal_disappear(
     let pool = pool(4).await;
     let member = id(&key());
     let desk = pool.desk(&pool.admins[0]).await;
-    let admission = desk.admin.admit(member).await.expect("admit");
+    let admission = desk
+        .admin
+        .admit(member, &BTreeSet::new())
+        .await
+        .expect("admit");
     pool.tell_all(&[&admission]).await;
     let omits = pool.desks[0].claims().await;
     let removal = desk.admin.remove(member).await.expect("remove");

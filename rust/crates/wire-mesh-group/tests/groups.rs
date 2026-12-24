@@ -181,11 +181,23 @@ async fn it_takes_k_admins_to_admit() {
         desk(&admins[0], &founding).await,
         desk(&admins[1], &founding).await,
     );
-    let one = first.admin.admit(member).await.expect("admit");
-    let again = first.admin.admit(member).await.expect("admit");
+    let one = first
+        .admin
+        .admit(member, &BTreeSet::new())
+        .await
+        .expect("admit");
+    let again = first
+        .admin
+        .admit(member, &BTreeSet::new())
+        .await
+        .expect("admit");
     let mut group = host_with(&founding, &[&one, &again]).await;
     assert!(!group.is_member(&member), "one admin counts once");
-    let two = second.admin.admit(member).await.expect("admit");
+    let two = second
+        .admin
+        .admit(member, &BTreeSet::new())
+        .await
+        .expect("admit");
     take(&mut group, &two).await.expect("take");
     assert_eq!(group.members(), BTreeSet::from([member]));
 }
@@ -285,7 +297,11 @@ async fn two_admins_replace_the_third_whose_key_is_lost() {
         desks.push(desk(admin, &founding).await);
     }
     // The key is lost after it admitted somebody, who stays a member.
-    let admitted = desks[2].admin.admit(member).await.expect("admit");
+    let admitted = desks[2]
+        .admin
+        .admit(member, &BTreeSet::new())
+        .await
+        .expect("admit");
     let new = key();
     let after = [admins[0].clone(), admins[1].clone(), new.clone()];
     let mut signatures = Vec::new();
@@ -334,8 +350,12 @@ async fn two_admins_admitting_at_once_both_count() {
     let (a, b) = (id(&key()), id(&key()));
     let first = desk(&admins[0], &founding).await;
     let second = desk(&admins[1], &founding).await;
-    let one = first.admin.admit(a).await.expect("admit");
-    let two = second.admin.admit(b).await.expect("admit");
+    let one = first.admin.admit(a, &BTreeSet::new()).await.expect("admit");
+    let two = second
+        .admin
+        .admit(b, &BTreeSet::new())
+        .await
+        .expect("admit");
     for order in [[&one, &two], [&two, &one]] {
         let group = host_with(&founding, &order).await;
         assert_eq!(group.members(), BTreeSet::from([a, b]));
@@ -354,8 +374,16 @@ async fn a_removal_beats_an_admission_made_at_the_same_time() {
     }
     // One admin removes, though it takes two to admit.
     let records = vec![
-        desks[0].admin.admit(member).await.expect("admit"),
-        desks[1].admin.admit(member).await.expect("admit"),
+        desks[0]
+            .admin
+            .admit(member, &BTreeSet::new())
+            .await
+            .expect("admit"),
+        desks[1]
+            .admin
+            .admit(member, &BTreeSet::new())
+            .await
+            .expect("admit"),
         desks[2].admin.remove(member).await.expect("remove"),
     ];
     for order in orders(&records) {
@@ -382,10 +410,14 @@ async fn a_removed_member_returns_once_k_admins_each_name_every_removal() {
     let c_whole = signed(&[c], entry(group, c, None, member, admit(&[&by_a, &by_b]))).await;
     take(&mut host, &c_whole).await.expect("take");
     assert!(!host.is_member(&member));
-    // The second names both without being told which: an admin names what their store holds.
+    // The second names both once they have confirmed both.
     let desk = desk(a, &founding).await;
     desk.told(&[&by_a, &by_b, &a_half, &b_half, &c_whole]).await;
-    let a_whole = desk.admin.admit(member).await.expect("admit");
+    let a_whole = desk
+        .admin
+        .admit(member, &BTreeSet::from([by_a.hash(), by_b.hash()]))
+        .await
+        .expect("admit");
     take(&mut host, &a_whole).await.expect("take");
     assert!(host.is_member(&member));
     // A later removal is not named by any of them.
@@ -401,8 +433,14 @@ async fn raising_k_lapses_members_too_few_admins_admitted() {
     let (kept, lapsed) = (id(&key()), id(&key()));
     let desk = desk(&admins[0], &founding).await;
     let records = [
-        desk.admin.admit(kept).await.expect("admit"),
-        desk.admin.admit(lapsed).await.expect("admit"),
+        desk.admin
+            .admit(kept, &BTreeSet::new())
+            .await
+            .expect("admit"),
+        desk.admin
+            .admit(lapsed, &BTreeSet::new())
+            .await
+            .expect("admit"),
         signed(
             &[&admins[1]],
             entry(founding.group(), &admins[1], None, kept, admit(&[])),
@@ -683,7 +721,10 @@ async fn a_conflict_lets_nobody_new_in_and_still_removes_even_after_a_restart() 
     let desk = desk(&admins[1], &founding).await;
     let (stays, goes, late) = (id(&key()), id(&key()), id(&key()));
     for member in [stays, goes] {
-        desk.admin.admit(member).await.expect("admit");
+        desk.admin
+            .admit(member, &BTreeSet::new())
+            .await
+            .expect("admit");
     }
     let [one, other] = two_proposals(&desk.store.group().await, &admins).await;
     // By the first record both would lapse. Its rival takes that back, and they were not members when the rival arrived.
@@ -700,7 +741,10 @@ async fn a_conflict_lets_nobody_new_in_and_still_removes_even_after_a_restart() 
     };
     let harmless = signed(&[&admins[0], &admins[1]], harmless).await;
     desk.told(&[&harmless, &other]).await;
-    assert_eq!(desk.admin.admit(late).await, Err(AdminError::InConflict));
+    assert_eq!(
+        desk.admin.admit(late, &BTreeSet::new()).await,
+        Err(AdminError::InConflict)
+    );
     let admission = signed(
         &[&admins[2]],
         entry(group_id, &admins[2], None, late, admit(&[])),
@@ -813,7 +857,7 @@ async fn an_admin_signs_only_what_they_can_answer_for() {
         Err(AdminError::NotAnAdmin)
     );
     assert_eq!(
-        stranger.admit(id(&key())).await,
+        stranger.admit(id(&key()), &BTreeSet::new()).await,
         Err(AdminError::NotAnAdmin)
     );
 }
@@ -823,7 +867,10 @@ async fn an_admin_writes_nothing_after_their_own_log_forked() {
     let admins = keys(3);
     let founding = founding(&admins, 2, 1).await;
     let desk = desk(&admins[0], &founding).await;
-    desk.admin.admit(id(&key())).await.expect("admit");
+    desk.admin
+        .admit(id(&key()), &BTreeSet::new())
+        .await
+        .expect("admit");
     let elsewhere = signed(
         &[&admins[0]],
         entry(
@@ -837,7 +884,7 @@ async fn an_admin_writes_nothing_after_their_own_log_forked() {
     .await;
     desk.told(&[&elsewhere]).await;
     assert_eq!(
-        desk.admin.admit(id(&key())).await,
+        desk.admin.admit(id(&key()), &BTreeSet::new()).await,
         Err(AdminError::OwnLogForked)
     );
 }
