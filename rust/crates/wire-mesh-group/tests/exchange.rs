@@ -10,9 +10,10 @@ use wire_mesh_core::domain::session::{IncomingManageRequest, ManageRequestHandle
 use wire_mesh_core::domain::{HandlerRegistry, RevocationView, Session};
 use wire_mesh_core::ports::{Clock, Identity, KeyValueStorage, ListenGuard, Transport};
 use wire_mesh_group::{
-    Action, Admin, AdminClaims, Claims, Completion, EntryClaims, Exchange, ExchangeError,
-    ExchangeHandler, Freshness, Gate, GateRefusal, GroupStore, Record, RecordHash, Signer,
-    SignerRecord, Standing, StatementClaims, Terms, GROUP_RECORDS_VERB,
+    records_right, Action, Admin, AdminClaims, Claims, Completion, Credential, EntryClaims,
+    Exchange, ExchangeError, ExchangeHandler, Federation, Freshness, Gate, GateRefusal,
+    GrantRefusal, GroupGrant, GroupId, GroupStore, Record, RecordHash, Right, Rules, Signer,
+    SignerRecord, Source, Standing, StatementClaims, Terms, GROUP_RECORDS_VERB,
 };
 use wire_mesh_invite::{issue_device_certificate, Via, DEFAULT_CERTIFICATE_LIFETIME};
 use wire_mesh_relay::{dial, tls_identity};
@@ -152,29 +153,49 @@ async fn listen(
         .expect("listen")
 }
 
-async fn node(member: &Key, device: Key, founding: &Record, forges: Option<Key>) -> Node {
+/// What `device` keeps of a group.
+async fn kept(device: &Key, founding: &Record) -> Arc<Freshness> {
     let storage: Arc<dyn KeyValueStorage> = Arc::new(MemoryStorage::new());
     let store = GroupStore::found(
         storage,
-        Arc::clone(&device) as Arc<dyn Identity>,
+        Arc::clone(device) as Arc<dyn Identity>,
         founding.group(),
         founding.clone(),
     )
     .await
     .expect("store");
-    let store = Arc::new(store);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let freshness = Arc::new(
-        Freshness::open(Arc::clone(&store), clock)
-            .await
-            .expect("freshness"),
-    );
-    let key = || Arc::clone(member) as Arc<dyn Identity>;
-    let exchange = Arc::new(Exchange::new(
-        Arc::clone(&freshness),
+    let freshness = Freshness::open(Arc::new(store), clock).await;
+    Arc::new(freshness.expect("freshness"))
+}
+
+async fn node(member: &Key, device: Key, founding: &Record, forges: Option<Key>) -> Node {
+    let freshness = kept(&device, founding).await;
+    let exchange = exchange_of(member, &freshness);
+    serving(member, device, freshness, exchange, forges).await
+}
+
+/// The exchange of `member`, who signs if the group says so.
+fn exchange_of(member: &Key, freshness: &Arc<Freshness>) -> Exchange {
+    let key = Arc::clone(member) as Arc<dyn Identity>;
+    Exchange::new(
+        Arc::clone(freshness),
         Arc::new(RevocationView::new()),
-        Some(Signer::new(key(), Arc::clone(&freshness), DAY)),
-    ));
+        Some(Signer::new(key, Arc::clone(freshness), DAY)),
+    )
+}
+
+/// A device that answers for a group it keeps.
+async fn serving(
+    member: &Key,
+    device: Key,
+    freshness: Arc<Freshness>,
+    exchange: Exchange,
+    forges: Option<Key>,
+) -> Node {
+    let store = Arc::clone(freshness.store());
+    let key = || Arc::clone(member) as Arc<dyn Identity>;
+    let exchange = Arc::new(exchange);
     let answering = Arc::clone(&exchange);
     let listening = listen(&device, move |peer| {
         let honest = ExchangeHandler {
@@ -642,4 +663,208 @@ async fn forged_records_do_not_keep_an_exchange_going() {
         .expect("exchange");
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     assert_eq!(asking.records().await.len(), 1);
+}
+
+/// A device that keeps two groups that deal with each other, and answers for each.
+struct Across {
+    nodes: [Node; 2],
+    federation: Arc<Federation>,
+}
+
+/// The device of `member` with `device` as its key, which shows `grants` for the group at the same place.
+async fn across(
+    member: &Key,
+    device: Key,
+    foundings: [&Record; 2],
+    grants: [&GroupGrant; 2],
+) -> Across {
+    let certificate = issue_device_certificate(
+        &**member,
+        &SystemClock,
+        id(&device),
+        DEFAULT_CERTIFICATE_LIFETIME,
+    )
+    .await
+    .expect("certify");
+    let groups = [
+        kept(&device, foundings[0]).await,
+        kept(&device, foundings[1]).await,
+    ];
+    let federation = Arc::new(Federation::new(
+        groups.iter().map(Arc::clone),
+        key(),
+        Arc::new(SystemClock),
+        Arc::new(RevocationView::new()),
+    ));
+    let mut nodes = Vec::new();
+    for (freshness, grant) in groups.into_iter().zip(grants) {
+        let exchange = exchange_of(member, &freshness).across(Arc::clone(&federation));
+        exchange.show_certificate(certificate.clone()).await;
+        exchange.show_grant(Credential::from(grant.clone())).await;
+        nodes.push(serving(member, Arc::clone(&device), freshness, exchange, None).await);
+    }
+    let Ok(nodes) = nodes.try_into() else {
+        panic!("two groups");
+    };
+    Across { nodes, federation }
+}
+
+fn granting(group: GroupId, to: GroupId, right: Right) -> GroupGrant {
+    let day = u64::try_from(DAY.as_millis()).expect("a day");
+    GroupGrant {
+        group,
+        nonce: [1; 16],
+        bearer: DeviceId(to.0),
+        capability: right.capability,
+        scope: right.scope,
+        delegations_remaining: 0,
+        expires: SystemClock.now_unix_ms() + 2 * day,
+        parent: None,
+    }
+}
+
+/// The record by which two admins leave exactly `grants` in force.
+async fn grants(admins: &[Key], node: &Node, grants: &[&GroupGrant]) {
+    let group = node.store.group().await;
+    let mut terms = group.terms().clone();
+    terms.grants = grants.iter().map(|grant| grant.hash()).collect();
+    let record = signed(
+        &[&admins[0], &admins[1]],
+        group.propose(terms, BTreeMap::new()),
+    )
+    .await;
+    node.told(&record).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_in_one_group_reaches_the_hosts_of_another_it_deals_with() {
+    const OURS: usize = 0;
+    const THEIRS: usize = 1;
+    let admins = [keys(3), keys(3)];
+    let signers = [keys(1), keys(1)];
+    let foundings = [
+        &founded(&admins[OURS], &signers[OURS]).await,
+        &founded(&admins[THEIRS], &signers[THEIRS]).await,
+    ];
+    let [ours, theirs] = foundings.map(Record::group);
+    let work = Right {
+        capability: CapabilityVerb("example.com/pool:work".to_owned()),
+        scope: CapabilityScope {
+            kind: "example.com/pool".to_owned(),
+            path: None,
+        },
+    };
+    let to_work = granting(ours, theirs, work.clone());
+    let sees = [
+        &granting(ours, theirs, records_right(ours)),
+        &granting(theirs, ours, records_right(theirs)),
+    ];
+    // An admin of each, who has nothing of the other group but its founding record and the grants.
+    let (owner, bob) = (key(), key());
+    let our_admin = across(&admins[OURS][0], key(), foundings, sees).await;
+    let their_admin = across(&admins[THEIRS][0], key(), foundings, sees).await;
+    let host = across(&owner, key(), foundings, sees).await;
+    let admit = |node: &Node, member: &Key| node.admin.admit(id(member));
+    admit(&our_admin.nodes[OURS], &owner).await.expect("admit");
+    admit(&their_admin.nodes[THEIRS], &bob)
+        .await
+        .expect("admit");
+    grants(
+        &admins[OURS],
+        &our_admin.nodes[OURS],
+        &[&to_work, sees[OURS]],
+    )
+    .await;
+    grants(&admins[THEIRS], &their_admin.nodes[THEIRS], &[sees[THEIRS]]).await;
+    let mut signing = Vec::new();
+    for (group, admin) in [(OURS, &our_admin), (THEIRS, &their_admin)] {
+        let signer = named(&signers[group][0], foundings[group]).await;
+        admin.nodes[group]
+            .exchange(&signer)
+            .await
+            .expect("exchange");
+        signer.state(&[]).await.expect("stated");
+        admin.nodes[group].keep_up(&signer).await;
+        signing.push(signer);
+    }
+    their_admin.nodes[THEIRS]
+        .keep_up(&our_admin.nodes[THEIRS])
+        .await;
+    for group in [OURS, THEIRS] {
+        our_admin.nodes[group].keep_up(&host.nodes[group]).await;
+        host.nodes[group]
+            .until(|| host.nodes[group].current())
+            .await;
+    }
+
+    let rules = Rules {
+        honours: BTreeMap::from([(Source::Group(ours), vec![work.clone()])]),
+        blocked: BTreeSet::new(),
+    };
+    let credential = Credential::from(to_work.clone());
+    let asked = || host.federation.check(&credential, id(&bob), &work, &rules);
+    assert!(asked().await.is_ok());
+    // The host hears of it from its own admin, and neither is in the other group.
+    their_admin.nodes[THEIRS]
+        .admin
+        .remove(id(&bob))
+        .await
+        .expect("remove");
+    let removed = Err(GrantRefusal::NotAMember {
+        group: theirs,
+        member: id(&bob),
+    });
+    host.nodes[THEIRS]
+        .until(|| async { asked().await == removed })
+        .await;
+
+    // The requester's side needs our records, to know whom it sends to, and gets them the same way.
+    their_admin.nodes[OURS]
+        .exchange(&our_admin.nodes[OURS])
+        .await
+        .expect("exchange");
+    assert!(their_admin.nodes[OURS]
+        .gate()
+        .member(id(&owner))
+        .await
+        .is_ok());
+
+    // The grant shows nothing to a stranger who has it, and nothing once it is withdrawn.
+    let stranger = across(&key(), key(), foundings, sees).await;
+    stranger.nodes[THEIRS]
+        .exchange(&their_admin.nodes[THEIRS])
+        .await
+        .expect("answered");
+    assert_eq!(stranger.nodes[THEIRS].records().await.len(), 1);
+    grants(&admins[THEIRS], &their_admin.nodes[THEIRS], &[]).await;
+    let before = our_admin.nodes[THEIRS].records().await;
+    our_admin.nodes[THEIRS]
+        .exchange(&their_admin.nodes[THEIRS])
+        .await
+        .expect("answered");
+    assert_eq!(our_admin.nodes[THEIRS].records().await, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn being_granted_something_opens_nobodys_records() {
+    let (our_admins, their_admins, signers) = (keys(3), keys(3), keys(1));
+    let foundings = [
+        &founded(&our_admins, &signers).await,
+        &founded(&their_admins, &signers).await,
+    ];
+    let [ours, theirs] = foundings.map(Record::group);
+    // We grant them sight of our records, and claim that this shows us theirs.
+    let sees = &granting(ours, theirs, records_right(ours));
+    let claimed = &granting(ours, ours, records_right(theirs));
+    let curious = across(&our_admins[0], key(), foundings, [sees, claimed]).await;
+    let asked = across(&their_admins[0], key(), foundings, [sees, claimed]).await;
+    for node in [&curious.nodes[0], &asked.nodes[0]] {
+        grants(&our_admins, node, &[sees, claimed]).await;
+    }
+    asked.nodes[1].admin.admit(id(&key())).await.expect("admit");
+    curious.nodes[1]
+        .exchange(&asked.nodes[1])
+        .await
+        .expect("answered");
+    assert_eq!(curious.nodes[1].records().await.len(), 1);
 }
