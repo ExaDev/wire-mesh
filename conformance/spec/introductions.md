@@ -20,6 +20,10 @@ passed-peer = {
 
 Any channel may carry it. A receiver MUST refuse one longer than 32768 bytes or with an unknown field, and MUST check each part against the key it names and never against the sender: the advert is signed by the device it names ([`transport.md`](transport.md)), the certificate is valid for that device, and the introduction is of the certificate's issuer. What else the sender says about a peer counts for nothing, and offers are not passed on: a host hears them from the peer itself.
 
+## What a host keeps
+
+Anyone can make records that prove themselves, so a host MUST bound what it keeps, and MUST NOT let records that count for nothing keep out ones that do. This implementation keeps at most 1024 devices and 1024 introductions, 4 devices of one member and 128 introductions by one, so what one introducer vouches for itself takes at most half the room. When a new record finds none, it drops the expired and revoked ones and then those about members its rules do not reach. An introducer whose depth a host raises can take more, through those it reaches.
+
 ## What a host allows
 
 These are each host's own rules, and nothing a peer sends changes them. They MUST be applied to the records, revocations and groups as they are when the question is asked.

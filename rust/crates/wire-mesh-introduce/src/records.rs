@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU8;
 
 use wire_mesh_core::domain::gossip_directory::{is_admissible_length, MAX_DIRECTORY_DEVICES};
+use wire_mesh_core::domain::mint::MAX_EXACT_INTEGER;
 use wire_mesh_core::domain::{verify_peer_advert, PeerAdvertVerdict, RevocationCheck};
 use wire_mesh_core::ports::{Clock, Identity};
 use wire_mesh_group::Group;
@@ -47,6 +48,15 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
+/// The most devices held, and the most introductions.
+pub const MAX_HELD: usize = MAX_DIRECTORY_DEVICES;
+
+/// The most introductions held that one member made.
+pub const MAX_VOUCHES_PER_VOUCHER: usize = MAX_HELD / 8;
+
+/// The most devices held of one member. With [`MAX_VOUCHES_PER_VOUCHER`], those one introducer vouches for itself take at most half the room.
+pub const MAX_DEVICES_PER_MEMBER: usize = 4;
+
 /// The introductions of one member by one member, by token-id.
 type Vouches = BTreeMap<(DeviceId, DeviceId, Vec<u8>), (u64, CoseSign1)>;
 
@@ -57,7 +67,9 @@ struct Device {
     advert: PeerAdvert,
 }
 
-/// The records a host holds about peers passed to it: at most [`MAX_DIRECTORY_DEVICES`] devices and as many introductions.
+/// The records a host holds about peers passed to it: at most [`MAX_HELD`] devices and as many introductions, [`MAX_DEVICES_PER_MEMBER`] devices of one member and [`MAX_VOUCHES_PER_VOUCHER`] introductions by one.
+///
+/// When a new record finds no room, those that have expired or been revoked are dropped, and then those about members the rules as they are do not reach.
 #[derive(Debug, Clone, Default)]
 pub struct Records {
     vouches: Vouches,
@@ -107,12 +119,13 @@ impl Records {
     /// # Errors
     ///
     /// [`Refusal`], which leaves the records as they were.
-    pub async fn take<P>(
+    pub async fn take<P: Ord + Clone>(
         &mut self,
         verifier: &dyn Identity,
         clock: &dyn Clock,
         revocations: &dyn RevocationCheck,
         rules: &Rules<P>,
+        groups: &[&Group],
         passed: Passed,
     ) -> Result<DeviceId, Refusal> {
         let Passed {
@@ -124,7 +137,8 @@ impl Records {
         if rules.blocked.contains(&device) {
             return Err(Refusal::Blocked);
         }
-        if !is_admissible_length(&advert)
+        if advert.snapshot_seconds.unsigned_abs() > MAX_EXACT_INTEGER
+            || !is_admissible_length(&advert)
             || verify_peer_advert(verifier, &advert).await != PeerAdvertVerdict::Valid
         {
             return Err(Refusal::Advert);
@@ -149,14 +163,13 @@ impl Records {
                 Some(((read.voucher, member, read.token_id), (read.expires, token)))
             }
         };
-        let new_device = !self.devices.contains_key(&(member, device));
-        let new_vouch = vouch
-            .as_ref()
-            .is_some_and(|(key, _)| !self.vouches.contains_key(key));
-        if (new_device && self.devices.len() >= MAX_DIRECTORY_DEVICES)
-            || (new_vouch && self.vouches.len() >= MAX_DIRECTORY_DEVICES)
-        {
-            return Err(Refusal::Full);
+        let vouch_key = vouch.as_ref().map(|(key, _)| key);
+        if !self.has_room(member, device, vouch_key) {
+            self.make_room(verifier, clock, revocations, rules, groups)
+                .await;
+            if !self.has_room(member, device, vouch_key) {
+                return Err(Refusal::Full);
+            }
         }
 
         if let Some((key, (expires, token))) = vouch {
@@ -181,6 +194,83 @@ impl Records {
             held.advert = advert;
         }
         Ok(member)
+    }
+
+    fn has_room(
+        &self,
+        member: DeviceId,
+        device: DeviceId,
+        vouch: Option<&(DeviceId, DeviceId, Vec<u8>)>,
+    ) -> bool {
+        let device_fits = self.devices.contains_key(&(member, device))
+            || (self.devices.len() < MAX_HELD
+                && self.devices.keys().filter(|key| key.0 == member).count()
+                    < MAX_DEVICES_PER_MEMBER);
+        let vouch_fits = vouch.is_none_or(|new| {
+            self.vouches.contains_key(new)
+                || (self.vouches.len() < MAX_HELD
+                    && self.vouches.keys().filter(|key| key.0 == new.0).count()
+                        < MAX_VOUCHES_PER_VOUCHER)
+        });
+        device_fits && vouch_fits
+    }
+
+    /// Drops what no longer holds, and then what is about members `rules` do not reach.
+    async fn make_room<P: Ord + Clone>(
+        &mut self,
+        verifier: &dyn Identity,
+        clock: &dyn Clock,
+        revocations: &dyn RevocationCheck,
+        rules: &Rules<P>,
+        groups: &[&Group],
+    ) {
+        let mut lapsed = Vec::new();
+        for (key, (_, token)) in &self.vouches {
+            if read_introduction(verifier, clock, revocations, token)
+                .await
+                .is_none()
+            {
+                lapsed.push(key.clone());
+            }
+        }
+        for key in lapsed {
+            self.vouches.remove(&key);
+        }
+        let mut lapsed = Vec::new();
+        for (key, held) in &self.devices {
+            let certified =
+                verify_device_certificate(verifier, clock, revocations, &held.certificate, key.1);
+            if certified.await.is_err() {
+                lapsed.push(*key);
+            }
+        }
+        for key in lapsed {
+            self.devices.remove(&key);
+        }
+
+        let mut vouched: BTreeMap<DeviceId, BTreeSet<DeviceId>> = BTreeMap::new();
+        for (voucher, introduced, _) in self.vouches.keys() {
+            vouched.entry(*voucher).or_default().insert(*introduced);
+        }
+        let mut reached: BTreeSet<DeviceId> = rules.direct.keys().copied().collect();
+        for (introducer, marked) in &rules.introducers {
+            if let Some(first) = vouched.get(introducer) {
+                let none = BTreeSet::<P>::new();
+                reached.extend(walk(rules, &vouched, first, &none, marked.depth).into_keys());
+            }
+        }
+        for group in groups {
+            if let Some(rule) = rules.groups.get(&group.id()) {
+                let none = BTreeSet::<P>::new();
+                let depth = rule.introduced.depth;
+                reached.extend(walk(rules, &vouched, &group.members(), &none, depth).into_keys());
+            }
+        }
+        self.devices
+            .retain(|(member, _), _| reached.contains(member));
+        self.vouches.retain(|(voucher, _, _), _| {
+            rules.introducers.contains_key(voucher) || reached.contains(voucher)
+        });
     }
 
     /// The members the host may deal with now under `rules`: those it set rights for, and those a marked introducer reaches. A group is asked only if it is among `groups`.

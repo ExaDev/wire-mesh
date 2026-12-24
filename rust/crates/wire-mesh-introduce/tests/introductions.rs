@@ -12,6 +12,7 @@ use wire_mesh_core::ports::{Clock, Identity};
 use wire_mesh_group::{Action, AdminClaims, Claims, EntryClaims, Group, Record, Terms};
 use wire_mesh_introduce::{
     mint_introduction, GroupIntroducer, Introducer, Marked, Passed, Peer, Records, Refusal, Rules,
+    MAX_DEVICES_PER_MEMBER, MAX_HELD, MAX_VOUCHES_PER_VOUCHER,
 };
 use wire_mesh_invite::issue_device_certificate;
 use wire_mesh_wire::identity::DeviceId;
@@ -66,13 +67,18 @@ impl Person {
 
     /// This person's records of itself, passed on with no vouch.
     async fn passed(&self) -> Passed {
+        self.passed_for(HOUR).await
+    }
+
+    /// The same, with a certificate that lasts `lifetime`.
+    async fn passed_for(&self, lifetime: Duration) -> Passed {
         Passed {
             vouch: None,
             certificate: issue_device_certificate(
                 &self.member,
                 &SystemClock,
                 *self.device.device_id(),
-                HOUR,
+                lifetime,
             )
             .await
             .expect("certificate"),
@@ -138,13 +144,18 @@ impl Host {
 
     /// Takes what is passed on, as bytes.
     async fn take(&mut self, passed: &Passed) -> Result<DeviceId, Refusal> {
+        self.take_at(&SystemClock, passed).await
+    }
+
+    async fn take_at(&mut self, clock: &dyn Clock, passed: &Passed) -> Result<DeviceId, Refusal> {
         let passed = Passed::decode(&passed.encode()).expect("read back");
         self.records
             .take(
                 &NodeIdentity::generate_ed25519(),
-                &SystemClock,
+                clock,
                 &self.revocations,
                 &self.rules,
+                &[],
                 passed,
             )
             .await
@@ -200,6 +211,14 @@ async fn what_the_introduced_peer_did_not_sign_is_refused_whoever_passes_it_on()
     let mut altered = b.passed_by(&a).await;
     altered.advert.addresses = vec!["198.51.100.1:1".to_owned()];
     assert_eq!(host.take(&altered).await, Err(Refusal::Advert));
+
+    // A time no peer can hold exactly.
+    let mut far = b.passed_by(&a).await;
+    far.advert.snapshot_seconds = i64::MAX;
+    sign_peer_advert(&b.device, &mut far.advert)
+        .await
+        .expect("sign");
+    assert_eq!(host.take(&far).await, Err(Refusal::Advert));
 
     // A certificate that is not for the advert's device.
     let mut swapped = b.passed_by(&a).await;
@@ -265,6 +284,9 @@ async fn introductions_go_one_hop_unless_the_depth_is_raised() {
 
     host.deepen(&a, 2);
     assert_eq!(host.rights(&c).await, Some(set(&both)));
+    let d = Person::new();
+    host.take(&d.passed_by(&c).await).await.expect("take");
+    assert_eq!(host.rights(&d).await, None);
 
     // Nor more than the peer in between holds.
     host.rules.direct.insert(b.id(), set(&[May::Storage]));
@@ -455,4 +477,75 @@ async fn a_marked_groups_admins_introduce_those_they_have_admitted() {
         .peers_at(&SystemClock, &[&group])
         .await
         .contains_key(&b.id()));
+}
+
+/// Fills `host` with as many members as it holds devices of, each passing itself on.
+async fn fill(host: &mut Host, named: bool) {
+    for _ in 0..MAX_HELD {
+        let person = Person::new();
+        if named {
+            host.rules.direct.insert(person.id(), set(&[]));
+        }
+        host.take(&person.passed().await).await.expect("take");
+    }
+}
+
+#[tokio::test]
+async fn records_nothing_reaches_make_way_for_a_marked_introducers_peer() {
+    let (a, b) = (Person::new(), Person::new());
+    let mut host = Host::trusting(&a, &[May::Models], &[May::Models]);
+    fill(&mut host, false).await;
+    assert_eq!(host.take(&b.passed_by(&a).await).await, Ok(b.id()));
+    assert!(host.rights(&b).await.is_some());
+}
+
+#[tokio::test]
+async fn expired_records_make_way_and_those_that_count_do_not() {
+    let (newcomer, another) = (Person::new(), Person::new());
+    let mut host = Host::new();
+    fill(&mut host, true).await;
+    host.rules.direct.insert(newcomer.id(), set(&[]));
+    assert_eq!(
+        host.take(&newcomer.passed_for(3 * HOUR).await).await,
+        Err(Refusal::Full)
+    );
+    struct Later;
+    impl Clock for Later {
+        fn now_unix_ms(&self) -> u64 {
+            SystemClock.now_unix_ms() + u64::try_from((2 * HOUR).as_millis()).expect("fits")
+        }
+    }
+    let passed = another.passed_for(3 * HOUR).await;
+    assert_eq!(host.take_at(&Later, &passed).await, Ok(another.id()));
+}
+
+#[tokio::test]
+async fn one_introducer_or_member_cannot_take_all_the_room() {
+    let (a, other) = (Person::new(), Person::new());
+    let mut host = Host::trusting(&a, &[May::Models], &[May::Models]);
+    host.rules.direct.insert(other.id(), set(&[May::Models]));
+    host.rules
+        .introducers
+        .insert(other.id(), Marked::new(set(&[May::Models])));
+    for _ in 0..MAX_VOUCHES_PER_VOUCHER {
+        host.take(&Person::new().passed_by(&a).await)
+            .await
+            .expect("take");
+    }
+    assert_eq!(
+        host.take(&Person::new().passed_by(&a).await).await,
+        Err(Refusal::Full)
+    );
+    let mut many = Person::new();
+    for _ in 0..MAX_DEVICES_PER_MEMBER {
+        many.device = NodeIdentity::generate_ed25519();
+        host.take(&many.passed_by(&other).await)
+            .await
+            .expect("take");
+    }
+    many.device = NodeIdentity::generate_ed25519();
+    assert_eq!(
+        host.take(&many.passed_by(&other).await).await,
+        Err(Refusal::Full)
+    );
 }
