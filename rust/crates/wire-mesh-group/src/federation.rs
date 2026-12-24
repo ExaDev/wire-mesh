@@ -109,6 +109,34 @@ pub enum GrantRefusal {
     Certificate(CredentialRefusal),
 }
 
+impl GrantRefusal {
+    /// The refusal as a short name, for a `manage-error` or a log. The conformance vectors use these.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            GrantRefusal::Malformed(_) => "malformed",
+            GrantRefusal::Token(_) => "token",
+            GrantRefusal::UnknownGroup(_) => "unknown-group",
+            GrantRefusal::NotCurrent { .. } => "not-current",
+            GrantRefusal::NotTheBearer(_) => "not-the-bearer",
+            GrantRefusal::NotAMember { .. } => "not-a-member",
+            GrantRefusal::NotInForce { .. } => "not-in-force",
+            GrantRefusal::Expired { .. } => "expired",
+            GrantRefusal::Widened(Widening::Capability) => "another-capability",
+            GrantRefusal::Widened(Widening::Scope) => "wider-scope",
+            GrantRefusal::Widened(Widening::Expiry) => "later-expiry",
+            GrantRefusal::Widened(Widening::Depth) => "too-deep",
+            GrantRefusal::TooLong => "too-long",
+            GrantRefusal::OtherCapability => "other-capability",
+            GrantRefusal::AboveTheCeiling => "above-the-ceiling",
+            GrantRefusal::NotAllowed(_) => "not-allowed",
+            GrantRefusal::Blocked(_) => "blocked",
+            #[cfg(feature = "invitations")]
+            GrantRefusal::Certificate(_) => "certificate",
+        }
+    }
+}
+
 impl std::fmt::Display for GrantRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

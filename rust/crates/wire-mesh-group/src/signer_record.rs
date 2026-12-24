@@ -91,6 +91,12 @@ impl From<StopClaims> for SignerClaims {
 
 impl SignerClaims {
     /// The group and the record that appointed the signers.
+    /// The group it is about.
+    #[must_use]
+    pub fn group(&self) -> GroupId {
+        self.office().0
+    }
+
     pub(crate) fn office(&self) -> (GroupId, RecordHash) {
         match self {
             SignerClaims::Statement(StatementClaims { group, term, .. })
