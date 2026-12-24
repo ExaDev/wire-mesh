@@ -58,7 +58,10 @@ pub const MAX_VOUCHES_PER_VOUCHER: usize = MAX_HELD / 8;
 pub const MAX_DEVICES_PER_MEMBER: usize = 4;
 
 /// The introductions of one member by one member, by token-id.
-type Vouches = BTreeMap<(DeviceId, DeviceId, Vec<u8>), (u64, CoseSign1)>;
+type Vouches = BTreeMap<VouchKey, (u64, CoseSign1)>;
+
+/// The voucher, the member introduced and the token-id.
+type VouchKey = (DeviceId, DeviceId, Vec<u8>);
 
 #[derive(Debug, Clone)]
 struct Device {
@@ -69,7 +72,7 @@ struct Device {
 
 /// The records a host holds about peers passed to it: at most [`MAX_HELD`] devices and as many introductions, [`MAX_DEVICES_PER_MEMBER`] devices of one member and [`MAX_VOUCHES_PER_VOUCHER`] introductions by one.
 ///
-/// When a new record finds no room, those that have expired or been revoked are dropped, and then those that count for nothing under the rules as they are: devices of members nobody reaches, and introductions by members whose introductions reach nobody. No signature is checked again for that.
+/// A new record beyond what one member or one voucher may hold takes the place of one of theirs that has expired or been revoked, or is refused. When all the room is taken, whatever has expired or been revoked is dropped, and then what counts for nothing under the rules as they are: devices of members nobody reaches, and introductions by members whose introductions reach nobody. No signature is checked again for that, except on a record that someone other than its issuer claims to have revoked.
 #[derive(Debug, Clone, Default)]
 pub struct Records {
     vouches: Vouches,
@@ -235,9 +238,20 @@ impl Records {
             }
         };
         let vouch_key = vouch.as_ref().map(|(key, _)| key);
-        if !self.has_room(member, device, vouch_key) {
-            self.make_room(verifier, clock, revocations, rules, groups)
+        let blocked = &rules.blocked;
+        if !self.within_own_limits(member, device, vouch_key) {
+            // What others hold is no reason to refuse this, so it is left alone.
+            let own = |of: &DeviceId| *of == member || vouch_key.is_some_and(|key| key.0 == *of);
+            self.drop_lapsed(verifier, clock, revocations, blocked, own)
                 .await;
+            if !self.within_own_limits(member, device, vouch_key) {
+                return Err(Refusal::Full);
+            }
+        }
+        if !self.has_room(member, device, vouch_key) {
+            self.drop_lapsed(verifier, clock, revocations, blocked, |_| true)
+                .await;
+            self.drop_unfollowed(rules, groups).await;
             if !self.has_room(member, device, vouch_key) {
                 return Err(Refusal::Full);
             }
@@ -267,46 +281,53 @@ impl Records {
         Ok(member)
     }
 
-    fn has_room(
+    /// Whether `device` of `member` and the introduction `vouch` keep to what one member and one voucher may hold.
+    fn within_own_limits(
         &self,
         member: DeviceId,
         device: DeviceId,
-        vouch: Option<&(DeviceId, DeviceId, Vec<u8>)>,
+        vouch: Option<&VouchKey>,
     ) -> bool {
         let device_fits = self.devices.contains_key(&(member, device))
-            || (self.devices.len() < MAX_HELD
-                && self.devices.keys().filter(|key| key.0 == member).count()
-                    < MAX_DEVICES_PER_MEMBER);
+            || self.devices.keys().filter(|key| key.0 == member).count() < MAX_DEVICES_PER_MEMBER;
         let vouch_fits = vouch.is_none_or(|new| {
             self.vouches.contains_key(new)
-                || (self.vouches.len() < MAX_HELD
-                    && self.vouches.keys().filter(|key| key.0 == new.0).count()
-                        < MAX_VOUCHES_PER_VOUCHER)
+                || self.vouches.keys().filter(|key| key.0 == new.0).count()
+                    < MAX_VOUCHES_PER_VOUCHER
         });
         device_fits && vouch_fits
     }
 
-    /// Drops what no longer holds, and then what counts for nothing under `rules`.
-    async fn make_room<P: Ord + Clone>(
+    /// Whether there is room for them beside everyone else's.
+    fn has_room(&self, member: DeviceId, device: DeviceId, vouch: Option<&VouchKey>) -> bool {
+        (self.devices.len() < MAX_HELD || self.devices.contains_key(&(member, device)))
+            && vouch
+                .is_none_or(|new| self.vouches.len() < MAX_HELD || self.vouches.contains_key(new))
+    }
+
+    /// Drops what has expired, was revoked or is blocked: of the devices of members that `of` picks, and of the introductions by them.
+    async fn drop_lapsed(
         &mut self,
         verifier: &dyn Identity,
         clock: &dyn Clock,
         revocations: &dyn RevocationCheck,
-        rules: &Rules<P>,
-        groups: &[&Freshness],
+        blocked: &BTreeSet<DeviceId>,
+        of: impl Fn(&DeviceId) -> bool,
     ) {
         let now = clock.now_unix_ms();
-        self.vouches.retain(|_, (expires, _)| *expires > now);
-        self.devices.retain(|_, held| held.expires > now);
         let mut lapsed = Vec::new();
-        for (key, (_, token)) in &self.vouches {
-            if match revoked(revocations, key.0, &key.2).await {
-                Revoked::No => false,
-                Revoked::ByItsIssuer => true,
-                Revoked::ByAnother => read_introduction(verifier, clock, revocations, token)
-                    .await
-                    .is_none(),
-            } {
+        for (key, (expires, token)) in self.vouches.iter().filter(|(key, _)| of(&key.0)) {
+            if *expires <= now
+                || blocked.contains(&key.0)
+                || blocked.contains(&key.1)
+                || match revoked(revocations, key.0, &key.2).await {
+                    Revoked::No => false,
+                    Revoked::ByItsIssuer => true,
+                    Revoked::ByAnother => read_introduction(verifier, clock, revocations, token)
+                        .await
+                        .is_none(),
+                }
+            {
                 lapsed.push(key.clone());
             }
         }
@@ -314,29 +335,36 @@ impl Records {
             self.vouches.remove(&key);
         }
         let mut lapsed = Vec::new();
-        for (key, held) in &self.devices {
+        for (key, held) in self.devices.iter().filter(|(key, _)| of(&key.0)) {
             let (member, device) = *key;
             let token_id = device_certificate_id(&member, &device);
-            if match revoked(revocations, member, &token_id).await {
-                Revoked::No => false,
-                Revoked::ByItsIssuer => true,
-                Revoked::ByAnother => verify_device_certificate(
-                    verifier,
-                    clock,
-                    revocations,
-                    &held.certificate,
-                    device,
-                )
-                .await
-                .is_err(),
-            } {
+            if held.expires <= now
+                || blocked.contains(&member)
+                || blocked.contains(&device)
+                || match revoked(revocations, member, &token_id).await {
+                    Revoked::No => false,
+                    Revoked::ByItsIssuer => true,
+                    Revoked::ByAnother => verify_device_certificate(
+                        verifier,
+                        clock,
+                        revocations,
+                        &held.certificate,
+                        device,
+                    )
+                    .await
+                    .is_err(),
+                }
+            {
                 lapsed.push(*key);
             }
         }
         for key in lapsed {
             self.devices.remove(&key);
         }
+    }
 
+    /// Drops what counts for nothing under `rules`.
+    async fn drop_unfollowed<P: Ord + Clone>(&mut self, rules: &Rules<P>, groups: &[&Freshness]) {
         let mut vouched = Vouched::new();
         for (voucher, introduced, _) in self.vouches.keys() {
             vouched.entry(*voucher).or_default().insert(*introduced);
@@ -351,16 +379,10 @@ impl Records {
             reached.extend(path.reached.into_keys());
             followed.extend(path.followed);
         }
-        self.devices.retain(|(member, device), _| {
-            reached.contains(member)
-                && !rules.blocked.contains(member)
-                && !rules.blocked.contains(device)
-        });
-        self.vouches.retain(|(voucher, introduced, _), _| {
-            followed.contains(voucher)
-                && !rules.blocked.contains(voucher)
-                && !rules.blocked.contains(introduced)
-        });
+        self.devices
+            .retain(|(member, _), _| reached.contains(member));
+        self.vouches
+            .retain(|(voucher, _, _), _| followed.contains(voucher));
     }
 
     /// The members the host may deal with now under `rules`: those it set rights for, and those a marked introducer reaches. A group introduces nobody unless it is among `groups` and its records are known to be current ([`Standing::Current`]).
