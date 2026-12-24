@@ -189,18 +189,32 @@ impl CoordinatorElection {
     }
 }
 
-/// Blind relay hub enforcing `residency_allow` region constraints before forwarding.
+/// What a capability token presented to a relay names as its audience.
+pub const RELAY_AUDIENCE: &str = "core/relay";
+
+/// Two peers in ascending order, so that a pair is the same whichever of them asks.
+type Pair = ([u8; 32], [u8; 32]);
+
+fn pair(one: [u8; 32], other: [u8; 32]) -> Pair {
+    (one.min(other), one.max(other))
+}
+
+/// A blind relay: it joins two peers connected to it by a circuit, whose data it passes on without reading, and refuses regions that `residency_allow` does not name.
+///
+/// Only the relay chooses a circuit's id. A peer learns it, and that its request was admitted, from an `inbound` frame that carries no data; a peer whose request is refused is told nothing.
 #[derive(Debug, Clone, Default)]
 pub struct RelayHub {
     pub allowed_regions: BTreeSet<String>,
     pub registered_relays: BTreeMap<[u8; 32], String>,
+    connected: BTreeSet<[u8; 32]>,
+    circuits: BTreeMap<[u8; 16], Pair>,
 }
 
 impl RelayHub {
     pub fn new(allowed_regions: impl IntoIterator<Item = String>) -> Self {
         Self {
             allowed_regions: allowed_regions.into_iter().collect(),
-            registered_relays: BTreeMap::new(),
+            ..Self::default()
         }
     }
 
@@ -214,6 +228,103 @@ impl RelayHub {
         }
         self.registered_relays.insert(relay_id, region);
         true
+    }
+
+    /// Records that `peer` has a connection to this relay on which frames can be sent to it.
+    pub fn connected(&mut self, peer: [u8; 32]) {
+        self.connected.insert(peer);
+    }
+
+    /// Ends every circuit of `peer`, whose connection has closed.
+    pub fn disconnected(&mut self, peer: &[u8; 32]) {
+        self.connected.remove(peer);
+        self.circuits
+            .retain(|_, (one, other)| one != peer && other != peer);
+    }
+
+    /// Whether `peer` is one end of an open circuit.
+    pub fn has_circuit(&self, peer: &[u8; 32]) -> bool {
+        self.circuits
+            .values()
+            .any(|(one, other)| one == peer || other == peer)
+    }
+
+    /// How many circuits are open.
+    pub fn circuits(&self) -> usize {
+        self.circuits.len()
+    }
+
+    /// Why no circuit may join `from_peer` and `target_peer` through `region`.
+    fn refusal(
+        &self,
+        from_peer: &[u8; 32],
+        target_peer: &[u8; 32],
+        region: &str,
+    ) -> Option<&'static str> {
+        if !self.check_region(region) {
+            Some("connect region denied by residency_allow")
+        } else if from_peer == target_peer {
+            Some("a circuit joins two peers")
+        } else if !self.connected.contains(from_peer) || !self.connected.contains(target_peer) {
+            Some("the target peer is not connected")
+        } else {
+            None
+        }
+    }
+
+    /// Joins two connected peers, and returns the frames that announce the circuit to each: the one the pair already has, or a new one with the id `fresh_id`, which the caller drew at random. Joins nothing when either peer is not connected or another pair has that id.
+    fn join(&mut self, one: [u8; 32], other: [u8; 32], fresh_id: [u8; 16]) -> Vec<KernelAction> {
+        let joined = pair(one, other);
+        let live = self
+            .circuits
+            .iter()
+            .find_map(|(id, held)| (*held == joined).then_some(*id));
+        let circuit_id = live.unwrap_or(fresh_id);
+        let taken = live.is_none() && self.circuits.contains_key(&fresh_id);
+        let absent = [one, other]
+            .iter()
+            .any(|peer| !self.connected.contains(peer));
+        if taken || absent || one == other {
+            return Vec::new();
+        }
+        self.circuits.insert(circuit_id, joined);
+        [(one, other), (other, one)]
+            .map(|(to_peer, from_peer)| inbound(to_peer, from_peer, circuit_id, Vec::new()))
+            .into()
+    }
+
+    /// The frame that passes `ciphertext` to the other peer of a circuit: `None` when there is no such circuit or `from_peer` is not one of its two. An empty one goes nowhere either, since that would read as an announcement.
+    fn forward(
+        &self,
+        from_peer: [u8; 32],
+        circuit_id: [u8; 16],
+        ciphertext: Vec<u8>,
+    ) -> Option<KernelAction> {
+        let (one, other) = *self.circuits.get(&circuit_id)?;
+        let to_peer = if from_peer == one {
+            other
+        } else if from_peer == other {
+            one
+        } else {
+            return None;
+        };
+        (!ciphertext.is_empty()).then(|| inbound(to_peer, from_peer, circuit_id, ciphertext))
+    }
+}
+
+fn inbound(
+    to_peer: [u8; 32],
+    from_peer: [u8; 32],
+    circuit_id: [u8; 16],
+    ciphertext: Vec<u8>,
+) -> KernelAction {
+    KernelAction::SendFrame {
+        to_peer,
+        frame: FramePayload::Relay(RelaySubFrame::Inbound {
+            from_peer,
+            circuit_id,
+            ciphertext,
+        }),
     }
 }
 
@@ -332,6 +443,20 @@ pub enum KernelEvent {
     SimulateNatDrop {
         stream_id: [u8; 16],
     },
+    /// This host can send frames to `peer`, which connected to it.
+    PeerConnected {
+        peer: [u8; 32],
+    },
+    /// The connection [`Self::PeerConnected`] told of has closed.
+    PeerDisconnected {
+        peer: [u8; 32],
+    },
+    /// Answers a [`KernelAction::CircuitRequested`] whose token this host verified, with an id it drew at random.
+    AdmitCircuit {
+        from_peer: [u8; 32],
+        target_peer: [u8; 32],
+        fresh_id: [u8; 16],
+    },
     /// A frame from `from_peer`, which must be the identity the connection authenticated and never one the frame states.
     FrameReceived {
         from_peer: [u8; 32],
@@ -356,6 +481,12 @@ pub enum KernelAction {
     RelayRejected {
         region: String,
         reason: String,
+    },
+    /// `from_peer` asks for a circuit to `target_peer`, and only its token is left to check: a token for [`RELAY_AUDIENCE`] that names `from_peer` as its subject.
+    CircuitRequested {
+        from_peer: [u8; 32],
+        target_peer: [u8; 32],
+        cap_cose1_cbor: Vec<u8>,
     },
     AdvertAccepted {
         peer_id: [u8; 32],
@@ -591,6 +722,13 @@ impl MeshKernel {
                     st.nat_dropped = true;
                 }
             }
+            KernelEvent::PeerConnected { peer } => self.relay_hub.connected(peer),
+            KernelEvent::PeerDisconnected { peer } => self.relay_hub.disconnected(&peer),
+            KernelEvent::AdmitCircuit {
+                from_peer,
+                target_peer,
+                fresh_id,
+            } => actions.extend(self.relay_hub.join(from_peer, target_peer, fresh_id)),
             KernelEvent::FrameReceived { from_peer, frame } => {
                 if self.is_late(&from_peer, &frame) {
                     // A peer still sending has not heard that the stream closed. Its other late frames need no answer.
@@ -700,15 +838,30 @@ impl MeshKernel {
                         });
                     }
                 }
-                RelaySubFrame::Connect { region, .. } => {
-                    if !self.relay_hub.check_region(&region) {
-                        actions.push(KernelAction::RelayRejected {
+                RelaySubFrame::Connect {
+                    target_peer,
+                    region,
+                    cap_cose1_cbor,
+                } => {
+                    let refused = self.relay_hub.refusal(&from_peer, &target_peer, &region);
+                    actions.push(match refused {
+                        Some(reason) => KernelAction::RelayRejected {
                             region,
-                            reason: String::from("connect region denied by residency_allow"),
-                        });
-                    }
+                            reason: String::from(reason),
+                        },
+                        None => KernelAction::CircuitRequested {
+                            from_peer,
+                            target_peer,
+                            cap_cose1_cbor,
+                        },
+                    });
                 }
-                RelaySubFrame::Data { .. } | RelaySubFrame::Inbound { .. } => {}
+                RelaySubFrame::Data {
+                    circuit_id,
+                    ciphertext,
+                } => actions.extend(self.relay_hub.forward(from_peer, circuit_id, ciphertext)),
+                // For the end of a circuit, which is not this state machine.
+                RelaySubFrame::Inbound { .. } => {}
             },
             FramePayload::Gossip(sub) => match sub {
                 GossipSubFrame::Advert { signed_advert_cbor } => {
@@ -1318,5 +1471,138 @@ mod tests {
         assert_eq!(register_from(&mut kernel, next, true), [closed]);
         assert_eq!(kernel.streams.len(), MAX_STREAMS_FROM_PEER + 1);
         assert!(kernel.streams.contains_key(&next) && kernel.streams.contains_key(&own));
+    }
+
+    const RELAYED: [u8; 16] = [0xC1; 16];
+    const A: [u8; 32] = [0xA1; 32];
+    const B: [u8; 32] = [0xB1; 32];
+    const C: [u8; 32] = [0xC1; 32];
+
+    fn relay_with(connected: &[[u8; 32]]) -> MeshKernel {
+        let mut kernel = MeshKernel::new([1; 32], 8, [String::from("uk-lon")]);
+        for peer in connected {
+            assert!(kernel
+                .handle_event(KernelEvent::PeerConnected { peer: *peer })
+                .is_empty());
+        }
+        kernel
+    }
+
+    fn connect_in(
+        kernel: &mut MeshKernel,
+        from: [u8; 32],
+        target_peer: [u8; 32],
+        region: &str,
+    ) -> Vec<KernelAction> {
+        let connect = RelaySubFrame::Connect {
+            target_peer,
+            region: String::from(region),
+            cap_cose1_cbor: vec![7],
+        };
+        receive(kernel, from, FramePayload::Relay(connect))
+    }
+
+    fn admit(
+        kernel: &mut MeshKernel,
+        from_peer: [u8; 32],
+        target_peer: [u8; 32],
+        fresh_id: [u8; 16],
+    ) -> Vec<KernelAction> {
+        kernel.handle_event(KernelEvent::AdmitCircuit {
+            from_peer,
+            target_peer,
+            fresh_id,
+        })
+    }
+
+    fn data(circuit_id: [u8; 16], ciphertext: &[u8]) -> FramePayload {
+        FramePayload::Relay(RelaySubFrame::Data {
+            circuit_id,
+            ciphertext: ciphertext.to_vec(),
+        })
+    }
+
+    #[test]
+    fn simultaneous_connects_share_one_circuit() {
+        let mut kernel = relay_with(&[A, B]);
+        for (from, to) in [(A, B), (B, A)] {
+            let requested = KernelAction::CircuitRequested {
+                from_peer: from,
+                target_peer: to,
+                cap_cose1_cbor: vec![7],
+            };
+            assert_eq!(connect_in(&mut kernel, from, to, "uk-lon"), [requested]);
+        }
+        let first = admit(&mut kernel, A, B, RELAYED);
+        let second = admit(&mut kernel, B, A, [0xC2; 16]);
+        let told = |to, from| inbound(to, from, RELAYED, Vec::new());
+        assert_eq!(first, [told(A, B), told(B, A)]);
+        assert_eq!(second, [told(B, A), told(A, B)]);
+        assert_eq!(kernel.relay_hub.circuits(), 1);
+        // Each end's data reaches the other, naming who sent it.
+        for (from, to) in [(A, B), (B, A)] {
+            assert_eq!(
+                receive(&mut kernel, from, data(RELAYED, b"sealed")),
+                [inbound(to, from, RELAYED, b"sealed".to_vec())]
+            );
+        }
+    }
+
+    #[test]
+    fn a_connect_that_is_not_admitted_allocates_and_announces_nothing() {
+        let mut kernel = relay_with(&[A, B]);
+        for (what, from, target, region) in [
+            ("a target that is not connected", A, C, "uk-lon"),
+            ("a sender with no connection to answer on", C, A, "uk-lon"),
+            ("the sender itself", A, A, "uk-lon"),
+            ("a region this relay may not serve", A, B, "us-east"),
+        ] {
+            let answer = connect_in(&mut kernel, from, target, region);
+            assert!(
+                matches!(answer[..], [KernelAction::RelayRejected { .. }]),
+                "{what}: {answer:?}"
+            );
+        }
+        // The target may go while the token is being checked.
+        assert_eq!(connect_in(&mut kernel, A, B, "uk-lon").len(), 1);
+        kernel.handle_event(KernelEvent::PeerDisconnected { peer: B });
+        assert_eq!(admit(&mut kernel, A, B, RELAYED), []);
+        assert_eq!(kernel.relay_hub.circuits(), 0);
+    }
+
+    #[test]
+    fn data_goes_only_between_the_two_peers_of_a_live_circuit() {
+        let mut kernel = relay_with(&[A, B, C]);
+        admit(&mut kernel, A, B, RELAYED);
+        for (what, from, frame) in [
+            ("an unknown circuit", A, data([9; 16], b"sealed")),
+            ("a sender outside the pair", C, data(RELAYED, b"sealed")),
+            ("what would read as an announcement", A, data(RELAYED, b"")),
+        ] {
+            assert_eq!(receive(&mut kernel, from, frame), [], "{what}");
+        }
+        // Nor can another pair be given an id that is in use.
+        assert_eq!(admit(&mut kernel, A, C, RELAYED), []);
+        assert_eq!(kernel.relay_hub.circuits(), 1);
+    }
+
+    #[test]
+    fn a_circuit_ends_when_either_peer_disconnects() {
+        for gone in [A, B] {
+            let mut kernel = relay_with(&[A, B, C]);
+            admit(&mut kernel, A, B, RELAYED);
+            admit(&mut kernel, A, C, [0xC2; 16]);
+            kernel.handle_event(KernelEvent::PeerDisconnected { peer: gone });
+            assert_eq!(kernel.relay_hub.circuits(), usize::from(gone == B));
+            kernel.handle_event(KernelEvent::PeerConnected { peer: gone });
+            for from in [A, B] {
+                assert_eq!(receive(&mut kernel, from, data(RELAYED, b"sealed")), []);
+            }
+            // The next connect makes a circuit of its own.
+            assert_eq!(
+                admit(&mut kernel, B, A, [0xC3; 16])[0],
+                inbound(B, A, [0xC3; 16], Vec::new())
+            );
+        }
     }
 }
