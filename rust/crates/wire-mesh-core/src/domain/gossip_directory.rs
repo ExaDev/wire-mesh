@@ -118,6 +118,10 @@ impl GossipDirectory {
             Some(at) if advert.snapshot_seconds < self.entries[at].advert.snapshot_seconds => {
                 return AdvertOutcome::Older(device);
             }
+            // Byte for byte what was already verified: a hub re-sends its whole directory, so checking it again would cost a signature check per device each time.
+            Some(at) if self.entries[at].advert == *advert => {
+                return AdvertOutcome::Admitted(device);
+            }
             None if self.entries.len() >= MAX_DIRECTORY_DEVICES => {
                 return AdvertOutcome::Refused(device, AdvertRefusal::DirectoryFull);
             }
@@ -430,5 +434,89 @@ mod tests {
                 AdvertRefusal::DirectoryFull
             )]
         );
+    }
+}
+
+#[cfg(test)]
+mod unchanged_advert_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use wire_mesh_wire::identity::IdentityKey;
+    use wire_mesh_wire::value::CanonicalMap;
+
+    use super::*;
+    use crate::adapters::node_identity::NodeIdentity;
+    use crate::domain::peer_advert::sign_peer_advert;
+    use crate::ports::CoreError;
+
+    /// Counts signature checks and passes everything on to a real identity.
+    struct Counting(NodeIdentity, AtomicUsize);
+
+    #[async_trait]
+    impl Identity for Counting {
+        fn device_id(&self) -> &DeviceId {
+            self.0.device_id()
+        }
+        fn identity_key(&self) -> &IdentityKey {
+            self.0.identity_key()
+        }
+        async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, CoreError> {
+            self.0.sign(message).await
+        }
+        async fn verify(
+            &self,
+            key: &IdentityKey,
+            message: &[u8],
+            signature: &[u8],
+        ) -> Result<bool, CoreError> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.verify(key, message, signature).await
+        }
+        fn derive_device_id(&self, public_key: &[u8]) -> DeviceId {
+            self.0.derive_device_id(public_key)
+        }
+    }
+
+    async fn advert(identity: &NodeIdentity, snapshot_seconds: i64) -> PeerAdvert {
+        let mut advert = PeerAdvert {
+            device: *identity.device_id(),
+            addresses: vec!["203.0.113.5:4433".to_owned()],
+            snapshot_seconds,
+            identity_key: identity.identity_key().clone(),
+            signature: Vec::new(),
+            extra: CanonicalMap::new(),
+        };
+        sign_peer_advert(identity, &mut advert).await.expect("sign");
+        advert
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_advert_is_verified_once_and_a_forged_or_newer_one_every_time() {
+        let checker = Counting(NodeIdentity::generate_es256(), AtomicUsize::new(0));
+        let sender = NodeIdentity::generate_es256();
+        let mut directory = GossipDirectory::new();
+        let first = advert(&sender, 100).await;
+        let frame = |peer: &PeerAdvert| GossipFrame {
+            peers: vec![peer.clone()],
+        };
+
+        for _ in 0..3 {
+            let outcome = directory.apply(&checker, &frame(&first)).await;
+            assert_eq!(outcome, [AdvertOutcome::Admitted(first.device)]);
+        }
+        assert_eq!(checker.1.load(Ordering::SeqCst), 1);
+
+        // Same device and time but other content must still be verified, and refused.
+        let mut forged = first.clone();
+        forged.addresses = vec!["198.51.100.9:4433".to_owned()];
+        let outcome = directory.apply(&checker, &frame(&forged)).await;
+        assert!(matches!(outcome[..], [AdvertOutcome::Refused(..)]));
+        assert_eq!(directory.entries()[0].advert, first);
+
+        let newer = advert(&sender, 101).await;
+        directory.apply(&checker, &frame(&newer)).await;
+        assert_eq!(directory.entries()[0].advert, newer);
+        assert_eq!(checker.1.load(Ordering::SeqCst), 3);
     }
 }
