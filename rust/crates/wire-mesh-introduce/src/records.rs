@@ -7,8 +7,8 @@ use wire_mesh_core::domain::gossip_directory::{is_admissible_length, MAX_DIRECTO
 use wire_mesh_core::domain::mint::MAX_EXACT_INTEGER;
 use wire_mesh_core::domain::{verify_peer_advert, PeerAdvertVerdict, RevocationCheck};
 use wire_mesh_core::ports::{Clock, Identity};
-use wire_mesh_group::Group;
-use wire_mesh_invite::{verify_device_certificate, CredentialRefusal};
+use wire_mesh_group::{Freshness, Group, Standing};
+use wire_mesh_invite::{device_certificate_id, verify_device_certificate, CredentialRefusal};
 use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::tokens::CoseSign1;
 use wire_mesh_wire::transport::PeerAdvert;
@@ -69,7 +69,7 @@ struct Device {
 
 /// The records a host holds about peers passed to it: at most [`MAX_HELD`] devices and as many introductions, [`MAX_DEVICES_PER_MEMBER`] devices of one member and [`MAX_VOUCHES_PER_VOUCHER`] introductions by one.
 ///
-/// When a new record finds no room, those that have expired or been revoked are dropped, and then those about members the rules as they are do not reach.
+/// When a new record finds no room, those that have expired or been revoked are dropped, and then those that count for nothing under the rules as they are: devices of members nobody reaches, and introductions by members whose introductions reach nobody. No signature is checked again for that.
 #[derive(Debug, Clone, Default)]
 pub struct Records {
     vouches: Vouches,
@@ -80,39 +80,110 @@ pub struct Records {
 /// What one path of introductions gives each member it reaches.
 type Reached<P> = BTreeMap<DeviceId, BTreeSet<P>>;
 
+/// Whom each member introduces.
+type Vouched = BTreeMap<DeviceId, BTreeSet<DeviceId>>;
+
+/// Where one introducer's path leads.
+struct Path<P> {
+    introducer: Introducer,
+    reached: Reached<P>,
+    /// Those reached whose own introductions the path follows. At its last hop it follows none.
+    followed: BTreeSet<DeviceId>,
+}
+
 /// Everyone reached from `first` in at most `depth` introductions, each with no more than `cap` or than the member that introduced it holds.
 fn walk<P: Ord + Clone>(
     rules: &Rules<P>,
-    vouched: &BTreeMap<DeviceId, BTreeSet<DeviceId>>,
+    vouched: &Vouched,
+    introducer: Introducer,
     first: &BTreeSet<DeviceId>,
     cap: &BTreeSet<P>,
     depth: NonZeroU8,
-) -> Reached<P> {
-    let mut reached = Reached::new();
+) -> Path<P> {
+    let mut path = Path {
+        introducer,
+        reached: Reached::new(),
+        followed: BTreeSet::new(),
+    };
     let mut hop: Reached<P> = first
         .iter()
         .filter(|member| !rules.blocked.contains(member))
         .map(|member| (*member, cap.clone()))
         .collect();
-    for _ in 0..depth.get() {
+    for left in (0..depth.get()).rev() {
         let mut next = Reached::new();
         for (member, rights) in hop {
-            let holds = rules.direct.get(&member).unwrap_or(&rights);
-            let passes: BTreeSet<P> = cap.intersection(holds).cloned().collect();
-            for introduced in vouched.get(&member).into_iter().flatten() {
-                if !rules.blocked.contains(introduced) {
-                    next.entry(*introduced).or_default().extend(passes.clone());
+            if left > 0 {
+                path.followed.insert(member);
+                let holds = rules.direct.get(&member).unwrap_or(&rights);
+                let passes: BTreeSet<P> = cap.intersection(holds).cloned().collect();
+                for introduced in vouched.get(&member).into_iter().flatten() {
+                    if !rules.blocked.contains(introduced) {
+                        next.entry(*introduced).or_default().extend(passes.clone());
+                    }
                 }
             }
-            reached.entry(member).or_default().extend(rights);
+            path.reached.entry(member).or_default().extend(rights);
         }
         hop = next;
     }
-    reached
+    path
+}
+
+/// The path of every introducer that `rules` mark and do not block. A group's starts from its members, and only if it is among `groups`.
+fn paths<P: Ord + Clone>(rules: &Rules<P>, vouched: &Vouched, groups: &[Group]) -> Vec<Path<P>> {
+    let mut paths = Vec::new();
+    for (introducer, marked) in &rules.introducers {
+        let Some(first) = vouched.get(introducer) else {
+            continue;
+        };
+        if rules.blocked.contains(introducer) {
+            continue;
+        }
+        let cap = match rules.direct.get(introducer) {
+            Some(holds) => marked.rights.intersection(holds).cloned().collect(),
+            None => BTreeSet::new(),
+        };
+        let introducer = Introducer::Peer(*introducer);
+        paths.push(walk(rules, vouched, introducer, first, &cap, marked.depth));
+    }
+    for group in groups {
+        let Some(rule) = rules.groups.get(&group.id()) else {
+            continue;
+        };
+        let marked = &rule.introduced;
+        let cap = marked.rights.intersection(&rule.holds).cloned().collect();
+        let introducer = Introducer::Group(group.id());
+        let first = group.members();
+        paths.push(walk(rules, vouched, introducer, &first, &cap, marked.depth));
+    }
+    paths
+}
+
+/// What the revocations say of a token whose own signature was checked when it was taken.
+enum Revoked {
+    No,
+    ByItsIssuer,
+    /// Another says so on authority of its own, which only a check of the whole token can tell.
+    ByAnother,
+}
+
+async fn revoked(revocations: &dyn RevocationCheck, issuer: DeviceId, token_id: &[u8]) -> Revoked {
+    // A store that cannot answer is no reason to forget a record. It is asked again before the record is relied on.
+    let Ok(entries) = revocations.entries_for(token_id).await else {
+        return Revoked::No;
+    };
+    if entries.iter().any(|entry| entry.issuer == issuer) {
+        Revoked::ByItsIssuer
+    } else if entries.iter().any(|entry| entry.authorization.is_some()) {
+        Revoked::ByAnother
+    } else {
+        Revoked::No
+    }
 }
 
 impl Records {
-    /// Takes what `passed` holds if it proves itself, whoever passed it on. Whether it introduces anyone is for [`Records::peers`]. `verifier` lends its signature check and nothing of its own.
+    /// Takes what `passed` holds if it proves itself, whoever passed it on. Whether it introduces anyone is for [`Records::peers`]. `verifier` lends its signature check and nothing of its own. `groups` say which records to keep when there is no room, for which a group's records need not be current.
     ///
     /// Returns the member it is about.
     ///
@@ -125,7 +196,7 @@ impl Records {
         clock: &dyn Clock,
         revocations: &dyn RevocationCheck,
         rules: &Rules<P>,
-        groups: &[&Group],
+        groups: &[&Freshness],
         passed: Passed,
     ) -> Result<DeviceId, Refusal> {
         let Passed {
@@ -215,21 +286,27 @@ impl Records {
         device_fits && vouch_fits
     }
 
-    /// Drops what no longer holds, and then what is about members `rules` do not reach.
+    /// Drops what no longer holds, and then what counts for nothing under `rules`.
     async fn make_room<P: Ord + Clone>(
         &mut self,
         verifier: &dyn Identity,
         clock: &dyn Clock,
         revocations: &dyn RevocationCheck,
         rules: &Rules<P>,
-        groups: &[&Group],
+        groups: &[&Freshness],
     ) {
+        let now = clock.now_unix_ms();
+        self.vouches.retain(|_, (expires, _)| *expires > now);
+        self.devices.retain(|_, held| held.expires > now);
         let mut lapsed = Vec::new();
         for (key, (_, token)) in &self.vouches {
-            if read_introduction(verifier, clock, revocations, token)
-                .await
-                .is_none()
-            {
+            if match revoked(revocations, key.0, &key.2).await {
+                Revoked::No => false,
+                Revoked::ByItsIssuer => true,
+                Revoked::ByAnother => read_introduction(verifier, clock, revocations, token)
+                    .await
+                    .is_none(),
+            } {
                 lapsed.push(key.clone());
             }
         }
@@ -238,9 +315,21 @@ impl Records {
         }
         let mut lapsed = Vec::new();
         for (key, held) in &self.devices {
-            let certified =
-                verify_device_certificate(verifier, clock, revocations, &held.certificate, key.1);
-            if certified.await.is_err() {
+            let (member, device) = *key;
+            let token_id = device_certificate_id(&member, &device);
+            if match revoked(revocations, member, &token_id).await {
+                Revoked::No => false,
+                Revoked::ByItsIssuer => true,
+                Revoked::ByAnother => verify_device_certificate(
+                    verifier,
+                    clock,
+                    revocations,
+                    &held.certificate,
+                    device,
+                )
+                .await
+                .is_err(),
+            } {
                 lapsed.push(*key);
             }
         }
@@ -248,32 +337,33 @@ impl Records {
             self.devices.remove(&key);
         }
 
-        let mut vouched: BTreeMap<DeviceId, BTreeSet<DeviceId>> = BTreeMap::new();
+        let mut vouched = Vouched::new();
         for (voucher, introduced, _) in self.vouches.keys() {
             vouched.entry(*voucher).or_default().insert(*introduced);
         }
+        let mut held = Vec::new();
+        for freshness in groups {
+            held.push(freshness.standing_group().await.0);
+        }
         let mut reached: BTreeSet<DeviceId> = rules.direct.keys().copied().collect();
-        for (introducer, marked) in &rules.introducers {
-            if let Some(first) = vouched.get(introducer) {
-                let none = BTreeSet::<P>::new();
-                reached.extend(walk(rules, &vouched, first, &none, marked.depth).into_keys());
-            }
+        let mut followed: BTreeSet<DeviceId> = rules.introducers.keys().copied().collect();
+        for path in paths(rules, &vouched, &held) {
+            reached.extend(path.reached.into_keys());
+            followed.extend(path.followed);
         }
-        for group in groups {
-            if let Some(rule) = rules.groups.get(&group.id()) {
-                let none = BTreeSet::<P>::new();
-                let depth = rule.introduced.depth;
-                reached.extend(walk(rules, &vouched, &group.members(), &none, depth).into_keys());
-            }
-        }
-        self.devices
-            .retain(|(member, _), _| reached.contains(member));
-        self.vouches.retain(|(voucher, _, _), _| {
-            rules.introducers.contains_key(voucher) || reached.contains(voucher)
+        self.devices.retain(|(member, device), _| {
+            reached.contains(member)
+                && !rules.blocked.contains(member)
+                && !rules.blocked.contains(device)
+        });
+        self.vouches.retain(|(voucher, introduced, _), _| {
+            followed.contains(voucher)
+                && !rules.blocked.contains(voucher)
+                && !rules.blocked.contains(introduced)
         });
     }
 
-    /// The members the host may deal with now under `rules`: those it set rights for, and those a marked introducer reaches. A group is asked only if it is among `groups`.
+    /// The members the host may deal with now under `rules`: those it set rights for, and those a marked introducer reaches. A group introduces nobody unless it is among `groups` and its records are known to be current ([`Standing::Current`]).
     ///
     /// A member named in [`Rules::direct`] has exactly those rights. Another has what the paths that reach it give together, and is listed only while a device of its own can be shown. A revocation store that cannot answer leaves whatever it was asked about out.
     pub async fn peers<P: Ord + Clone>(
@@ -282,9 +372,9 @@ impl Records {
         clock: &dyn Clock,
         revocations: &dyn RevocationCheck,
         rules: &Rules<P>,
-        groups: &[&Group],
+        groups: &[&Freshness],
     ) -> BTreeMap<DeviceId, Peer<P>> {
-        let mut vouched: BTreeMap<DeviceId, BTreeSet<DeviceId>> = BTreeMap::new();
+        let mut vouched = Vouched::new();
         for (_, token) in self.vouches.values() {
             if let Some(vouch) = read_introduction(verifier, clock, revocations, token).await {
                 if !rules.blocked.contains(&vouch.voucher) {
@@ -296,37 +386,13 @@ impl Records {
             }
         }
 
-        let mut paths: Vec<(Introducer, Reached<P>)> = Vec::new();
-        for (introducer, marked) in &rules.introducers {
-            let Some(first) = vouched.get(introducer) else {
-                continue;
-            };
-            let cap = match rules.direct.get(introducer) {
-                Some(holds) => marked.rights.intersection(holds).cloned().collect(),
-                None => BTreeSet::new(),
-            };
-            let reached = walk(rules, &vouched, first, &cap, marked.depth);
-            paths.push((Introducer::Peer(*introducer), reached));
+        let mut current = Vec::new();
+        for freshness in groups {
+            if let (group, Standing::Current { .. }) = freshness.standing_group().await {
+                current.push(group);
+            }
         }
-        for group in groups {
-            let Some(rule) = rules.groups.get(&group.id()) else {
-                continue;
-            };
-            let cap = rule
-                .introduced
-                .rights
-                .intersection(&rule.holds)
-                .cloned()
-                .collect();
-            let reached = walk(
-                rules,
-                &vouched,
-                &group.members(),
-                &cap,
-                rule.introduced.depth,
-            );
-            paths.push((Introducer::Group(group.id()), reached));
-        }
+        let paths = paths(rules, &vouched, &current);
 
         let mut adverts: BTreeMap<DeviceId, Vec<PeerAdvert>> = BTreeMap::new();
         for ((member, device), held) in &self.devices {
@@ -344,8 +410,8 @@ impl Records {
         }
 
         let mut peers: BTreeMap<DeviceId, Peer<P>> = BTreeMap::new();
-        for (introducer, reached) in paths {
-            for (member, rights) in reached {
+        for path in paths {
+            for (member, rights) in path.reached {
                 if !adverts.contains_key(&member) {
                     continue;
                 }
@@ -355,7 +421,7 @@ impl Records {
                     adverts: Vec::new(),
                 });
                 peer.rights.extend(rights);
-                peer.introduced_by.insert(introducer);
+                peer.introduced_by.insert(path.introducer);
             }
         }
         for (member, rights) in &rules.direct {

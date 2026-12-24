@@ -2,20 +2,24 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU8;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use wire_mesh_core::adapters::{NodeIdentity, SystemClock};
+use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity, SystemClock};
 use wire_mesh_core::domain::mint::mint_revocation_entry;
 use wire_mesh_core::domain::peer_advert::sign_peer_advert;
 use wire_mesh_core::domain::RevocationView;
-use wire_mesh_core::ports::{Clock, Identity};
-use wire_mesh_group::{Action, AdminClaims, Claims, EntryClaims, Group, Record, Terms};
+use wire_mesh_core::ports::{Clock, CoreError, Identity};
+use wire_mesh_group::{
+    Action, AdminClaims, Claims, EntryClaims, Freshness, GroupStore, Record, Signer, Terms,
+};
 use wire_mesh_introduce::{
     mint_introduction, GroupIntroducer, Introducer, Marked, Passed, Peer, Records, Refusal, Rules,
     MAX_DEVICES_PER_MEMBER, MAX_HELD, MAX_VOUCHES_PER_VOUCHER,
 };
 use wire_mesh_invite::issue_device_certificate;
-use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_wire::identity::{DeviceId, IdentityKey};
 use wire_mesh_wire::transport::PeerAdvert;
 use wire_mesh_wire::value::CanonicalMap;
 
@@ -148,14 +152,25 @@ impl Host {
     }
 
     async fn take_at(&mut self, clock: &dyn Clock, passed: &Passed) -> Result<DeviceId, Refusal> {
+        let verifier = NodeIdentity::generate_ed25519();
+        self.take_with(&verifier, clock, &[], passed).await
+    }
+
+    async fn take_with(
+        &mut self,
+        verifier: &dyn Identity,
+        clock: &dyn Clock,
+        groups: &[&Freshness],
+        passed: &Passed,
+    ) -> Result<DeviceId, Refusal> {
         let passed = Passed::decode(&passed.encode()).expect("read back");
         self.records
             .take(
-                &NodeIdentity::generate_ed25519(),
+                verifier,
                 clock,
                 &self.revocations,
                 &self.rules,
-                &[],
+                groups,
                 passed,
             )
             .await
@@ -164,7 +179,7 @@ impl Host {
     async fn peers_at(
         &self,
         clock: &dyn Clock,
-        groups: &[&Group],
+        groups: &[&Freshness],
     ) -> BTreeMap<DeviceId, Peer<May>> {
         self.records
             .peers(
@@ -394,53 +409,106 @@ async fn signed(signer: &NodeIdentity, claims: impl Into<Claims>) -> Record {
     Record::sign(signer, claims.into()).await.expect("sign")
 }
 
-/// A group of two admins that admits by both, and the hosts' copy of it.
-async fn group(admins: &[NodeIdentity; 2]) -> Group {
-    let mut terms = Terms::new(
-        admins.iter().map(|admin| admin.identity_key().clone()),
-        2,
-        [*admins[0].device_id()],
-    );
-    terms.member_threshold = 2;
-    let claims = AdminClaims::founding([7; 16], terms);
-    let mut founding = signed(&admins[0], claims.clone()).await;
-    assert!(founding.merge(&signed(&admins[1], claims).await));
-    Group::found(&admins[0], founding.group(), founding.clone())
-        .await
-        .expect("found")
+/// A group of two admins that admits by both and whose first admin signs its statements, as one host keeps it.
+struct Kept {
+    admins: [Arc<NodeIdentity>; 2],
+    freshness: Arc<Freshness>,
+    clock: Arc<Shifted>,
 }
 
-async fn entry(
-    group: &mut Group,
-    admin: &NodeIdentity,
-    previous: Option<&Record>,
-    member: DeviceId,
-    action: Action,
-) -> Record {
-    let record = signed(
-        admin,
-        EntryClaims {
-            group: group.id(),
+/// The system's time, moved forward by what a test sets.
+#[derive(Default)]
+struct Shifted(std::sync::atomic::AtomicU64);
+
+impl Clock for Shifted {
+    fn now_unix_ms(&self) -> u64 {
+        SystemClock.now_unix_ms() + self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl Kept {
+    async fn found() -> Self {
+        let admins = [(); 2].map(|()| Arc::new(NodeIdentity::generate_ed25519()));
+        let mut terms = Terms::new(
+            admins.iter().map(|admin| admin.identity_key().clone()),
+            2,
+            [*admins[0].device_id()],
+        );
+        terms.member_threshold = 2;
+        let claims = AdminClaims::founding([7; 16], terms);
+        let mut founding = signed(&admins[0], claims.clone()).await;
+        assert!(founding.merge(&signed(&admins[1], claims).await));
+        let verifier = Arc::clone(&admins[0]) as Arc<dyn Identity>;
+        let storage = Arc::new(MemoryStorage::new());
+        let store = GroupStore::found(storage, verifier, founding.group(), founding).await;
+        let clock = Arc::new(Shifted::default());
+        let reading = Arc::clone(&clock) as Arc<dyn Clock>;
+        let freshness = Freshness::open(Arc::new(store.expect("found")), reading).await;
+        Kept {
+            admins,
+            freshness: Arc::new(freshness.expect("open")),
+            clock,
+        }
+    }
+
+    fn id(&self) -> wire_mesh_group::GroupId {
+        self.freshness.store().id()
+    }
+
+    /// Has the signer state what the group's records are, for `HOUR`.
+    async fn state(&self) {
+        let key = Arc::clone(&self.admins[0]) as Arc<dyn Identity>;
+        let signer = Signer::new(key, Arc::clone(&self.freshness), HOUR);
+        let claims = signer.propose().await.expect("propose");
+        let statement = signer.sign(&claims).await.expect("sign");
+        let accepted = self.freshness.accept(&statement.encode()).await;
+        accepted.expect("a statement");
+    }
+
+    /// Has the admin `by` say `action` of `member`, after its own entry `previous`.
+    async fn entry(
+        &self,
+        by: usize,
+        previous: Option<&Record>,
+        member: DeviceId,
+        action: Action,
+    ) -> Record {
+        let admin = &self.admins[by];
+        let claims = EntryClaims {
+            group: self.id(),
             admin: *admin.device_id(),
-            number: previous.map_or(0, |_| 1),
+            number: match previous.map(Record::claims) {
+                Some(Claims::Entry(entry)) => entry.number + 1,
+                _ => 0,
+            },
             previous: previous.map(Record::hash),
             member,
             action,
-        },
-    )
-    .await;
-    group.accept(admin, record.clone()).await.expect("take");
-    record
+        };
+        let record = signed(admin, claims).await;
+        let accepted = self.freshness.store().accept(&record.encode()).await;
+        accepted.expect("take");
+        record
+    }
+
+    /// Has both admins admit `members`.
+    async fn admit(&self, members: &[Person]) {
+        for by in 0..2 {
+            let mut previous = None;
+            for member in members {
+                let admit = Action::Admit {
+                    removals: BTreeSet::new(),
+                };
+                previous = Some(self.entry(by, previous.as_ref(), member.id(), admit).await);
+            }
+        }
+    }
 }
 
 #[tokio::test]
 async fn a_marked_groups_admins_introduce_those_they_have_admitted() {
-    let admins = [
-        NodeIdentity::generate_ed25519(),
-        NodeIdentity::generate_ed25519(),
-    ];
     let b = Person::new();
-    let mut group = group(&admins).await;
+    let group = Kept::found().await;
     let mut host = Host::new();
     host.rules.groups.insert(
         group.id(),
@@ -454,15 +522,16 @@ async fn a_marked_groups_admins_introduce_those_they_have_admitted() {
         removals: BTreeSet::new(),
     };
 
-    let first = entry(&mut group, &admins[0], None, b.id(), admit.clone()).await;
+    let first = group.entry(0, None, b.id(), admit.clone()).await;
     assert!(!host
-        .peers_at(&SystemClock, &[&group])
+        .peers_at(&SystemClock, &[&group.freshness])
         .await
         .contains_key(&b.id()));
 
-    entry(&mut group, &admins[1], None, b.id(), admit).await;
+    group.entry(1, None, b.id(), admit).await;
+    group.state().await;
     let peer = host
-        .peers_at(&SystemClock, &[&group])
+        .peers_at(&SystemClock, &[&group.freshness])
         .await
         .remove(&b.id())
         .expect("known");
@@ -472,11 +541,137 @@ async fn a_marked_groups_admins_introduce_those_they_have_admitted() {
         BTreeSet::from([Introducer::Group(group.id())])
     );
 
-    entry(&mut group, &admins[0], Some(&first), b.id(), Action::Remove).await;
+    group.entry(0, Some(&first), b.id(), Action::Remove).await;
     assert!(!host
-        .peers_at(&SystemClock, &[&group])
+        .peers_at(&SystemClock, &[&group.freshness])
         .await
         .contains_key(&b.id()));
+}
+
+#[tokio::test]
+async fn a_group_whose_records_are_not_known_to_be_current_introduces_nobody() {
+    let members = [Person::new()];
+    let group = Kept::found().await;
+    group.admit(&members).await;
+    let mut host = Host::new();
+    host.rules
+        .groups
+        .insert(group.id(), introducing(&[May::Storage]));
+    host.take(&members[0].passed().await).await.expect("take");
+    let known = || async {
+        let peers = host.peers_at(&SystemClock, &[&group.freshness]).await;
+        peers.contains_key(&members[0].id())
+    };
+    assert!(!known().await);
+    group.state().await;
+    assert!(known().await);
+    let hour = u64::try_from(HOUR.as_millis()).expect("fits");
+    group.clock.0.store(hour, Ordering::SeqCst);
+    assert!(!known().await);
+}
+
+/// A group that holds `rights` and whose members get them.
+fn introducing(rights: &[May]) -> GroupIntroducer<May> {
+    GroupIntroducer {
+        holds: set(rights),
+        introduced: Marked::new(set(rights)),
+    }
+}
+
+#[tokio::test]
+async fn introductions_that_no_path_follows_make_way_for_a_marked_introducers_peer() {
+    let (a, b) = (Person::new(), Person::new());
+    let mut host = Host::trusting(&a, &[May::Models], &[May::Models]);
+    let members: Vec<Person> = (0..MAX_HELD / MAX_VOUCHES_PER_VOUCHER)
+        .map(|_| Person::new())
+        .collect();
+    let group = Kept::found().await;
+    group.admit(&members).await;
+    host.rules
+        .groups
+        .insert(group.id(), introducing(&[May::Models]));
+    // Set by name, which marks nobody as an introducer either.
+    host.rules
+        .direct
+        .insert(members[0].id(), set(&[May::Models]));
+    let verifier = NodeIdentity::generate_ed25519();
+    let known = [&*group.freshness];
+    // One member introduced many times over, so that the introductions fill their room before the devices do.
+    let friend = Person::new();
+    for member in &members {
+        for number in 0..MAX_VOUCHES_PER_VOUCHER {
+            let token_id = number.to_be_bytes();
+            let passed = friend.passed_with(member, &token_id, HOUR).await;
+            let taken = host.take_with(&verifier, &SystemClock, &known, &passed);
+            taken.await.expect("take");
+        }
+    }
+    let passed = b.passed_by(&a).await;
+    let taken = host.take_with(&verifier, &SystemClock, &known, &passed);
+    assert_eq!(taken.await, Ok(b.id()));
+    assert_eq!(host.rights(&b).await, Some(set(&[May::Models])));
+}
+
+/// Counts the signatures it is asked to check.
+struct Counting(NodeIdentity, AtomicUsize);
+
+#[async_trait::async_trait]
+impl Identity for Counting {
+    fn device_id(&self) -> &DeviceId {
+        self.0.device_id()
+    }
+
+    fn identity_key(&self) -> &IdentityKey {
+        self.0.identity_key()
+    }
+
+    async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, CoreError> {
+        self.0.sign(message).await
+    }
+
+    async fn verify(
+        &self,
+        key: &IdentityKey,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<bool, CoreError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.verify(key, message, signature).await
+    }
+
+    fn derive_device_id(&self, public_key: &[u8]) -> DeviceId {
+        self.0.derive_device_id(public_key)
+    }
+}
+
+#[tokio::test]
+async fn a_record_that_finds_no_room_has_no_signature_checked_but_its_own() {
+    let (a, one) = (Person::new(), Person::new());
+    let mut host = Host::trusting(&a, &[May::Models], &[May::Models]);
+    let verifier = Counting(NodeIdentity::generate_ed25519(), AtomicUsize::new(0));
+    let first = one.passed_by(&a).await;
+    let taken = host.take_with(&verifier, &SystemClock, &[], &first).await;
+    taken.expect("take");
+    let its_own = verifier.1.swap(0, Ordering::SeqCst);
+    assert!(its_own > 0);
+    for _ in 1..MAX_VOUCHES_PER_VOUCHER {
+        host.take(&Person::new().passed_by(&a).await)
+            .await
+            .expect("take");
+    }
+    let more = Person::new().passed_by(&a).await;
+    let taken = host.take_with(&verifier, &SystemClock, &[], &more).await;
+    assert_eq!(taken, Err(Refusal::Full));
+    assert_eq!(verifier.1.load(Ordering::SeqCst), its_own);
+
+    // A revoked one makes way all the same.
+    let entry = mint_revocation_entry(&a.member, b"one".to_vec(), SystemClock.now_unix_ms());
+    let entry = entry.await.expect("revocation");
+    let admitted = host.revocations.verify_and_insert(&entry, &a.member).await;
+    admitted.expect("admitted");
+    host.take(&Person::new().passed_with(&a, b"two", HOUR).await)
+        .await
+        .expect("take");
 }
 
 /// Fills `host` with as many members as it holds devices of, each passing itself on.
