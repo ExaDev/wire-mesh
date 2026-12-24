@@ -108,6 +108,16 @@ The outcomes are written by hand from the rules of the session, never produced b
 - `hub_names`: the name a hub goes by for an address a client dialled, or `null` when the address names no host.
 - `verdicts`: a challenge and a proof, by the names of their vectors, with the names the hub goes by, the exact bytes the signature must cover, the device the proof's key belongs to and the outcome: `proven`, `other-hub` or `bad-signature`.
 
+## groups.v1.json
+
+`groups.v1.json` pins the records of a group and who is a member by them (`conformance/spec/groups.md`). Its top-level `vectors` are records of both kinds, signed with fixed keys by a program that shares no code with an implementation. The `groups` section holds:
+
+- `founding`: the name of the vector that founds the group every scenario runs in.
+- `claims`: for each vector, its payload written out and the hash of the payload.
+- `scenarios`: the names of the records a host is offered after the founding one, in one or more `orders` that must all have the same result: the records it refuses, the members, the admins whose logs are forked, the hashes of the entries it lacks, and the conflict if there is one, with those who signed both records.
+
+The outcomes are written by hand from the rules, never produced by an implementation.
+
 The Rust binary checks every file: the round trip of each, `adverts.v1.json`'s extra fields, and `secure-channel.v1.json`'s `secure_channel` section, which it recomputes from the fixed inputs and runs step by step against `wire_mesh_core::domain::secure_channel` (the intermediate keys, every sealed ciphertext, every verdict and every open step with its expected class), failing on any field of the section it does not read.
 
 ## Changing the specification or the vectors

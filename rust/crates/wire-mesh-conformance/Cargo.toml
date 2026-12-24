@@ -12,6 +12,8 @@ repository.workspace = true
 wire-mesh-wire = { path = "../wire-mesh-wire" }
 # Without "net": this binary checks vectors, and needs only the crypto behind the Identity port to reach a peer-advert verdict, never a socket.
 wire-mesh-core = { path = "../wire-mesh-core", default-features = false, features = ["conformance", "fs"] }
+# Without "invitations", which needs the relay's transports.
+wire-mesh-group = { path = "../wire-mesh-group", default-features = false }
 serde_json = { workspace = true }
 # Parses the specification's grammar and matches the vectors against it. "ciborium" is the CBOR value type it matches.
 cddl-cat = { version = "0.7.1", default-features = false, features = ["ciborium"] }
