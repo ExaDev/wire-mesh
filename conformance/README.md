@@ -118,6 +118,16 @@ The outcomes are written by hand from the rules of the session, never produced b
 
 The outcomes are written by hand from the rules, never produced by an implementation.
 
+## freshness.v1.json
+
+`freshness.v1.json` pins what the freshness signers of a group sign and when a host goes by it (`conformance/spec/freshness.md`). Its top-level `vectors` are records of a group and of its signers, signed with fixed keys by a program that shares no code with an implementation. The `freshness` section holds:
+
+- `founding`: the name of the vector that founds the group every scenario runs in.
+- `claims`: for each vector, its payload written out and the hash of the payload.
+- `scenarios`: the names of the records a host is `offered` after the founding one, in order, with its clock at `now`. Then come the records it refuses, each with the reason, when its current statement ends (`null` when it has none), the vector that appointed the signers in office and whether that change held the window, and for each removal that counts how many signers in office have acknowledged it, or `complete`.
+
+The outcomes are written by hand from the rules, never produced by an implementation.
+
 The Rust binary checks every file: the round trip of each, `adverts.v1.json`'s extra fields, and `secure-channel.v1.json`'s `secure_channel` section, which it recomputes from the fixed inputs and runs step by step against `wire_mesh_core::domain::secure_channel` (the intermediate keys, every sealed ciphertext, every verdict and every open step with its expected class), failing on any field of the section it does not read.
 
 ## Changing the specification or the vectors

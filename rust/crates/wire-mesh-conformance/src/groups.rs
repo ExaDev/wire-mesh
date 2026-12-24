@@ -16,7 +16,7 @@ use super::{json_to_cbor, report_first_divergence};
 /// The layout of the `groups` section this binary reads.
 const LAYOUT_VERSION: i64 = 1;
 
-type Wires = HashMap<String, Vec<u8>>;
+pub(crate) type Wires = HashMap<String, Vec<u8>>;
 
 fn read_record(wires: &Wires, name: &str) -> Result<Record, String> {
     let wire = wires
@@ -25,25 +25,33 @@ fn read_record(wires: &Wires, name: &str) -> Result<Record, String> {
     Record::decode(wire).map_err(|e| format!("{name}: {e}"))
 }
 
-/// Holds a record's payload to the grammar and to the claims written out for it, and its hash to the one given.
-fn check_claims(
-    mut case: Obj,
+/// Holds the payload of every vector to the claims written out for it, and its hash to the one given. `read` checks the expected payload of the vector it is given the name of against the grammar, and returns the payload and hash the vector has.
+pub(crate) fn check_record_claims(
+    cases: Vec<Obj>,
     wires: &Wires,
-    specification: &Specification,
-) -> Result<(String, Check), String> {
-    let name = case.string("record")?;
-    let claims = case.take("claims")?;
-    let hash = case.hex("hash_hex")?;
-    case.finish()?;
-    let check = || {
-        let payload = to_vec(&json_to_cbor(&claims)?);
-        specification.check("group-claims", &payload)?;
-        let record = read_record(wires, &name)?;
-        report_first_divergence(&payload, record.payload())?;
-        report_first_divergence(&hash, &record.hash().0)
-    };
-    let outcome = check();
-    Ok((name, outcome))
+    read: impl Fn(&str, &[u8]) -> Result<(Vec<u8>, RecordHash), String>,
+) -> Result<Vec<(String, Check)>, String> {
+    let mut unread: BTreeSet<&String> = wires.keys().collect();
+    let mut outcomes = Vec::new();
+    for mut case in cases {
+        let name = case.string("record")?;
+        let claims = case.take("claims")?;
+        let hash = case.hex("hash_hex")?;
+        case.finish()?;
+        let check = || {
+            let expected = to_vec(&json_to_cbor(&claims)?);
+            let (payload, found) = read(&name, &expected)?;
+            report_first_divergence(&expected, &payload)?;
+            report_first_divergence(&hash, &found.0)
+        };
+        let outcome = check();
+        unread.remove(&name);
+        outcomes.push((format!("claims_{name}"), outcome));
+    }
+    match unread.first() {
+        Some(name) => Err(format!("the claims of {name} are not written out")),
+        None => Ok(outcomes),
+    }
 }
 
 fn devices<'a>(ids: impl IntoIterator<Item = &'a DeviceId>) -> Vec<String> {
@@ -57,7 +65,7 @@ fn hashes<'a>(hashes: impl IntoIterator<Item = &'a RecordHash>) -> Vec<String> {
         .collect()
 }
 
-fn same<T: PartialEq + std::fmt::Debug>(what: &str, expected: &T, actual: &T) -> Check {
+pub(crate) fn same<T: PartialEq + std::fmt::Debug>(what: &str, expected: &T, actual: &T) -> Check {
     if expected == actual {
         Ok(())
     } else {
@@ -136,16 +144,11 @@ pub(crate) async fn check_section(
             return Err(format!("layout {layout} is not {LAYOUT_VERSION}"));
         }
         let founding = read_record(wires, &section.string("founding")?)?;
-        let mut unread: BTreeSet<&String> = wires.keys().collect();
-        let mut claims = Vec::new();
-        for case in section.objects("claims")? {
-            let (name, outcome) = check_claims(case, wires, specification)?;
-            unread.remove(&name);
-            claims.push((format!("claims_{name}"), outcome));
-        }
-        if let Some(name) = unread.first() {
-            return Err(format!("the claims of {name} are not written out"));
-        }
+        let claims = check_record_claims(section.objects("claims")?, wires, |name, expected| {
+            specification.check("group-claims", expected)?;
+            let record = read_record(wires, name)?;
+            Ok((record.payload().to_vec(), record.hash()))
+        })?;
         let scenarios = section.objects("scenarios")?;
         section.finish()?;
         Ok((founding, claims, scenarios))
