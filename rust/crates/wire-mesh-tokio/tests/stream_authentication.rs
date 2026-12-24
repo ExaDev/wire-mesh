@@ -149,10 +149,12 @@ impl RawPeer {
     async fn connect(server: &TokioMeshTransport, address: SocketAddr) -> Self {
         let identity = TlsIdentity::generate_p256();
         let id = HostId(identity.device_id().unwrap().0);
-        let connection = TlsTransport::new(identity)
+        let mut connection = TlsTransport::new(identity)
             .connect_authenticated(address, DeviceId(server.local_host_id().0))
             .await
             .unwrap();
+        let greeting = read_kernel_frame(&mut connection).await.unwrap();
+        assert!(matches!(greeting, FramePayload::Hello { .. }));
         Self { id, connection }
     }
 

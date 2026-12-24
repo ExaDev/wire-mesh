@@ -1134,6 +1134,11 @@ impl RawKernelPeer {
             region: REGION.to_owned(),
         };
         write_kernel_frame(&mut connection, &hello).await?;
+        let greeting = read_kernel_frame(&mut connection).await?;
+        ensure(
+            matches!(greeting, FramePayload::Hello { .. }),
+            format!("the node began with {greeting:?}"),
+        )?;
         Ok(Self { id, connection })
     }
 

@@ -460,6 +460,8 @@ impl TokioMeshTransport {
         from_id: HostId,
         known: &mut bool,
     ) -> FabricResult<()> {
+        // The peer needs this before it opens a stream, so it does not wait for the peer's own.
+        write_kernel_frame(socket, &self.hello()).await?;
         let mut greeted = false;
         let mut probation = Probation::new(self.limits.probation);
         loop {
@@ -718,6 +720,12 @@ impl TokioMeshTransport {
             .map_err(|_| FabricError::Transport(format!("no answer from {addr} in time")))?
     }
 
+    /// The first frame this host sends on every connection.
+    fn hello(&self) -> FramePayload {
+        // The connection is TLS, so this offers no suite of the kernel's own.
+        FramePayload::hello(self.local_host_id.0, self.local_region.clone(), Vec::new())
+    }
+
     /// The connection in `slot`, dialling `addr` if it holds none that is open.
     async fn fill(
         &self,
@@ -735,15 +743,7 @@ impl TokioMeshTransport {
             .connect_authenticated(addr, DeviceId(peer_id.0))
             .await
             .map_err(core_error)?;
-        let hello = FramePayload::Hello {
-            version: 1,
-            // The lane is TLS, so this offers no suite of the kernel's own.
-            cipher_suites: Vec::new(),
-            capabilities_bits: 0x0f,
-            node_id: self.local_host_id.0,
-            region: self.local_region.clone(),
-        };
-        write_kernel_frame(&mut connection, &hello).await?;
+        write_kernel_frame(&mut connection, &self.hello()).await?;
 
         let inbox = Inbox {
             kernel: Arc::clone(&self.kernel),
@@ -994,11 +994,21 @@ impl MeshTransport for TokioMeshTransport {
 
         let cap_cose1_cbor = minicbor::to_vec(cap_token)
             .map_err(|e| FabricError::InvalidState(format!("encode cap_token: {e}")))?;
+        let algorithm = minicbor::decode::<CoseSign1>(&cap_cose1_cbor)
+            .map_err(|e| FabricError::InvalidState(format!("cap_token: {e}")))?
+            .named_algorithm()
+            .map_err(|e| FabricError::InvalidState(format!("cap_token: {e}")))?;
         let traceparent = trace.to_traceparent();
 
         let qos_u8 = qos_to_u8(qos_class);
         let lane = TrafficLane::from_qos(qos_class);
         let sock = self.get_or_connect_lane(peer, lane).await?;
+        let greeting = sock.greeting(self.limits.dial).await?;
+        if !greeting.verifies(algorithm) {
+            return Err(FabricError::Denied(format!(
+                "the peer does not verify {algorithm:?}, which signs this token"
+            )));
+        }
         let session_key = sock.export_key(RESUME_KEY_LABEL, &stream_id)?;
         let refused = self
             .kernel()?
