@@ -412,6 +412,7 @@ impl Exchange {
     /// What this device holds, and what of that a peer that holds `theirs` lacks, except what was sent already.
     async fn message(&self, theirs: Option<&Held>, progress: &Progress) -> Message {
         let (group, _) = self.freshness.view().await;
+        let done_with = self.freshness.done_with().await;
         let vouched: Vec<(CopyHash, Vec<u8>)> = self
             .freshness
             .signer_records()
@@ -422,7 +423,7 @@ impl Exchange {
             .collect();
         let mut message = Message {
             held: Held {
-                records: &group.landmarks() | &progress.received,
+                records: &group.landmarks(&done_with) | &progress.received,
                 signer_records: vouched.iter().map(|(hash, _)| *hash).collect(),
             },
             certificate: self.certificate.lock().await.clone(),
@@ -432,7 +433,7 @@ impl Exchange {
         let Some(theirs) = theirs else {
             return message;
         };
-        let (records, all) = lacking(&group, &theirs.records, &progress.sent);
+        let (records, all) = lacking(&group, &done_with, &theirs.records, &progress.sent);
         message.records = records;
         // They name records, so they come when the peer has those.
         if all {
@@ -630,16 +631,17 @@ impl Exchange {
     }
 }
 
-/// The encoded records of `group` that a device lacks whose last ones are `theirs`, in the order to take them and as many as one message holds, and whether that is all of them.
+/// The encoded records of `group`, but for `done_with`, that a device lacks whose last ones are `theirs`, in the order to take them and as many as one message holds, and whether that is all of them.
 fn lacking(
     group: &Group,
+    done_with: &BTreeSet<RecordHash>,
     theirs: &BTreeSet<RecordHash>,
     sent: &BTreeSet<CopyHash>,
 ) -> (Vec<Vec<u8>>, bool) {
     let known = group.before(theirs);
     let (mut records, mut size) = (Vec::new(), 0);
     for record in group.records() {
-        if known.contains(&record.hash()) {
+        if known.contains(&record.hash()) || done_with.contains(&record.hash()) {
             continue;
         }
         let encoded = record.encode();

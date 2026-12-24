@@ -1,6 +1,6 @@
 //! Signing as one of a group's freshness signers, without ever leaving out what was promised.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +21,9 @@ use crate::store::StoreError;
 /// How long before the present a proposed statement is issued, so that signers whose clocks are behind by less can sign it at once.
 const ISSUE_MARGIN: Duration = Duration::from_secs(60);
 
+/// The most branches of one admin's log that a signer names or acknowledges of its own accord. An honest log has one, and more only once its key is in other hands. Without a bound, statements could become too long to sign.
+const MAX_BRANCHES: usize = 8;
+
 /// Why a signer signs nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignerError {
@@ -34,6 +37,8 @@ pub enum SignerError {
     Lacks(BTreeSet<RecordHash>),
     /// These records of the admin chain are rivals of what this signer signed or acknowledged. Signing for both would let two hosts settle on different ones.
     Rival(BTreeSet<RecordHash>),
+    /// The log of this admin has more branches than a signer names, and the entry is on none of those this one does. The other admins have to remove the admin.
+    TooManyBranches(DeviceId),
     /// The statement's issue time has not come by this signer's clock.
     NotYetIssued,
     /// The statement lasts longer than the freshness window.
@@ -59,6 +64,9 @@ impl std::fmt::Display for SignerError {
             ),
             SignerError::Rival(_) => {
                 f.write_str("this signer has promised to name a rival of a record that this names")
+            }
+            SignerError::TooManyBranches(_) => {
+                f.write_str("the entry's log has more branches than a signer names")
             }
             SignerError::NotYetIssued => f.write_str("the statement is issued in the future"),
             SignerError::LongerThanTheWindow => {
@@ -100,11 +108,38 @@ impl From<FreshnessError> for SignerError {
     }
 }
 
-/// The last records of `group` as a signer names them that has `promised` these. Of two rivals it names the one it promised, and both only when it promised both or neither.
+/// The last records of `group` as a signer names them that has `promised` these. Of two rivals it names the one it promised, and both only when it promised both or neither. Of a log with more than [`MAX_BRANCHES`] it names a branch for each promise, and others only up to that many.
 fn last_heads(group: &Group, promised: &Heads) -> Heads {
     let mut group = group.clone();
     group.settle(group.unrivalled(&promised.chain));
-    group.heads()
+    let mut heads = group.heads();
+    let mut branches: BTreeMap<DeviceId, Vec<RecordHash>> = BTreeMap::new();
+    for hash in &heads.entries {
+        if let Some(admin) = group.admin_of(hash) {
+            branches.entry(admin).or_default().push(*hash);
+        }
+    }
+    for (admin, ends) in branches {
+        if ends.len() <= MAX_BRANCHES {
+            continue;
+        }
+        let mut named = BTreeSet::new();
+        for entry in &promised.entries {
+            if group.admin_of(entry) == Some(admin)
+                && !group.entries_to(named.iter()).contains(entry)
+            {
+                named.extend(ends.iter().find(|end| group.follows(end, entry)));
+            }
+        }
+        for end in &ends {
+            if named.len() < MAX_BRANCHES {
+                named.insert(*end);
+            } else if !named.contains(end) {
+                heads.entries.remove(end);
+            }
+        }
+    }
+    heads
 }
 
 /// One freshness signer of a group, on the one device that signs with its key.
@@ -155,13 +190,13 @@ impl Signer {
             .map_err(|error| StoreError::Corrupt(format!("{key}: {error}")))
     }
 
-    /// The last records this signer signed or acknowledged, of those that `group` still holds.
+    /// The last records this signer signed or acknowledged, of those that it is still bound to name.
     async fn promised(&self, group: &Group) -> Result<Heads, StoreError> {
         let key = self.floor_key();
         match self.freshness.store().storage().get(&key).await? {
             None => Ok(Heads::default()),
             Some(stored) => heads_from(&stored)
-                .map(|heads| heads.still_held(group))
+                .map(|heads| heads.still_binding(group))
                 .map_err(|error| StoreError::Corrupt(format!("{key}: {error}"))),
         }
     }
@@ -271,6 +306,11 @@ impl Signer {
             if !rivals.is_empty() {
                 return Err(SignerError::Rival(rivals));
             }
+        } else if let Some(admin) = group.admin_of(&record) {
+            let named = last_heads(&group, &promised).entries;
+            if !group.is_void(&record) && !group.entries_to(named.iter()).contains(&record) {
+                return Err(SignerError::TooManyBranches(admin));
+            }
         }
         let acknowledged = SignerRecord::sign(
             &*self.key,
@@ -304,7 +344,11 @@ impl Signer {
         if service.change.is_some() {
             return self.stop().await.map(|_| ());
         }
-        let incomplete = self.freshness.incomplete_removals().await;
+        let named = last_heads(&group, &self.promised(&group).await?);
+        let named = group.entries_to(named.entries.iter());
+        let mut incomplete = self.freshness.incomplete_removals().await;
+        // The rest is on branches that this signer does not name.
+        incomplete.retain(|removal| group.admin_of(removal).is_none() || named.contains(removal));
         for removal in &incomplete {
             // Acknowledging the last of a log is enough for those before it.
             let last = incomplete
@@ -341,6 +385,10 @@ impl Signer {
         let held = last_heads(&group, &heads);
         let reach = group.reach(&held).map_err(SignerRefusal::from)?;
         heads.advance(&held, &reach);
+        // The change takes effect only once 2f+1 stop for it, which settles it, so what it voids never counts again.
+        let mut changed = group.clone();
+        changed.settle(replacement);
+        let heads = heads.still_binding(&changed);
         let stop = SignerRecord::sign(
             &*self.key,
             SignerClaims::Stop(StopClaims {

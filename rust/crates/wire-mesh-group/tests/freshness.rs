@@ -979,23 +979,8 @@ async fn an_old_signer_that_stopped_signs_and_acknowledges_nothing_more() {
         panic!("not a stop");
     };
     assert!(reported.heads.entries.contains(&removal.hash()));
-    // A dishonest one that says something else as well is not heard twice.
-    let otherwise = StopClaims {
-        group: fixture.pool.founding.group(),
-        term: fixture.pool.founding.hash(),
-        replacement: fixture.change.hash(),
-        heads: Heads {
-            chain: hashes(&[&fixture.change]),
-            entries: BTreeSet::new(),
-        },
-    };
-    let otherwise = vouched(&[&fixture.pool.signers[0]], otherwise).await;
     let host = &fixture.pool.host;
     assert_eq!(host.shown(&stop).await, Ok(Accepted::New));
-    assert!(matches!(
-        host.shown(&otherwise).await,
-        Err(SignerRefusal::Invalid(_))
-    ));
     let desk = desk.restarted(&fixture.pool.founding).await;
     assert_eq!(
         desk.signer.acknowledge(removal.hash()).await,
@@ -1596,4 +1581,192 @@ async fn what_signers_sign_is_read_only_in_its_one_form() {
         pool.host.shown(&vouched(&[signer], elsewhere).await).await,
         Err(SignerRefusal::OtherGroup)
     );
+}
+
+/// A record by which the first two admins of `pool` remove the third, whose log then counts up to `last`.
+async fn without_the_third(pool: &Pool, last: Option<&Record>) -> Record {
+    let group = pool.host.store.group().await;
+    let mut terms = group.terms().clone();
+    let third = id(&pool.admins[2]);
+    terms.admins.remove(&third);
+    let removed = BTreeMap::from([(third, last.map(Record::hash))]);
+    signed(
+        &[&pool.admins[0], &pool.admins[1]],
+        group.propose(terms, removed),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_host_takes_no_entry_that_a_settled_removal_voids() {
+    let pool = pool(1).await;
+    let first = pool.entry(2, None, id(&key()), admit()).await;
+    let last = pool.entry(2, Some(&first), id(&key()), admit()).await;
+    let void = pool.entry(2, None, id(&key()), Action::Remove).await;
+    let late = pool.entry(2, None, id(&key()), Action::Remove).await;
+    let undo = without_the_third(&pool, Some(&last)).await;
+    let host = &pool.host;
+    // While nothing is settled the void ones could count again, so they are kept.
+    host.told(&[&undo, &void]).await;
+    let desk = &pool.desks[0];
+    desk.told(&[&undo]).await;
+    let word = desk.signer.acknowledge(undo.hash()).await;
+    host.shown(&word.expect("acknowledge")).await.expect("new");
+    // Those that count are still taken.
+    host.told(&[&first, &last]).await;
+    let held = host.store.group().await.records().len();
+    assert!(host.store.accept(&late.encode()).await.is_err());
+    assert_eq!(host.store.group().await.records().len(), held);
+    // An admin who is still there goes on.
+    let other = pool.entry(1, None, id(&key()), admit()).await;
+    host.told(&[&other]).await;
+}
+
+#[tokio::test]
+async fn a_log_of_many_branches_keeps_no_signer_from_signing() {
+    let pool = pool(1).await;
+    let desk = &pool.desks[0];
+    let first = pool.entry(2, None, id(&key()), Action::Remove).await;
+    pool.tell_all(&[&first]).await;
+    let word = desk.signer.acknowledge(first.hash()).await;
+    pool.host
+        .shown(&word.expect("acknowledge"))
+        .await
+        .expect("new");
+    let honest = pool.entry(1, None, id(&key()), Action::Remove).await;
+    pool.tell_all(&[&honest]).await;
+    // More than any statement could name.
+    let mut branches = Vec::new();
+    for _ in 0..2100 {
+        branches.push(pool.entry(2, None, id(&key()), Action::Remove).await);
+    }
+    pool.tell_all(&branches.iter().collect::<Vec<_>>()).await;
+    let claims = desk.claims().await;
+    // What the signer promised is among those it names, and so is the log of an honest admin.
+    assert!(claims.heads.entries.contains(&first.hash()));
+    assert!(claims.heads.entries.contains(&honest.hash()));
+    let statement = desk.signer.sign(&claims).await.expect("sign");
+    pool.host.shown(&statement).await.expect("taken");
+    assert_eq!(desk.claims().await.heads, claims.heads, "the same again");
+    // Once the admin's removal is settled, nothing of the log is named.
+    let undo = without_the_third(&pool, None).await;
+    pool.tell_all(&[&undo]).await;
+    let word = desk.signer.acknowledge(undo.hash()).await;
+    let word = word.expect("acknowledge");
+    pool.host.shown(&word).await.expect("new");
+    let claims = desk.claims().await;
+    assert_eq!(claims.heads.entries, hashes(&[&honest]));
+    let statement = desk.signer.sign(&claims).await.expect("sign");
+    pool.host.shown(&statement).await.expect("taken");
+}
+
+#[tokio::test]
+async fn a_signer_acknowledges_only_what_it_goes_on_to_name() {
+    let pool = pool(1).await;
+    let desk = &pool.desks[0];
+    let mut branches = Vec::new();
+    for _ in 0..9 {
+        branches.push(pool.entry(2, None, id(&key()), Action::Remove).await);
+    }
+    pool.tell_all(&branches.iter().collect::<Vec<_>>()).await;
+    let mut taken = BTreeSet::new();
+    for branch in &branches {
+        match desk.signer.acknowledge(branch.hash()).await {
+            Ok(word) => {
+                pool.host.shown(&word).await.expect("new");
+                taken.insert(branch.hash());
+            }
+            Err(refusal) => assert_eq!(refusal, SignerError::TooManyBranches(id(&pool.admins[2]))),
+        }
+    }
+    assert_eq!(taken.len(), 8);
+    assert_eq!(desk.claims().await.heads.entries, taken);
+    // The removal left out is shown as incomplete, and asking for it goes no further.
+    assert_eq!(pool.host.freshness.incomplete_removals().await.len(), 1);
+}
+#[tokio::test]
+async fn a_stop_counts_that_names_an_entry_which_a_settled_removal_voids() {
+    let pool = pool(4).await;
+    let new = keys(4);
+    let entry = pool.entry(2, None, id(&key()), Action::Remove).await;
+    let change = pool.change(&pool.host, &new, None).await;
+    for desk in &pool.desks {
+        desk.told(&[&entry, &change]).await;
+    }
+    pool.host.told(&[&change]).await;
+    let early = pool.desks[0].signer.stop().await.expect("stop");
+    let undo = without_the_third(&pool, None).await;
+    pool.host.told(&[&undo]).await;
+    let mut stops = Vec::new();
+    for desk in &pool.desks[1..] {
+        desk.told(&[&undo]).await;
+        let word = desk.signer.acknowledge(undo.hash()).await;
+        let word = word.expect("acknowledge");
+        pool.host.shown(&word).await.expect("new");
+        stops.push(desk);
+    }
+    // The host holds the removal before it hears of the entry, which only the stop names.
+    assert_eq!(
+        pool.host.shown(&early).await,
+        Err(SignerRefusal::Missing(hashes(&[&entry])))
+    );
+    pool.host.told(&[&entry]).await;
+    pool.host.shown(&early).await.expect("counted");
+    for desk in &stops[..2] {
+        let stop = desk.signer.stop().await.expect("stop");
+        pool.host.shown(&stop).await.expect("counted");
+    }
+    assert_eq!(pool.host.freshness.office().await.term, change.hash());
+}
+
+#[tokio::test]
+async fn hosts_agree_on_the_office_whichever_stop_of_a_dishonest_signer_came_first() {
+    let Change {
+        pool,
+        change,
+        removal,
+        ..
+    } = changing().await;
+    let desk = pool.desk(&key()).await;
+    desk.told(&[&removal, &change]).await;
+    let second = pool.change(&desk, &keys(4), None).await;
+    let stop_of = |replacement: RecordHash, entries: BTreeSet<RecordHash>| {
+        let claims = StopClaims {
+            group: pool.founding.group(),
+            term: pool.founding.hash(),
+            replacement,
+            heads: Heads {
+                chain: hashes(&[&change]),
+                entries,
+            },
+        };
+        let signer = &pool.signers[0];
+        async move { vouched(&[signer], claims).await }
+    };
+    let one = stop_of(change.hash(), hashes(&[&removal])).await;
+    let other = stop_of(second.hash(), hashes(&[&removal])).await;
+    let third = stop_of(change.hash(), BTreeSet::new()).await;
+    let mut honest = Vec::new();
+    for desk in &pool.desks[1..3] {
+        honest.push(desk.signer.stop().await.expect("stop"));
+    }
+    for order in [[&one, &other], [&other, &one]] {
+        let host = pool.desk(&key()).await;
+        host.told(&[&removal, &change, &second]).await;
+        for stop in order {
+            assert_eq!(host.shown(stop).await, Ok(Accepted::New));
+        }
+        // Two prove what the signer is, and a third would add nothing.
+        assert!(matches!(
+            host.shown(&third).await,
+            Err(SignerRefusal::Invalid(_))
+        ));
+        assert_eq!(host.freshness.office().await.term, pool.founding.hash());
+        for stop in &honest {
+            host.shown(stop).await.expect("counted");
+        }
+        assert_eq!(host.freshness.office().await.term, change.hash());
+        let host = host.restarted(&pool.founding).await;
+        assert_eq!(host.freshness.office().await.term, change.hash());
+    }
 }

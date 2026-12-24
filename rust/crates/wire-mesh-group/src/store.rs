@@ -229,6 +229,17 @@ impl GroupStore {
         self.storage.set(&key, record.encode()).await
     }
 
+    /// Notes that a stop of `signers` names `missing`, and has peers asked again if that is news.
+    pub(crate) async fn await_entries(
+        &self,
+        signers: impl Iterator<Item = DeviceId>,
+        missing: &BTreeSet<RecordHash>,
+    ) {
+        if self.group.lock().await.await_entries(signers, missing) {
+            self.changed();
+        }
+    }
+
     /// Settles `record` as [`Group::settle`] does, and has stored that when it returns. Says whether it changed anything.
     pub(crate) async fn settle(&self, record: RecordHash) -> Result<bool, StoreError> {
         let mut held = self.group.lock().await;
