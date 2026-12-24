@@ -1,6 +1,6 @@
 //! Passing a group's records, and what its signers signed, between two devices that hold them (`conformance/spec/freshness.md`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,6 +38,12 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The bytes of records after which the rest waits for the next message. A message is at most this and one record, which every transport carries.
 const MESSAGE_BYTES: usize = 4 * MAX_RECORD_BYTES;
+
+/// The most bytes of records that a message may bring.
+const MAX_MESSAGE_BYTES: usize = MESSAGE_BYTES + MAX_RECORD_BYTES;
+
+/// The most records that a message may bring. Each holds a signature and its key and names a group, so none is as short as 128 bytes and the bytes allow no more.
+const MAX_MESSAGE_RECORDS: usize = MAX_MESSAGE_BYTES / 128;
 
 const UNKNOWN_GROUP: &str = "unknown_group";
 const MALFORMED: &str = "malformed";
@@ -174,6 +180,13 @@ impl Message {
     }
 
     fn read(fields: &mut Fields) -> Result<Self, RecordError> {
+        let records = byte_strings(fields, "records")?;
+        let signer_records = byte_strings(fields, "signer-records")?;
+        let size: usize = records.iter().chain(&signer_records).map(Vec::len).sum();
+        if size > MAX_MESSAGE_BYTES || records.len() + signer_records.len() > MAX_MESSAGE_RECORDS {
+            let why = "it brings more records than a message may";
+            return Err(RecordError::Malformed(why.to_owned()));
+        }
         Ok(Message {
             held: Held {
                 records: fields.record_hashes("held")?,
@@ -183,8 +196,8 @@ impl Message {
                     .map(|hash| hash.0)
                     .collect(),
             },
-            records: byte_strings(fields, "records")?,
-            signer_records: byte_strings(fields, "signer-records")?,
+            records,
+            signer_records,
             certificate: read_certificate(fields)?,
             grant: fields
                 .has("grant")
@@ -299,6 +312,17 @@ pub struct Exchange {
     certificate: Mutex<Option<CoseSign1>>,
     grant: Mutex<Option<Credential>>,
     federation: Option<Arc<Federation>>,
+    /// The changes that the store counted when the signer last did all that was asked of it.
+    attended: Mutex<Option<u64>>,
+    /// What peers showed that let them see the records, for the next exchange to begin with. Only devices that the records let in are here.
+    shown: Mutex<BTreeMap<DeviceId, Shown>>,
+}
+
+/// What a peer shows to be let see the records.
+#[derive(Debug, Clone, Default)]
+struct Shown {
+    certificate: Option<CoseSign1>,
+    grant: Option<Credential>,
 }
 
 impl Exchange {
@@ -316,6 +340,8 @@ impl Exchange {
             certificate: Mutex::new(None),
             grant: Mutex::new(None),
             federation: None,
+            attended: Mutex::new(None),
+            shown: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -343,15 +369,10 @@ impl Exchange {
     }
 
     /// Whether the group's records may be shown to `device`, by the records held here. That does not depend on a current statement: a device without one has to be able to get it.
-    async fn may_show(
-        &self,
-        device: DeviceId,
-        certificate: Option<&CoseSign1>,
-        grant: Option<&Credential>,
-    ) -> bool {
+    async fn may_show(&self, device: DeviceId, shows: &Shown) -> bool {
         // A device is its own key's, and its member's by the certificate.
         let mut whose = vec![device];
-        if let Some(certificate) = certificate {
+        if let Some(certificate) = &shows.certificate {
             let certified = verify_device_certificate(
                 self.store().verifier(),
                 self.freshness.clock(),
@@ -366,7 +387,7 @@ impl Exchange {
         if whose.iter().any(|one| named.contains(one)) {
             return true;
         }
-        let (Some(federation), Some(grant)) = (&self.federation, grant) else {
+        let (Some(federation), Some(grant)) = (&self.federation, &shows.grant) else {
             return false;
         };
         let group = self.store().id();
@@ -400,16 +421,43 @@ impl Exchange {
                 Err(FreshnessError::Record(_) | FreshnessError::Refused(_)) => {}
             }
         }
-        if let Some(signer) = &self.signer {
-            // Any other error says that it lacks a record it has to start from, which the next peer may have.
-            if let Err(SignerError::Store(error)) = signer.attend().await {
-                return Err(error);
-            }
-        }
+        self.attend().await?;
         Ok(Taken { gained, records })
     }
 
-    /// What this device holds, and what of that a peer that holds `theirs` lacks, except what was sent already.
+    /// Has this device's signer do what the records ask of it, unless they are the same as when it last did.
+    async fn attend(&self) -> Result<(), StoreError> {
+        let Some(signer) = &self.signer else {
+            return Ok(());
+        };
+        let mut attended = self.attended.lock().await;
+        // Read first, so that what comes meanwhile, its own records too, has it look again.
+        let changes = *self.store().changes().borrow();
+        if *attended == Some(changes) {
+            return Ok(());
+        }
+        match signer.attend().await {
+            Err(SignerError::Store(error)) => return Err(error),
+            // Any other error says that it lacks a record it has to start from, and that is a change once it comes.
+            Ok(()) | Err(_) => *attended = Some(changes),
+        }
+        Ok(())
+    }
+
+    /// What this device shows to a peer that may not see the records: whose device this is, and which records the peer itself sent in this exchange, for it to go on from there.
+    async fn introduction(&self, progress: &Progress) -> Message {
+        Message {
+            held: Held {
+                records: progress.received.clone(),
+                ..Held::default()
+            },
+            certificate: self.certificate.lock().await.clone(),
+            grant: self.grant.lock().await.clone(),
+            ..Message::default()
+        }
+    }
+
+    /// What this device holds, and what of that a peer that holds `theirs` lacks, except what was sent already. For a peer that may see the records.
     async fn message(&self, theirs: Option<&Held>, progress: &Progress) -> Message {
         let (group, _) = self.freshness.view().await;
         let done_with = self.freshness.done_with().await;
@@ -426,24 +474,22 @@ impl Exchange {
                 records: &group.landmarks(&done_with) | &progress.received,
                 signer_records: vouched.iter().map(|(hash, _)| *hash).collect(),
             },
-            certificate: self.certificate.lock().await.clone(),
-            grant: self.grant.lock().await.clone(),
-            ..Message::default()
+            ..self.introduction(progress).await
         };
         let Some(theirs) = theirs else {
             return message;
         };
-        let (records, all) = lacking(&group, &done_with, &theirs.records, &progress.sent);
+        let (records, mut size) = lacking(&group, &done_with, &theirs.records, &progress.sent);
         message.records = records;
-        // They name records, so they come when the peer has those.
-        if all {
-            message.signer_records = vouched
-                .into_iter()
-                .filter(|(hash, _)| {
-                    !theirs.signer_records.contains(hash) && !progress.sent.contains(hash)
-                })
-                .map(|(_, encoded)| encoded)
-                .collect();
+        // They name records, so none comes before the last of those, and one of these is left for the next message once the size is reached.
+        for (hash, encoded) in vouched {
+            if size >= MESSAGE_BYTES {
+                break;
+            }
+            if !theirs.signer_records.contains(&hash) && !progress.sent.contains(&hash) {
+                size += encoded.len();
+                message.signer_records.push(encoded);
+            }
         }
         message
     }
@@ -475,14 +521,19 @@ impl Exchange {
 
     /// Exchanges with `peer`, the device that the connection of `via` authenticated, until neither has anything the other lacks. Afterwards both hold the same records, and a removal is complete here if the peer knows it to be.
     ///
-    /// A peer that this device may not show the group to is only listened to.
+    /// A peer that this device may not show the group to is only listened to. One that shows by a certificate or a grant that it may is not known to until it has answered, so the first exchange with it can bring records that are held already.
     ///
     /// # Errors
     ///
     /// [`ExchangeError`].
     pub async fn exchange(&self, peer: DeviceId, via: &Via<'_>) -> Result<(), ExchangeError> {
         let mut progress = Progress::default();
-        let mut message = self.message(None, &progress).await;
+        let known = self.shown.lock().await.get(&peer).cloned();
+        let mut message = if self.may_show(peer, &known.unwrap_or_default()).await {
+            self.message(None, &progress).await
+        } else {
+            self.introduction(&progress).await
+        };
         loop {
             let ok = self.ask(via, &Ask::Exchange(message)).await?;
             let answer = fields(&ok.extra)
@@ -492,10 +543,17 @@ impl Exchange {
             let before = progress.received.len();
             progress.received.extend(taken.records);
             let further = progress.received.len() > before;
-            let shown = self
-                .may_show(peer, answer.certificate.as_ref(), answer.grant.as_ref())
-                .await;
-            message = self.message(shown.then_some(&answer.held), &progress).await;
+            let shows = Shown {
+                certificate: answer.certificate,
+                grant: answer.grant,
+            };
+            message = if self.may_show(peer, &shows).await {
+                self.shown.lock().await.insert(peer, shows);
+                self.message(Some(&answer.held), &progress).await
+            } else {
+                self.shown.lock().await.remove(&peer);
+                self.introduction(&progress).await
+            };
             if !taken.gained
                 && !further
                 && message.records.is_empty()
@@ -585,17 +643,16 @@ impl Exchange {
             Ask::Exchange(message) => {
                 // First, because what it brings can be its own admission.
                 self.take(message).await?;
-                let (certificate, grant) = (message.certificate.as_ref(), message.grant.as_ref());
-                let answer = if self.may_show(device, certificate, grant).await {
-                    self.message(Some(&message.held), &Progress::default())
-                        .await
+                let shows = Shown {
+                    certificate: message.certificate.clone(),
+                    grant: message.grant.clone(),
+                };
+                let progress = Progress::default();
+                let answer = if self.may_show(device, &shows).await {
+                    self.message(Some(&message.held), &progress).await
                 } else {
                     // It learns whose device this is, to bring what shows that it may see more.
-                    Message {
-                        certificate: self.certificate.lock().await.clone(),
-                        grant: self.grant.lock().await.clone(),
-                        ..Message::default()
-                    }
+                    self.introduction(&progress).await
                 };
                 Ok(ManageOk {
                     extra: answer.to_params(None, None),
@@ -613,7 +670,11 @@ impl Exchange {
                     return Err(refused("it is no statement".to_owned()));
                 };
                 // Whoever is only granted sight of the records has no part in stating them.
-                if !self.may_show(device, certificate.as_ref(), None).await {
+                let shows = Shown {
+                    certificate: certificate.clone(),
+                    grant: None,
+                };
+                if !self.may_show(device, &shows).await {
                     return Err(refused("the group does not name the device".to_owned()));
                 }
                 let Some(signer) = &self.signer else {
@@ -631,13 +692,13 @@ impl Exchange {
     }
 }
 
-/// The encoded records of `group`, but for `done_with`, that a device lacks whose last ones are `theirs`, in the order to take them and as many as one message holds, and whether that is all of them.
+/// The encoded records of `group`, but for `done_with`, that a device lacks whose last ones are `theirs`, in the order to take them and as many as one message holds, and their size.
 fn lacking(
     group: &Group,
     done_with: &BTreeSet<RecordHash>,
     theirs: &BTreeSet<RecordHash>,
     sent: &BTreeSet<CopyHash>,
-) -> (Vec<Vec<u8>>, bool) {
+) -> (Vec<Vec<u8>>, usize) {
     let known = group.before(theirs);
     let (mut records, mut size) = (Vec::new(), 0);
     for record in group.records() {
@@ -649,12 +710,12 @@ fn lacking(
             continue;
         }
         if size >= MESSAGE_BYTES {
-            return (records, false);
+            break;
         }
         size += encoded.len();
         records.push(encoded);
     }
-    (records, true)
+    (records, size)
 }
 
 struct Refused {
@@ -717,7 +778,7 @@ mod tests {
     use crate::{Admin, AdminClaims, Terms};
     use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity, SystemClock};
     use wire_mesh_core::domain::{bytes_from_hex, RevocationView};
-    use wire_mesh_core::ports::Identity;
+    use wire_mesh_core::ports::{CoreError, Identity, KeyValueStorage};
     use wire_mesh_wire::{decode_frame, Frame};
 
     /// A group whose one admin is its one signer as well.
@@ -728,6 +789,73 @@ mod tests {
             .await
             .expect("sign");
         (key, founding)
+    }
+
+    /// Storage that notes which keys are read.
+    #[derive(Default)]
+    struct Watched {
+        storage: MemoryStorage,
+        read: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl KeyValueStorage for Watched {
+        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, CoreError> {
+            self.read.lock().expect("lock").push(key.to_owned());
+            self.storage.get(key).await
+        }
+
+        async fn set(&self, key: &str, value: Vec<u8>) -> Result<(), CoreError> {
+            self.storage.set(key, value).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), CoreError> {
+            self.storage.delete(key).await
+        }
+
+        async fn keys(&self, prefix: &str) -> Result<Vec<String>, CoreError> {
+            self.storage.keys(prefix).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_that_brings_nothing_asks_nothing_of_the_signer() {
+        let (key, founding) = founded().await;
+        let storage = Arc::new(Watched::default());
+        let store = GroupStore::found(
+            Arc::clone(&storage) as _,
+            Arc::clone(&key) as _,
+            founding.group(),
+            founding.clone(),
+        )
+        .await
+        .expect("store");
+        let store = Arc::new(store);
+        let freshness = Freshness::open(Arc::clone(&store), Arc::new(SystemClock)).await;
+        let freshness = Arc::new(freshness.expect("open"));
+        let day = Duration::from_secs(24 * 60 * 60);
+        let signer = Signer::new(Arc::clone(&key) as _, Arc::clone(&freshness), day);
+        let revocations = Arc::new(RevocationView::new());
+        let exchange = Exchange::new(freshness, revocations, Some(signer));
+        let read = |storage: &Watched| std::mem::take(&mut *storage.read.lock().expect("lock"));
+        for _ in 0..2 {
+            exchange.take(&Message::default()).await.expect("taken");
+        }
+        read(&storage);
+        exchange.take(&Message::default()).await.expect("taken");
+        // Only whether a step was left unfinished, which every message looks at.
+        assert_eq!(
+            read(&storage),
+            [format!("groups/{}/unfinished", store.id())]
+        );
+        // A removal made on this device came in no message, and the signer acknowledges it with the next.
+        let admin = Admin::new(Arc::clone(&key) as _, Arc::clone(&store));
+        let removal = admin.remove(DeviceId([1; 32])).await.expect("remove");
+        exchange.take(&Message::default()).await.expect("taken");
+        assert_eq!(
+            exchange.freshness.completion(&removal.hash()).await,
+            Some(crate::Completion::Complete)
+        );
     }
 
     async fn keeping(key: &Arc<NodeIdentity>, founding: &Record) -> Exchange {

@@ -356,11 +356,18 @@ impl Group {
         verifier: &dyn Identity,
         record: Record,
     ) -> Result<Accepted, Refusal> {
-        let before = self.members();
+        let head = self.head();
         let accepted = self.insert(verifier, record).await?;
-        self.kept = self
-            .conflict()
-            .map(|_| &before & &self.members_after(self.current()));
+        // Only for a record that proved itself, because who is a member takes every entry to say and anybody can send records that are refused.
+        if accepted != Accepted::Known {
+            self.kept = self.conflict().map(|_| {
+                let before = match &self.kept {
+                    Some(kept) => kept.clone(),
+                    None => self.members_after(&self.chain[&head]),
+                };
+                &before & &self.members_after(self.current())
+            });
+        }
         Ok(accepted)
     }
 
