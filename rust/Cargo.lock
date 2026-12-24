@@ -714,7 +714,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -725,8 +725,8 @@ checksum = "9f1f0d310082fd5de539d4f41601182241147498444a7695c520288a0cdbead6"
 
 [[package]]
 name = "fabric-schema"
-version = "0.1.0"
-source = "git+https://github.com/ExaDev/fabric.git?rev=e88d8d3c9f95805e465064389b3cbc48cc26a348#e88d8d3c9f95805e465064389b3cbc48cc26a348"
+version = "0.2.1"
+source = "git+https://github.com/ExaDev/fabric.git?rev=09f13feb2fb9af232fe91f07fca7da5b01dea185#09f13feb2fb9af232fe91f07fca7da5b01dea185"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -740,8 +740,8 @@ dependencies = [
 
 [[package]]
 name = "fabric-schema-macros"
-version = "0.1.0"
-source = "git+https://github.com/ExaDev/fabric.git?rev=e88d8d3c9f95805e465064389b3cbc48cc26a348#e88d8d3c9f95805e465064389b3cbc48cc26a348"
+version = "0.2.1"
+source = "git+https://github.com/ExaDev/fabric.git?rev=09f13feb2fb9af232fe91f07fca7da5b01dea185#09f13feb2fb9af232fe91f07fca7da5b01dea185"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -750,8 +750,8 @@ dependencies = [
 
 [[package]]
 name = "fabric-traits"
-version = "0.1.0"
-source = "git+https://github.com/ExaDev/fabric.git?rev=e88d8d3c9f95805e465064389b3cbc48cc26a348#e88d8d3c9f95805e465064389b3cbc48cc26a348"
+version = "0.2.1"
+source = "git+https://github.com/ExaDev/fabric.git?rev=09f13feb2fb9af232fe91f07fca7da5b01dea185#09f13feb2fb9af232fe91f07fca7da5b01dea185"
 dependencies = [
  "async-trait",
  "fabric-schema",
@@ -1600,7 +1600,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1752,7 +1752,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2146,7 +2146,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2550,7 +2550,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
