@@ -8,6 +8,7 @@ The normative description of the CBOR wire protocol that `wire-mesh-wire` and `w
 - [`invitations.md`](invitations.md): how a device becomes a peer of one it has never met, and how a member's devices are certified.
 - [`groups.md`](groups.md): groups of members with no coordinator, whose admins change it M of N at a time and admit members in logs of their own.
 - [`freshness.md`](freshness.md): how a device knows that it has heard of every removal from a group, and when a removal can no longer be kept from it.
+- [`grants.md`](grants.md): how a group lets another group or person do something, how far that can be passed on and what ends it.
 - [`introductions.md`](introductions.md): how a host learns a peer from one it marked as an introducer, and how little that gives.
 - [`discovery.md`](discovery.md), [`data-domain.md`](data-domain.md), [`room.md`](room.md), [`bulk.md`](bulk.md), [`streaming.md`](streaming.md), [`exec.md`](exec.md), [`forward.md`](forward.md), [`webrtc.md`](webrtc.md), [`threshold.md`](threshold.md) and the retired [`federation.md`](federation.md): the domains built on them.
 - [`CONVENTIONS.md`](CONVENTIONS.md) collects idioms to reuse when adding a structure, and [`PATTERNS.md`](PATTERNS.md) ways to compose the existing ones.
