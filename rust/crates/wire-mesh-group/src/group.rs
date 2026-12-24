@@ -30,6 +30,11 @@ pub enum Refusal {
     BadSignature,
     /// It contradicts the record it follows.
     Invalid(String),
+    /// It is a rival of a record of the admin chain that is settled, or follows one. Enough admins signed it, and it changes nothing.
+    Settled {
+        /// The admins who signed both, which no honest admin does. Empty when it follows a rival.
+        double_signers: BTreeSet<DeviceId>,
+    },
 }
 
 impl std::fmt::Display for Refusal {
@@ -46,6 +51,7 @@ impl std::fmt::Display for Refusal {
                 wire_mesh_core::domain::device_id_to_hex(id)
             ),
             Refusal::BadSignature => f.write_str("the entry's signature does not verify"),
+            Refusal::Settled { .. } => f.write_str("another record is settled in its place"),
             Refusal::Invalid(why) => write!(f, "the record cannot follow the one before it: {why}"),
         }
     }
@@ -64,7 +70,7 @@ pub enum Accepted {
     Known,
 }
 
-/// Two or more records of the admin chain that follow the same one, each with the signatures it takes. The group has to be founded again.
+/// Two or more records of the admin chain that follow the same one, each with the signatures it takes, of which the freshness signers have settled none. Unless they do, the group has to be founded again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conflict {
     /// The number they share.
@@ -123,6 +129,13 @@ impl Heads {
             .collect()
     }
 
+    /// Without what `group` no longer holds. A held record goes only when a rival of it is settled, or of the one that made its signer an admin, and then nobody is bound to name it.
+    pub(crate) fn still_held(mut self, group: &Group) -> Heads {
+        self.chain.retain(|hash| group.record(hash).is_some());
+        self.entries.retain(|hash| group.record(hash).is_some());
+        self
+    }
+
     /// Puts `newer`, which `reach` follows back, in place of what it covers. What it only voids stays: a conflict can take back the record that voided it.
     pub(crate) fn advance(&mut self, newer: &Heads, reach: &Reach<'_>) {
         self.chain.retain(|hash| !reach.holds(hash));
@@ -135,11 +148,18 @@ impl Heads {
 pub(crate) struct Reach<'a> {
     group: &'a Group,
     records: BTreeSet<RecordHash>,
+    /// The last record of the chain that the heads name no rival of, nor of any before it.
+    last: RecordHash,
     /// Who the chain of the heads says is an admin no more.
     former: &'a BTreeMap<DeviceId, Option<RecordHash>>,
 }
 
 impl Reach<'_> {
+    /// The last record of the chain that the heads name no rival of, nor of any before it.
+    pub(crate) fn last(&self) -> RecordHash {
+        self.last
+    }
+
     /// Whether the heads lead back to `hash`.
     pub(crate) fn holds(&self, hash: &RecordHash) -> bool {
         self.records.contains(hash)
@@ -183,7 +203,7 @@ struct Entry {
 
 /// The records a host holds of one group.
 ///
-/// What it answers is worked out from the records alone, so hosts that hold the same ones agree whatever order they came in. The one exception is [`Group::members`] after a [`Conflict`], which no record dates.
+/// What it answers is worked out from the records and from which of the admin chain is settled, so hosts that hold and have settled the same agree whatever order it came in. The one exception is [`Group::members`] after a [`Conflict`], which no record dates.
 #[derive(Debug, Clone)]
 pub struct Group {
     id: GroupId,
@@ -191,6 +211,10 @@ pub struct Group {
     /// The records that follow each record.
     next: BTreeMap<RecordHash, BTreeSet<RecordHash>>,
     entries: BTreeMap<RecordHash, Entry>,
+    /// The last record of the admin chain that is settled. No held record is a rival of it or of one before it.
+    settled: RecordHash,
+    /// Those who signed a rival of a settled record as well as that record, as far as this has seen since it was opened.
+    double_signers: BTreeSet<DeviceId>,
     /// While there is a conflict: the members there were when it was found, without those since removed.
     kept: Option<BTreeSet<DeviceId>>,
 }
@@ -308,6 +332,8 @@ impl Group {
             )]),
             next: BTreeMap::new(),
             entries: BTreeMap::new(),
+            settled: RecordHash(id.0),
+            double_signers: BTreeSet::new(),
             kept: None,
         })
     }
@@ -374,6 +400,12 @@ impl Group {
         }
         let former = former_after(parent, &claims)?;
         let record = agreed(verifier, record, &signers).await?;
+        if !self.line_to(previous).contains(&self.settled) {
+            let double_signers =
+                self.signers_of_both(&self.line_to(self.settled), previous, &record);
+            self.double_signers.extend(&double_signers);
+            return Err(Refusal::Settled { double_signers });
+        }
         self.next.entry(previous).or_default().insert(hash);
         self.chain.insert(
             hash,
@@ -384,6 +416,124 @@ impl Group {
             },
         );
         Ok(Accepted::New)
+    }
+
+    /// Who signed `rival`, which follows `previous`, and also the record of `line` that follows it.
+    fn signers_of_both(
+        &self,
+        line: &BTreeSet<RecordHash>,
+        previous: RecordHash,
+        rival: &Record,
+    ) -> BTreeSet<DeviceId> {
+        let beside = self.next.get(&previous).into_iter().flatten();
+        beside
+            .filter(|hash| line.contains(hash) && **hash != rival.hash())
+            .flat_map(|hash| self.chain[hash].record.signers())
+            .filter(|signer| rival.signatures().contains_key(signer))
+            .copied()
+            .collect()
+    }
+
+    /// Settles `record`, for which enough of the freshness signers in office have signed, and every record before it. Their rivals go, with all that follows those and the logs of admins that nothing else names. Returns what went, each before what it follows or needs to be read, or `None` when nothing changes: `record` is settled already, is not held or does not follow what is.
+    pub(crate) fn settle(&mut self, record: RecordHash) -> Option<Vec<RecordHash>> {
+        if record == self.settled || !self.chain.contains_key(&record) {
+            return None;
+        }
+        let line = self.line_to(record);
+        if !line.contains(&self.settled) {
+            return None;
+        }
+        let mut gone: Vec<RecordHash> = self
+            .chain
+            .keys()
+            .filter(|hash| !line.contains(hash) && !self.line_to(**hash).contains(&record))
+            .copied()
+            .collect();
+        gone.sort_by_key(|hash| std::cmp::Reverse(self.chain[hash].claims.number()));
+        for rival in &gone {
+            let link = &self.chain[rival];
+            if let Place::Following { previous, .. } = link.claims.place {
+                let both = self.signers_of_both(&line, previous, &link.record);
+                self.double_signers.extend(both);
+            }
+        }
+        self.chain.retain(|hash, _| !gone.contains(hash));
+        self.next.retain(|hash, following| {
+            following.retain(|hash| !gone.contains(hash));
+            !gone.contains(hash) && !following.is_empty()
+        });
+        let admins: BTreeSet<DeviceId> = self
+            .chain
+            .values()
+            .flat_map(|link| link.claims.terms.admins.keys().copied())
+            .collect();
+        let (kept, orphaned): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut self.entries)
+            .into_iter()
+            .partition(|(_, entry)| admins.contains(&entry.claims.admin));
+        self.entries = kept;
+        self.settled = record;
+        if self.conflict().is_none() {
+            self.kept = None;
+        }
+        let mut entries: Vec<(RecordHash, Entry)> = orphaned.into_iter().collect();
+        entries.sort_by_key(|(_, entry)| std::cmp::Reverse(entry.claims.number));
+        Some(
+            entries
+                .into_iter()
+                .map(|(hash, _)| hash)
+                .chain(gone)
+                .collect(),
+        )
+    }
+
+    /// The last record of the admin chain that is settled: enough freshness signers in office signed for it, or for one after it, so no rival of it or of one before it is followed. The founding record is settled from the start.
+    #[must_use]
+    pub fn settled(&self) -> RecordHash {
+        self.settled
+    }
+
+    /// The admins who signed a settled record and also a rival of it, as far as this has seen since it was opened: they cheated, or another holds the key. A [`Conflict`] names those of rivals of which none is settled.
+    #[must_use]
+    pub fn double_signers(&self) -> &BTreeSet<DeviceId> {
+        &self.double_signers
+    }
+
+    /// The last record of the admin chain up to which `heads`, all of them held, lead back to no two rivals.
+    pub(crate) fn unrivalled(&self, heads: &BTreeSet<RecordHash>) -> RecordHash {
+        let named = self.lines_to(heads);
+        let mut last = RecordHash(self.id.0);
+        loop {
+            let following = self.next.get(&last).into_iter().flatten();
+            let mut following = following.filter(|hash| named.contains(hash));
+            match (following.next(), following.next()) {
+                (Some(only), None) => last = *only,
+                _ => return last,
+            }
+        }
+    }
+
+    /// Each record of the admin chain that `named` leads back to and that is at odds with what `promised` leads back to: it has a rival there. Two rivals that both lead back to are at odds with neither. All are held.
+    pub(crate) fn at_odds(
+        &self,
+        named: &BTreeSet<RecordHash>,
+        promised: &BTreeSet<RecordHash>,
+    ) -> BTreeSet<RecordHash> {
+        let (named, promised) = (self.lines_to(named), self.lines_to(promised));
+        let rivalled = |hash: &RecordHash| {
+            let Place::Following { previous, .. } = self.chain[hash].claims.place else {
+                return false;
+            };
+            self.next[&previous].iter().any(|beside| {
+                beside != hash
+                    && promised.contains(beside)
+                    && !(named.contains(beside) && promised.contains(hash))
+            })
+        };
+        named
+            .iter()
+            .filter(|hash| rivalled(hash))
+            .copied()
+            .collect()
     }
 
     /// Adds to a held record of the admin chain the signatures of `signed` it lacks, which can name more of those who signed two rivals.
@@ -457,7 +607,7 @@ impl Group {
 
     /// The last record of the admin chain that has no rival, and the rivals that follow it if any do.
     fn position(&self) -> (&Link, Option<&BTreeSet<RecordHash>>) {
-        let mut hash = RecordHash(self.id.0);
+        let mut hash = self.settled;
         loop {
             let following = self.next.get(&hash);
             match following.and_then(|records| records.first().map(|first| (records, first))) {
@@ -484,7 +634,7 @@ impl Group {
         &self.current().claims.terms
     }
 
-    /// The conflict that ends the group, if there is one.
+    /// The conflict that ends the group unless the freshness signers settle one of its records, if there is one.
     #[must_use]
     pub fn conflict(&self) -> Option<Conflict> {
         let (last, rivals) = self.position();
@@ -583,6 +733,11 @@ impl Group {
         line
     }
 
+    /// `heads`, which are held records of the admin chain, and every record before them.
+    fn lines_to(&self, heads: &BTreeSet<RecordHash>) -> BTreeSet<RecordHash> {
+        heads.iter().flat_map(|hash| self.line_to(*hash)).collect()
+    }
+
     /// The records of the admin chain from the founding one to the one that holds.
     pub(crate) fn line(&self) -> Vec<(RecordHash, &AdminClaims)> {
         let mut line: Vec<_> = self
@@ -657,24 +812,9 @@ impl Group {
         if !missing.is_empty() {
             return Err(Unreached::Missing(missing));
         }
-        let mut records: BTreeSet<RecordHash> = heads
-            .chain
-            .iter()
-            .flat_map(|hash| self.line_to(*hash))
-            .collect();
-        let mut at = &self.chain[&RecordHash(self.id.0)];
-        loop {
-            let mut following = self
-                .next
-                .get(&at.record.hash())
-                .into_iter()
-                .flatten()
-                .filter(|hash| records.contains(hash));
-            match (following.next(), following.next()) {
-                (Some(only), None) => at = &self.chain[only],
-                _ => break,
-            }
-        }
+        let mut records = self.lines_to(&heads.chain);
+        let unrivalled = self.unrivalled(&heads.chain);
+        let at = &self.chain[&unrivalled];
         // The chain names these, so the heads need not.
         let last: BTreeSet<RecordHash> = at.former.values().flatten().copied().collect();
         let missing: BTreeSet<RecordHash> = last
@@ -691,6 +831,7 @@ impl Group {
         Ok(Reach {
             group: self,
             records,
+            last: unrivalled,
             former: &at.former,
         })
     }

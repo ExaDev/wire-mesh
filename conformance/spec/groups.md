@@ -60,7 +60,9 @@ Each record states in full what holds from then on. A receiver MUST refuse one t
 
 [`grants.md`](grants.md) says what a grant is. It is withdrawn by a record that leaves it out.
 
-**Conflict.** Two records that follow the same one, each with its M signatures, end the group. A host MUST keep following the last record that has no such rival, name the admins who signed both, and take no new member. No record says when a host learned of the conflict, so the host keeps the members it had at that moment, across restarts too, and drops whoever the records it follows no longer make one. The group has to be founded again.
+**Settled records.** A record is **settled** for a host once the group's freshness signers have signed for it or for one that follows it, in the way that [`freshness.md`](freshness.md) says, and so is every record before it. The founding record is settled from the start. A host MUST NOT follow a rival of a settled record, which is another record that follows the same one, nor anything that follows a rival. It refuses them, names the admins who signed both, and does away with those it held. So a removed admin cannot undo their removal by signing, with the key they had, a rival of what came before it.
+
+**Conflict.** Two records that follow the same one, each with its M signatures and neither of them settled, are a conflict. A host MUST keep following the last record that has no such rival, name the admins who signed both, and take no new member. When one of the two is settled the conflict is over, and the host goes on with that one and whoever is a member by it. Otherwise the group has ended. No record says when a host learned of the conflict, so the host keeps the members it had at that moment, across restarts too, and drops whoever the records it follows no longer make one. The group has to be founded again.
 
 An admin MUST NOT sign two different records with one `number`, and MUST store which one they sign before the signature leaves their device. An admin signs only a record whose `last-entry` values and `forced-start` entries they hold, and whose new grants they have read.
 
@@ -93,8 +95,10 @@ An admin with two entries at one number has cheated or lost the key. A host SHOU
 
 Records do not say that they are all there are. [`freshness.md`](freshness.md) adds that, and no work passes between members without it.
 
-These rules make membership a function of the records held. Hosts that hold the same ones agree, whatever order they arrived in, except about who was admitted around the time of a conflict.
+These rules make membership a function of the records held and of which are settled. Hosts for which both are the same agree, whatever order anything arrived in, except about who was admitted around the time of a conflict.
 
 ## Joining
 
 An invitation into a group ([`invitations.md`](invitations.md)) has as its `group` the group-id in lowercase hexadecimal. Redeeming it gives a peer grant and no membership. The grant is the request to join: it proves who was invited, by whom and into which group. An admin who is shown it MUST check that it holds, that it names this group, and that its issuer is a member or an admin, and answers it by admitting its bearer or not at all.
+
+A device that joins has settled nothing yet. Whoever holds the keys of former admins can show it a rival line of the admin chain, and it settles that one if those admins were the freshness signers too or the line replaces the signers by force. The records do not say which line is the group's. The device therefore SHOULD take the records from whoever invited it before it takes them from anyone else. The same holds for a device that kept the group but has settled nothing since the record that the lines part from. One that settled on the wrong line has to be given the group again.

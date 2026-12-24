@@ -10,7 +10,7 @@ use wire_mesh_wire::to_vec;
 use wire_mesh_wire::value::CborValue;
 
 use crate::group::{Accepted, Group, Heads, Unreached};
-use crate::record::{bytes, hashes, map, Fields, GroupId, RecordError, RecordHash};
+use crate::record::{bytes, hashes, map, AdminClaims, Fields, GroupId, RecordError, RecordHash};
 use crate::signer_record::{SignerClaims, SignerRecord, StatementClaims};
 use crate::store::{GroupStore, StoreError};
 
@@ -38,8 +38,10 @@ pub enum SignerRefusal {
         /// When, in milliseconds since the Unix epoch.
         at: u64,
     },
-    /// The statement leaves out these records, which an accepted one named, and the chain it names does not void them.
+    /// The statement leaves out these records, which are settled or an accepted one named, and the chain it names does not void them.
     Behind(BTreeSet<RecordHash>),
+    /// The statement names a rival of a settled record.
+    Rival,
     /// It contradicts what is held.
     Invalid(String),
 }
@@ -63,6 +65,9 @@ impl std::fmt::Display for SignerRefusal {
                 "the statement leaves out {} records that an earlier one named",
                 records.len()
             ),
+            SignerRefusal::Rival => {
+                f.write_str("the statement names a rival of a record that is settled")
+            }
             SignerRefusal::Invalid(why) => f.write_str(why),
         }
     }
@@ -338,6 +343,40 @@ impl Service {
     }
 }
 
+/// The last record of the admin chain that 2f+1 signers in office have promised to name, by acknowledgements and stops together. None of them signs for a rival of it, so no 2f+1 ever do while no more than f are dishonest.
+fn promised_by_quorum(group: &Group, vouched: &Vouched) -> Option<RecordHash> {
+    let current = Service::of(group, vouched).current;
+    let mut said: Vec<(RecordHash, &SignerRecord)> = Vec::new();
+    for record in vouched.values() {
+        match record.claims() {
+            SignerClaims::Acknowledgement(claims)
+                if claims.term == current.record
+                    && group.admin_claims(&claims.record).is_some() =>
+            {
+                said.push((claims.record, record));
+            }
+            SignerClaims::Stop(claims) if claims.term == current.record => {
+                said.push((claims.replacement, record));
+            }
+            _ => {}
+        }
+    }
+    let agreed = said.iter().map(|(record, _)| *record).filter(|record| {
+        let signers: BTreeSet<&DeviceId> = said
+            .iter()
+            .filter(|(later, _)| group.follows(later, record))
+            .flat_map(|(_, one)| one.signers())
+            .collect();
+        signers.len() >= quorum(&current.signers)
+    });
+    // Signers in office by a change in turn are there because 2f+1 of those before them stopped for it.
+    let appointed = (!current.forced).then_some(current.record);
+    agreed
+        .chain(appointed)
+        .filter(|record| group.follows(record, &group.settled()))
+        .max_by_key(|record| group.admin_claims(record).map(AdminClaims::number))
+}
+
 #[derive(Debug, Clone)]
 struct Stated {
     /// The accepted statement that lasts longest.
@@ -435,11 +474,52 @@ impl Freshness {
         if let Some(stored) = store.storage().get(&key).await? {
             state.stated = Some(stated_from(&stored).map_err(|error| damaged(&key, error))?);
         }
-        Ok(Freshness {
+        let freshness = Freshness {
             store,
             clock,
-            state: Mutex::new(state),
-        })
+            state: Mutex::new(State::default()),
+        };
+        // What settles a record is kept apart from the record of it, and a crash can come between the two.
+        if let Some(stated) = &state.stated {
+            let group = freshness.store.group().await;
+            if let Ok(reach) = group.reach(&stated.seen) {
+                freshness.store.settle(reach.last()).await?;
+            }
+        }
+        freshness.settle(&mut state).await?;
+        *freshness.state.lock().await = state;
+        Ok(freshness)
+    }
+
+    /// Settles what the acknowledgements and stops in `state` do, and forgets those that rest on a record that went.
+    async fn settle(&self, state: &mut State) -> Result<(), StoreError> {
+        loop {
+            let group = self.store.group().await;
+            let gone: Vec<RecordHash> = state
+                .vouched
+                .iter()
+                .filter(|(_, record)| match record.claims() {
+                    SignerClaims::Acknowledgement(claims) => group.record(&claims.record).is_none(),
+                    SignerClaims::Stop(claims) => {
+                        group.admin_claims(&claims.replacement).is_none()
+                            || claims.heads.all().any(|head| group.record(head).is_none())
+                    }
+                    SignerClaims::Statement(_) => false,
+                })
+                .map(|(hash, _)| *hash)
+                .collect();
+            for hash in gone {
+                let key = format!("{}{hash}", vouched_prefix(&self.store.id()));
+                self.store.storage().delete(&key).await?;
+                state.vouched.remove(&hash);
+            }
+            let Some(record) = promised_by_quorum(&group, &state.vouched) else {
+                return Ok(());
+            };
+            if !self.store.settle(record).await? {
+                return Ok(());
+            }
+        }
     }
 
     /// The group's records.
@@ -494,11 +574,13 @@ impl Freshness {
         match record.claims() {
             SignerClaims::Statement(claims) => {
                 let service = Service::of(&group, &state.vouched);
-                let Some(stated) =
+                let Some((stated, last)) =
                     self.follow(&group, &service, state.stated.as_ref(), &record, claims)?
                 else {
                     return Ok(Accepted::Known);
                 };
+                self.store.settle(last).await?;
+                self.settle(&mut state).await?;
                 let stored = to_vec(&map([
                     ("statement", Some(bytes(&stated.statement.encode()))),
                     ("seen", Some(heads_value(&stated.seen))),
@@ -512,19 +594,23 @@ impl Freshness {
                 if group.record(&claims.record).is_none() {
                     return Err(SignerRefusal::Missing(BTreeSet::from([claims.record])).into());
                 }
-                self.vouch(&group, &mut state, record).await
+                let accepted = self.vouch(&group, &mut state, record).await?;
+                self.settle(&mut state).await?;
+                Ok(accepted)
             }
             SignerClaims::Stop(claims) => {
                 if group.admin_claims(&claims.replacement).is_none() {
                     return Err(SignerRefusal::Missing(BTreeSet::from([claims.replacement])).into());
                 }
                 group.reach(&claims.heads).map_err(SignerRefusal::from)?;
-                self.vouch(&group, &mut state, record).await
+                let accepted = self.vouch(&group, &mut state, record).await?;
+                self.settle(&mut state).await?;
+                Ok(accepted)
             }
         }
     }
 
-    /// What is stated once `statement` follows `before`, or `None` when it adds nothing.
+    /// What is stated once `statement` follows `before`, with the last record of the admin chain that it settles, or `None` when it adds nothing.
     fn follow(
         &self,
         group: &Group,
@@ -532,7 +618,7 @@ impl Freshness {
         before: Option<&Stated>,
         statement: &SignerRecord,
         claims: &StatementClaims,
-    ) -> Result<Option<Stated>, SignerRefusal> {
+    ) -> Result<Option<(Stated, RecordHash)>, SignerRefusal> {
         if claims.term != service.current.record {
             return Err(SignerRefusal::NotInOffice { term: claims.term });
         }
@@ -540,12 +626,17 @@ impl Freshness {
             return Err(SignerRefusal::Expired { at: claims.expires });
         }
         let reach = group.reach(&claims.heads)?;
-        let mut seen = before.map_or_else(Heads::default, |stated| stated.seen.clone());
+        let mut seen = before
+            .map_or_else(Heads::default, |stated| stated.seen.clone())
+            .still_held(group);
         let mut named = seen.clone();
-        named.chain.insert(claims.term);
+        named.chain.extend([claims.term, group.settled()]);
         let behind = named.beyond(&reach);
         if !behind.is_empty() {
             return Err(SignerRefusal::Behind(behind));
+        }
+        if !group.follows(&reach.last(), &group.settled()) {
+            return Err(SignerRefusal::Rival);
         }
         let mut lasting = statement;
         if let Some(stated) = before {
@@ -557,9 +648,10 @@ impl Freshness {
         seen.advance(&claims.heads, &reach);
         let adds = before
             .is_none_or(|stated| stated.seen != seen || stated.statement.hash() != lasting.hash());
-        Ok(adds.then(|| Stated {
-            statement: lasting.clone(),
-            seen,
+        let last = reach.last();
+        Ok(adds.then(|| {
+            let statement = lasting.clone();
+            (Stated { statement, seen }, last)
         }))
     }
 

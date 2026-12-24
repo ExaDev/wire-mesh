@@ -10,9 +10,9 @@ use wire_mesh_core::domain::RevocationView;
 use wire_mesh_core::ports::{Clock, Identity, KeyValueStorage};
 use wire_mesh_group::{
     Accepted, AcknowledgementClaims, Action, Admin, AdminClaims, AdminError, Claims, Completion,
-    EntryClaims, Freshness, FreshnessError, Gate, GateRefusal, GroupStore, Heads, Office, Record,
-    RecordError, RecordHash, Signer, SignerError, SignerRecord, SignerRefusal, Standing,
-    StatementClaims, StopClaims, Terms,
+    EntryClaims, Freshness, FreshnessError, Gate, GateRefusal, GrantHash, GroupStore, Heads,
+    Office, Record, RecordError, RecordHash, Refusal, Signer, SignerError, SignerRecord,
+    SignerRefusal, Standing, StatementClaims, StopClaims, StoreError, Terms,
 };
 use wire_mesh_wire::identity::DeviceId;
 
@@ -1217,43 +1217,269 @@ async fn admins_force_only_a_change_of_signers_and_from_entries_they_hold() {
     );
 }
 
+/// A record by which `admins` put `terms` in force after the one that `group` holds.
+async fn next(
+    group: &wire_mesh_group::Group,
+    admins: &[&Key],
+    terms: Terms,
+    removed: &[&Key],
+) -> Record {
+    let removed = removed.iter().map(|admin| (id(admin), None)).collect();
+    signed(admins, group.propose(terms, removed)).await
+}
+
+/// A group that one admin founded, who was its one signer too, and two others then took over from: the first record adds them and the second leaves the founder out, with one of them as the signer.
+struct TakenOver {
+    founder: Key,
+    others: Vec<Key>,
+    founding: Record,
+    added: Record,
+    removed: Record,
+    clock: Arc<ManualClock>,
+}
+
+async fn taken_over() -> TakenOver {
+    let (founder, others) = (key(), keys(2));
+    let of = |admins: &[&Key], threshold: usize, signer: &Key| {
+        Terms::new(
+            admins.iter().map(|key| key.identity_key().clone()),
+            threshold,
+            [id(signer)],
+        )
+    };
+    let founding = AdminClaims::founding([7; 16], of(&[&founder], 1, &founder));
+    let founding = signed(&[&founder], founding).await;
+    let clock = Arc::new(ManualClock(AtomicU64::new(START)));
+    let desk = open(
+        &founder,
+        Arc::new(MemoryStorage::new()),
+        &founding,
+        Arc::clone(&clock),
+    )
+    .await;
+    let group = desk.store.group().await;
+    let terms = of(&[&founder, &others[0], &others[1]], 2, &founder);
+    let added = next(&group, &[&founder], terms, &[]).await;
+    desk.told(&[&added]).await;
+    let group = desk.store.group().await;
+    let terms = of(&[&others[0], &others[1]], 2, &others[0]);
+    let mut removed = group.propose(terms, BTreeMap::from([(id(&founder), None)]));
+    removed.forced_start = Some(BTreeSet::new());
+    let removed = signed(&[&others[0], &others[1]], removed).await;
+    TakenOver {
+        founder,
+        others,
+        founding,
+        added,
+        removed,
+        clock,
+    }
+}
+
+impl TakenOver {
+    async fn desk(&self, key: &Key) -> Desk {
+        open(
+            key,
+            Arc::new(MemoryStorage::new()),
+            &self.founding,
+            Arc::clone(&self.clock),
+        )
+        .await
+    }
+
+    /// A record that follows the founding one as `added` does, signed by the founder alone.
+    async fn rival(&self) -> Record {
+        let group = self.desk(&self.founder).await.store.group().await;
+        let mut terms = group.terms().clone();
+        terms.grants.insert(GrantHash([3; 32]));
+        next(&group, &[&self.founder], terms, &[]).await
+    }
+}
+
 #[tokio::test]
-async fn a_statement_names_both_records_of_a_conflict() {
-    let pool = pool(1).await;
-    let group = pool.host.store.group().await;
+async fn the_removal_of_an_admin_stands_whatever_its_key_signs_afterwards() {
+    let group = taken_over().await;
+    let rival = group.rival().await;
+    let signer = group.desk(&group.others[0]).await;
+    let line = [&group.added, &group.removed];
+    signer.told(&line).await;
+    let acknowledged = signer.signer.acknowledge(group.removed.hash()).await;
+    let acknowledged = acknowledged.expect("acknowledge");
+    let stated = signer.signer.sign(&signer.claims().await).await;
+    let stated = stated.expect("state");
+    let member = id(&key());
+    let admission = signed(
+        &[&group.others[1]],
+        EntryClaims {
+            group: group.founding.group(),
+            admin: id(&group.others[1]),
+            number: 0,
+            previous: None,
+            member,
+            action: admit(),
+        },
+    )
+    .await;
+    // Either of what a signer says of the removal is enough.
+    for word in [&acknowledged, &stated] {
+        let host = group.desk(&key()).await;
+        host.told(&line).await;
+        host.told(&[&admission]).await;
+        host.shown(word).await.expect("taken");
+        for _ in 0..2 {
+            let _ = host.store.accept(&rival.encode()).await;
+        }
+        let holds = |held: wire_mesh_group::Group| {
+            assert_eq!(held.head(), group.removed.hash());
+            assert_eq!(held.conflict(), None);
+            assert!(held.is_member(&member));
+        };
+        holds(host.store.group().await);
+        assert_eq!(host.freshness.office().await.term, group.removed.hash());
+        let host = host.restarted(&group.founding).await;
+        holds(host.store.group().await);
+        assert_eq!(host.freshness.office().await.term, group.removed.hash());
+    }
+}
+
+/// Two rivals that follow the founding record of `pool`, each signed by two of its admins.
+async fn rivals(pool: &Pool) -> [Record; 2] {
+    let group = pool.desk(&key()).await.store.group().await;
     let mut rivals = Vec::new();
     for threshold in [2, 3] {
         let mut terms = group.terms().clone();
         terms.member_threshold = threshold;
-        let claims = group.propose(terms, BTreeMap::new());
-        rivals.push(signed(&[&pool.admins[0], &pool.admins[1]], claims).await);
+        rivals.push(next(&group, &[&pool.admins[0], &pool.admins[1]], terms, &[]).await);
     }
-    // The host accepted a statement while it knew of one of them.
-    pool.tell_all(&[&rivals[0]]).await;
-    let before = pool.stated(&pool.desks[0].claims().await, 1).await;
-    pool.host.shown(&before).await.expect("fresh");
-    pool.desks[0].told(&[&rivals[1]]).await;
+    rivals.try_into().expect("two")
+}
+
+#[tokio::test]
+async fn a_statement_names_both_records_of_a_conflict() {
+    let pool = pool(1).await;
+    let rivals = rivals(&pool).await;
+    pool.desks[0].told(&[&rivals[0], &rivals[1]]).await;
     let claims = pool.desks[0].claims().await;
     assert_eq!(claims.heads.chain, hashes(&[&rivals[0], &rivals[1]]));
     let both = pool.stated(&claims, 1).await;
-    // So a host learns of the conflict from the next statement.
+    // So a host that knew of one of them learns of the conflict from the next statement.
+    pool.host.told(&[&rivals[0]]).await;
     assert_eq!(
         pool.host.shown(&both).await,
         Err(SignerRefusal::Missing(hashes(&[&rivals[1]])))
     );
     pool.host.told(&[&rivals[1]]).await;
-    assert!(pool.host.store.group().await.conflict().is_some());
     pool.host.shown(&both).await.expect("covers both");
-    // One that leaves out either is behind.
+    let group = pool.host.store.group().await;
+    assert!(group.conflict().is_some());
+    assert_eq!(group.settled(), pool.founding.hash());
+    // One that leaves out either is behind, and its signer gives no such word.
     for rival in &rivals {
         let mut one = claims.clone();
         one.heads.chain = hashes(&[rival]);
+        assert!(matches!(
+            pool.desks[0].signer.sign(&one).await,
+            Err(SignerError::Lacks(_))
+        ));
+        assert!(matches!(
+            pool.desks[0].signer.acknowledge(rival.hash()).await,
+            Err(SignerError::Rival(_))
+        ));
         let one = vouched(&[&pool.signers[0]], one).await;
         assert!(matches!(
             pool.host.shown(&one).await,
             Err(SignerRefusal::Behind(_))
         ));
     }
+}
+
+#[tokio::test]
+async fn a_statement_settles_one_of_two_rivals_and_ends_the_conflict() {
+    let pool = pool(4).await;
+    let [kept, other] = rivals(&pool).await;
+    let member = pool.entry(0, None, id(&key()), admit()).await;
+    pool.tell_all(&[&member]).await;
+    for desk in &pool.desks[..3] {
+        desk.told(&[&kept]).await;
+    }
+    let statement = pool.stated(&pool.desks[0].claims().await, 3).await;
+    for order in [[&kept, &other], [&other, &kept]] {
+        let host = pool.desk(&key()).await;
+        host.told(&[&member]).await;
+        host.told(&order).await;
+        assert!(host.store.group().await.conflict().is_some());
+        host.shown(&statement).await.expect("fresh");
+        let host = host.restarted(&pool.founding).await;
+        let group = host.store.group().await;
+        assert_eq!((group.head(), group.conflict()), (kept.hash(), None));
+        assert_eq!(group.record(&other.hash()), None);
+        assert_eq!(group.settled(), kept.hash());
+        // It is refused from then on, with those who signed both.
+        let refused = host.store.accept(&other.encode()).await;
+        let both = ids(&pool.admins[..2]);
+        assert_eq!(
+            refused,
+            Err(StoreError::Refused(Refusal::Settled {
+                double_signers: both.clone()
+            }))
+        );
+        assert_eq!(host.store.group().await.double_signers(), &both);
+    }
+}
+
+#[tokio::test]
+async fn a_signer_signs_for_no_rival_of_what_it_signed_for() {
+    let pool = pool(4).await;
+    let rivals = rivals(&pool).await;
+    // One signer acknowledges each, and then all of them hold both.
+    for (desk, rival) in pool.desks.iter().zip(&rivals) {
+        desk.told(&[rival]).await;
+        desk.signer.acknowledge(rival.hash()).await.expect("free");
+    }
+    for desk in &pool.desks {
+        desk.told(&[&rivals[0], &rivals[1]]).await;
+    }
+    for (at, desk) in pool.desks[..2].iter().enumerate() {
+        let own = desk.claims().await;
+        assert_eq!(own.heads.chain, hashes(&[&rivals[at]]));
+        desk.signer.sign(&own).await.expect("its own side");
+        let both = pool.desks[2].claims().await;
+        assert_eq!(both.heads.chain.len(), 2);
+        assert_eq!(
+            desk.signer.sign(&both).await,
+            Err(SignerError::Rival(hashes(&[&rivals[1 - at]])))
+        );
+        assert_eq!(
+            desk.signer.acknowledge(rivals[1 - at].hash()).await,
+            Err(SignerError::Rival(hashes(&[&rivals[1 - at]])))
+        );
+    }
+    // Once a quorum settles the other side, the signer goes with it.
+    let quorum: Vec<&Key> = pool.signers[1..].iter().collect();
+    let settled = vouched(&quorum, pool.desks[1].claims().await).await;
+    let changed = &pool.desks[0];
+    changed.shown(&settled).await.expect("fresh");
+    let claims = changed.claims().await;
+    assert_eq!(claims.heads.chain, hashes(&[&rivals[1]]));
+    changed.signer.sign(&claims).await.expect("sign");
+}
+
+#[tokio::test]
+async fn a_change_of_signers_is_settled_by_the_stops_for_it() {
+    let Change { pool, change, .. } = changing().await;
+    let group = pool.desk(&key()).await.store.group().await;
+    let mut terms = group.terms().clone();
+    terms.member_threshold = 2;
+    let rival = next(&group, &[&pool.admins[0], &pool.admins[2]], terms, &[]).await;
+    for desk in &pool.desks[..3] {
+        let stop = desk.signer.stop().await.expect("stop");
+        pool.host.shown(&stop).await.expect("counted");
+    }
+    assert!(matches!(
+        pool.host.store.accept(&rival.encode()).await,
+        Err(StoreError::Refused(Refusal::Settled { .. }))
+    ));
+    assert_eq!(pool.host.freshness.office().await.term, change.hash());
 }
 
 #[tokio::test]
@@ -1264,21 +1490,16 @@ async fn an_entry_counts_again_when_a_conflict_takes_back_what_voided_it() {
     pool.tell_all(&[&removal]).await;
     let named = pool.stated(&desk.claims().await, 1).await;
     pool.host.shown(&named).await.expect("fresh");
-    // One record voids it, and the host accepts a statement without it.
+    // One record voids it, and before any signer says a word of that record its rival comes.
     let group = pool.host.store.group().await;
     let mut terms = group.terms().clone();
     terms.admins.remove(&id(&pool.admins[2]));
-    let undo = group.propose(terms, BTreeMap::from([(id(&pool.admins[2]), None)]));
-    let undo = signed(&[&pool.admins[0], &pool.admins[1]], undo).await;
+    let two = [&pool.admins[0], &pool.admins[1]];
+    let undo = next(&group, &two, terms, &[&pool.admins[2]]).await;
     pool.tell_all(&[&undo]).await;
-    pool.clock.advance(HOUR);
-    let without = pool.stated(&desk.claims().await, 1).await;
-    pool.host.shown(&without).await.expect("the chain voids it");
-    // Its rival does not, and neither of them holds.
     let mut terms = group.terms().clone();
     terms.member_threshold = 2;
-    let rival = group.propose(terms, BTreeMap::new());
-    let rival = signed(&[&pool.admins[0], &pool.admins[2]], rival).await;
+    let rival = next(&group, &[&pool.admins[0], &pool.admins[2]], terms, &[]).await;
     pool.tell_all(&[&rival]).await;
     let claims = desk.claims().await;
     assert_eq!(claims.heads.entries, hashes(&[&removal]));

@@ -73,8 +73,16 @@ fn records_prefix(id: &GroupId) -> String {
     format!("groups/{id}/record/")
 }
 
+fn record_key(id: &GroupId, hash: &RecordHash) -> String {
+    format!("{}{hash}", records_prefix(id))
+}
+
 fn kept_key(id: &GroupId) -> String {
     format!("groups/{id}/kept-in-conflict")
+}
+
+fn settled_key(id: &GroupId) -> String {
+    format!("groups/{id}/settled")
 }
 
 fn unfinished_key(id: &GroupId) -> String {
@@ -175,6 +183,19 @@ impl GroupStore {
         for record in records {
             group.insert(&*verifier, record).await.map_err(damaged)?;
         }
+        if let Some(settled) = storage.get(&settled_key(&id)).await? {
+            let settled = settled
+                .try_into()
+                .map(RecordHash)
+                .map_err(|_| corrupt("what is settled is not a hash".to_owned()))?;
+            if group.record(&settled).is_none() {
+                return Err(corrupt("the settled record is gone".to_owned()));
+            }
+            // A crash can leave some of the rivals in storage.
+            for gone in group.settle(settled).into_iter().flatten() {
+                storage.delete(&record_key(&id, &gone)).await?;
+            }
+        }
         if group.conflict().is_some() {
             let kept = storage
                 .get(&kept_key(&id))
@@ -204,8 +225,27 @@ impl GroupStore {
     }
 
     async fn keep(&self, record: &Record) -> Result<(), CoreError> {
-        let key = format!("{}{}", records_prefix(&self.id), record.hash());
+        let key = record_key(&self.id, &record.hash());
         self.storage.set(&key, record.encode()).await
+    }
+
+    /// Settles `record` as [`Group::settle`] does, and has stored that when it returns. Says whether it changed anything.
+    pub(crate) async fn settle(&self, record: RecordHash) -> Result<bool, StoreError> {
+        let mut held = self.group.lock().await;
+        let mut group = held.clone();
+        let Some(gone) = group.settle(record) else {
+            return Ok(false);
+        };
+        // Before the rivals go, because opening the group then finishes the step.
+        self.storage
+            .set(&settled_key(&self.id), record.0.to_vec())
+            .await?;
+        for gone in gone {
+            self.storage.delete(&record_key(&self.id, &gone)).await?;
+        }
+        *held = group;
+        self.changed();
+        Ok(true)
     }
 
     /// The group as it stands.
