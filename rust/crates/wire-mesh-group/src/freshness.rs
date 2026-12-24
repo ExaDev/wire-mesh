@@ -217,6 +217,26 @@ fn stops(
     (stopped, reported)
 }
 
+/// Whether `one` acknowledges a record that is or follows the one `other` acknowledges, for every signer of `other`.
+fn says_as_much(group: &Group, one: &SignerRecord, other: &SignerRecord) -> bool {
+    let (SignerClaims::Acknowledgement(later), SignerClaims::Acknowledgement(earlier)) =
+        (one.claims(), other.claims())
+    else {
+        return false;
+    };
+    let signers: BTreeSet<&DeviceId> = one.signers().collect();
+    later.term == earlier.term
+        && other.signers().all(|signer| signers.contains(signer))
+        && group.follows(&later.record, &earlier.record)
+}
+
+/// Whether a kept acknowledgement of a later record already says all that `record` does.
+fn says_less(group: &Group, record: &SignerRecord, vouched: &Vouched) -> bool {
+    vouched
+        .iter()
+        .any(|(held, other)| *held != record.hash() && says_as_much(group, other, record))
+}
+
 impl Service {
     fn of(group: &Group, vouched: &Vouched) -> Self {
         let mut line = group.line().into_iter();
@@ -485,20 +505,21 @@ impl Freshness {
                 ]));
                 self.keep(&stated_key(&id), stored).await?;
                 state.stated = Some(stated);
+                self.store.changed();
                 Ok(Accepted::New)
             }
             SignerClaims::Acknowledgement(claims) => {
                 if group.record(&claims.record).is_none() {
                     return Err(SignerRefusal::Missing(BTreeSet::from([claims.record])).into());
                 }
-                self.vouch(&mut state, record).await
+                self.vouch(&group, &mut state, record).await
             }
             SignerClaims::Stop(claims) => {
                 if group.admin_claims(&claims.replacement).is_none() {
                     return Err(SignerRefusal::Missing(BTreeSet::from([claims.replacement])).into());
                 }
                 group.reach(&claims.heads).map_err(SignerRefusal::from)?;
-                self.vouch(&mut state, record).await
+                self.vouch(&group, &mut state, record).await
             }
         }
     }
@@ -542,9 +563,10 @@ impl Freshness {
         }))
     }
 
-    /// Keeps an acknowledgement or a stop, together with the signatures already held on the same.
+    /// Keeps an acknowledgement or a stop, together with the signatures already held on the same, in place of the acknowledgements that say no more than it does.
     async fn vouch(
         &self,
+        group: &Group,
         state: &mut State,
         mut record: SignerRecord,
     ) -> Result<Accepted, FreshnessError> {
@@ -574,12 +596,27 @@ impl Freshness {
         if let Some(held) = held {
             record.merge(held);
         }
-        if record.signature_count() == before {
+        if record.signature_count() == before || says_less(group, &record, &state.vouched) {
             return Ok(Accepted::Known);
         }
-        let key = format!("{}{hash}", vouched_prefix(&self.store.id()));
-        self.keep(&key, record.encode()).await?;
+        let covered: Vec<RecordHash> = state
+            .vouched
+            .iter()
+            .filter(|(held, other)| **held != hash && says_as_much(group, &record, other))
+            .map(|(held, _)| *held)
+            .collect();
+        let key = |hash| format!("{}{hash}", vouched_prefix(&self.store.id()));
+        self.keep(&key(hash), record.encode()).await?;
+        for covered in covered {
+            self.store
+                .storage()
+                .delete(&key(covered))
+                .await
+                .map_err(StoreError::Core)?;
+            state.vouched.remove(&covered);
+        }
         state.vouched.insert(hash, record);
+        self.store.changed();
         Ok(if before == 0 {
             Accepted::New
         } else {
@@ -609,6 +646,13 @@ impl Freshness {
             _ => Standing::Unstated,
         };
         (group, standing)
+    }
+
+    /// All that is kept, for another device to take in this order. The statement comes last, because it can need stops.
+    pub(crate) async fn signer_records(&self) -> Vec<SignerRecord> {
+        let state = self.state.lock().await;
+        let stated = state.stated.as_ref().map(|stated| &stated.statement);
+        state.vouched.values().chain(stated).cloned().collect()
     }
 
     /// Whether the records held are known to be current.

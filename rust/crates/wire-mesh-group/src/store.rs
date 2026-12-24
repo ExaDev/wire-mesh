@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{watch, Mutex, MutexGuard};
 use wire_mesh_core::domain::{device_id_from_hex, device_id_to_hex};
 use wire_mesh_core::ports::{CoreError, Identity, KeyValueStorage};
 use wire_mesh_wire::identity::DeviceId;
@@ -65,6 +65,8 @@ pub struct GroupStore {
     group: Mutex<Group>,
     /// Held while an admin of this device decides what to sign and until that is kept.
     signing: Mutex<()>,
+    /// Counts what was newly kept, by the group or by its signers' part.
+    changes: watch::Sender<u64>,
 }
 
 fn records_prefix(id: &GroupId) -> String {
@@ -197,6 +199,7 @@ impl GroupStore {
             id: group.id(),
             group: Mutex::new(group),
             signing: Mutex::new(()),
+            changes: watch::Sender::new(0),
         }
     }
 
@@ -277,8 +280,22 @@ impl GroupStore {
         if step.len() > 1 {
             self.storage.delete(&unfinished_key(&self.id)).await?;
         }
+        let any = !changed.is_empty();
         *held = group;
+        if any {
+            self.changed();
+        }
         Ok(outcomes)
+    }
+
+    /// Tells whoever waits whenever something new is kept: a record of the group, or something its freshness signers signed.
+    #[must_use]
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    pub(crate) fn changed(&self) {
+        self.changes.send_modify(|count| *count += 1);
     }
 
     pub(crate) fn id(&self) -> GroupId {

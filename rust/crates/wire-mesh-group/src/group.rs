@@ -875,17 +875,55 @@ impl Group {
             .or_else(|| self.entries.get(hash).map(|entry| &entry.record))
     }
 
-    /// Every record held, each after the one it follows and an entry after the records of the admin chain, so that another host can take them in this order. It takes them in one step with [`GroupStore::accept_all`](crate::GroupStore::accept_all), because a record of the chain can void a removal that a later entry makes again.
+    /// Every record held, each after the one it follows, so that another host can take them in this order, all in one step with [`GroupStore::accept_all`](crate::GroupStore::accept_all) or some at a time. The entries of an admin come right after the record of the chain that first names them. So a record that voids a removal comes after the entry by which a remaining admin made it again, and nobody is a member in between.
     #[must_use]
     pub fn records(&self) -> Vec<&Record> {
         let mut chain: Vec<&Link> = self.chain.values().collect();
         chain.sort_by_key(|link| link.claims.number());
         let mut entries: Vec<&Entry> = self.entries.values().collect();
         entries.sort_by_key(|entry| entry.claims.number);
-        chain
-            .into_iter()
-            .map(|link| &link.record)
-            .chain(entries.into_iter().map(|entry| &entry.record))
+        let mut logs: BTreeMap<DeviceId, Vec<&Record>> = BTreeMap::new();
+        for entry in entries {
+            let log = logs.entry(entry.claims.admin).or_default();
+            log.push(&entry.record);
+        }
+        let mut records = Vec::new();
+        for link in chain {
+            records.push(&link.record);
+            for admin in link.claims.terms.admins.keys() {
+                records.extend(logs.remove(admin).into_iter().flatten());
+            }
+        }
+        records
+    }
+
+    /// The records that no other held one follows, void ones among them. They stand for all that are held.
+    pub(crate) fn ends(&self) -> BTreeSet<RecordHash> {
+        let followed: BTreeSet<RecordHash> = self
+            .entries
+            .values()
+            .filter_map(|entry| entry.claims.previous)
+            .collect();
+        let chain = self
+            .chain
+            .keys()
+            .filter(|hash| !self.next.contains_key(hash));
+        let entries = self.entries.keys().filter(|hash| !followed.contains(hash));
+        chain.chain(entries).copied().collect()
+    }
+
+    /// Those of `ends` that are held, and every record they follow.
+    pub(crate) fn before(&self, ends: &BTreeSet<RecordHash>) -> BTreeSet<RecordHash> {
+        ends.iter()
+            .flat_map(|hash| {
+                if self.chain.contains_key(hash) {
+                    self.line_to(*hash)
+                } else if self.entries.contains_key(hash) {
+                    self.chain_to(*hash)
+                } else {
+                    BTreeSet::new()
+                }
+            })
             .collect()
     }
 }

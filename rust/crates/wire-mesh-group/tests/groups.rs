@@ -1104,7 +1104,15 @@ async fn a_host_that_catches_up_never_shows_a_member_whose_removal_was_made_agai
         .map(|record| record.encode())
         .collect();
 
-    // One at a time the voiding comes before the removal, and the victim is a member in between.
+    // Nor does one that is sent them in several messages, wherever these end.
+    let mut in_parts = host_with(&theft.founding, &old).await;
+    for record in ahead.records() {
+        take(&mut in_parts, record).await.expect("take");
+        assert!(!in_parts.is_member(&theft.thiefs_victim));
+    }
+    assert_eq!(in_parts.members(), ahead.members());
+
+    // In another order the voiding can come before the removal, and the victim is a member in between.
     let mut one_at_a_time = host_with(&theft.founding, &old).await;
     take(&mut one_at_a_time, &undo).await.expect("take");
     assert!(one_at_a_time.is_member(&theft.thiefs_victim));
