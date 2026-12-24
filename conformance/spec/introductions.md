@@ -36,4 +36,4 @@ These are each host's own rules, and nothing a peer sends changes them. They MUS
 - A block of a member or a device wins over every record and every other rule. What is blocked is not taken again, and a blocked member introduces nobody.
 - Each direction is accepted separately: that one host takes a peer from an introducer says nothing about whether that peer takes the host.
 
-A host reached through a group needs the group's records to be current before it relies on them.
+A host reached through a group needs the group's records to be current before it relies on them, which [`freshness.md`](freshness.md) decides.
