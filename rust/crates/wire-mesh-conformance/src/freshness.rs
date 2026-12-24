@@ -8,8 +8,8 @@ use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity};
 use wire_mesh_core::domain::bytes_to_hex;
 use wire_mesh_core::ports::Clock;
 use wire_mesh_group::{
-    Completion, Freshness, FreshnessError, GroupStore, Record, RecordHash, SignerRecord,
-    SignerRefusal, Standing,
+    Completion, Freshness, FreshnessError, GroupStore, Record, RecordHash, Refusal, SignerRecord,
+    SignerRefusal, Standing, StoreError,
 };
 
 use super::groups::{check_record_claims, same, Wires};
@@ -93,6 +93,7 @@ fn reason(refusal: &SignerRefusal) -> &'static str {
         SignerRefusal::NotInOffice { .. } => "not-in-office",
         SignerRefusal::Expired { .. } => "expired",
         SignerRefusal::Behind(_) => "behind",
+        SignerRefusal::Rival => "rival",
         SignerRefusal::Invalid(_) => "invalid",
     }
 }
@@ -141,12 +142,13 @@ async fn check_scenario(mut case: Obj, wires: &Wires, founding: &Record) -> Chec
     let mut turned_away = BTreeMap::new();
     for name in offered {
         match read(wires, &name)? {
-            Offered::Group(record) => {
-                store
-                    .accept(&record.encode())
-                    .await
-                    .map_err(|e| format!("{name}: {e}"))?;
-            }
+            Offered::Group(record) => match store.accept(&record.encode()).await {
+                Ok(_) => {}
+                Err(StoreError::Refused(Refusal::Settled { .. })) => {
+                    turned_away.insert(name, "settled".to_owned());
+                }
+                Err(error) => return Err(format!("{name}: {error}")),
+            },
             Offered::Signers(record) => match freshness.accept(&record.encode()).await {
                 Ok(_) => {}
                 Err(FreshnessError::Refused(refusal)) => {
