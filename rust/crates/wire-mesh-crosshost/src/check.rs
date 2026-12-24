@@ -35,7 +35,8 @@ use wire_mesh_core::domain::session::{
 use wire_mesh_core::domain::stream::{ByteStream, StreamError, StreamEvent, StreamExit};
 use wire_mesh_core::ports::{Clock, CoreError, Identity, Transport};
 use wire_mesh_group::{
-    Action, Admin, AdminClaims, Claims, Completion, EntryClaims, GroupId, Record, Terms,
+    records_right, Action, Admin, AdminClaims, Claims, Completion, Credential, EntryClaims,
+    GroupGrant, GroupId, PassOn, Record, Right, Terms,
 };
 use wire_mesh_invite::Via;
 use wire_mesh_kernel::frame::FramePayload;
@@ -58,8 +59,8 @@ use wire_mesh_wire::{encode_frame, Frame};
 
 use crate::hub::AUDIT_OFFSET;
 use crate::node::{
-    deliver_keygen, KeptGroup, RelaySender, GRANTED_ROOT, GRANTED_VERB, KERNEL_OFFSET, LOG_BATCH,
-    REGION, STREAM_WINDOW, TLS_OFFSET, TOKEN_LIFETIME_MS,
+    deliver_keygen, pooled_work, KeptGroup, RelaySender, GRANTED_ROOT, GRANTED_VERB, KERNEL_OFFSET,
+    LOG_BATCH, REGION, STREAM_WINDOW, TLS_OFFSET, TOKEN_LIFETIME_MS,
 };
 use crate::support::{
     direct_session, drive, drive_command, eventually, hex, join_hub, node_scope, sha256, shifted,
@@ -1556,6 +1557,160 @@ async fn group_removal(cx: &Context) -> Outcome<String> {
     Ok("a removal acknowledged by the signer on one host is complete, and another host that hears of it over the relay refuses the member; a stranger is shown nothing".to_owned())
 }
 
+/// Has `kept`, of which the check is the only admin, grant exactly `grants`.
+async fn grants(admin: &Admin, kept: &KeptGroup, grants: &[&GroupGrant]) -> Outcome<Record> {
+    let store = kept.freshness.store();
+    let group = store.group().await;
+    let mut terms = group.terms().clone();
+    terms.grants = grants.iter().map(|grant| grant.hash()).collect();
+    let shown: Vec<GroupGrant> = grants.iter().map(|grant| (*grant).clone()).collect();
+    let proposal = group.propose(terms, std::collections::BTreeMap::new());
+    let record = admin.sign_granting(&proposal, &shown).await?;
+    store.accept(&record.encode()).await?;
+    Ok(record)
+}
+
+/// Two groups whose admin is the check and whose signer is the first node. The second node is a member of ours, and is to work for a member of theirs. It hears of both groups from the check alone, over the relay.
+async fn group_grants(cx: &Context) -> Outcome<String> {
+    let members: [NodeIdentity; 4] = std::array::from_fn(|_| NodeIdentity::generate_ed25519());
+    let [bob, eve, cat, dan] = &members;
+    let mut foundings = Vec::new();
+    for named_after in [bob, eve] {
+        let terms = Terms::new([cx.identity.identity_key().clone()], 1, [cx.node_id]);
+        let nonce = std::array::from_fn(|i| named_after.device_id().0[i]);
+        let founding = AdminClaims::founding(nonce, terms);
+        foundings.push(Record::sign(cx.identity.as_ref(), founding.into()).await?);
+    }
+    let foundings: [Record; 2] = foundings.try_into().map_err(|_| "two groups")?;
+    let [ours, theirs] = foundings.each_ref().map(Record::group);
+    let expires = SystemClock.now_unix_ms() + TOKEN_LIFETIME_MS;
+    let granting = |group, to: GroupId, right: Right, depth| GroupGrant {
+        group,
+        nonce: [1; 16],
+        bearer: DeviceId(to.0),
+        capability: right.capability,
+        scope: right.scope,
+        delegations_remaining: depth,
+        expires,
+        parent: None,
+    };
+    let sees = granting(theirs, ours, records_right(theirs), 0);
+    let mut models = pooled_work();
+    models.scope.path = Some("models".to_owned());
+    let work = granting(ours, theirs, models.clone(), 1);
+
+    let (node, _events) =
+        tls_session(&cx.identity, &cx.node, cx.node_id, HandlerRegistry::new()).await?;
+    let hub = join_hub(&cx.hub, &cx.identity, HandlerRegistry::new()).await?;
+    let second = Some(cx.second_id);
+    let to_node = Via {
+        session: &node,
+        through_relay_to: None,
+    };
+    let to_second = Via {
+        session: &hub.session,
+        through_relay_to: second,
+    };
+    for founding in &foundings {
+        let keep = vec![("founding", bytes(founding.encode()))];
+        drive(&node, None, "group-keep", keep, None).await?;
+    }
+    let keep = vec![
+        ("ours", bytes(foundings[0].encode())),
+        ("theirs", bytes(foundings[1].encode())),
+        ("grant", bytes(sees.encode())),
+    ];
+    drive(&hub.session, second, "groups-keep", keep, None).await?;
+    let kept = KeptGroup::dealing(&cx.identity, foundings, sees.clone().into()).await?;
+    let [our_admin, their_admin] = kept.each_ref().map(|kept| {
+        Admin::new(
+            Arc::clone(&cx.identity) as Arc<dyn Identity>,
+            Arc::clone(kept.freshness.store()),
+        )
+    });
+    our_admin.admit(cx.second_id).await?;
+    for member in [bob, eve] {
+        their_admin.admit(*member.device_id()).await?;
+    }
+    grants(&our_admin, &kept[0], &[&work]).await?;
+    grants(&their_admin, &kept[1], &[&sees]).await?;
+
+    let shown = |credential: &Credential, member: &NodeIdentity| {
+        let asked = vec![
+            ("group", bytes(ours.0)),
+            ("credential", bytes(credential.encode())),
+            ("member", bytes(member.device_id().0)),
+        ];
+        let session = &hub.session;
+        async move {
+            drive(session, second, "grant-admits", asked, None)
+                .await
+                .map(|_| ())
+        }
+    };
+    let work = Credential::from(work);
+    let to_cat = work
+        .pass_on(
+            bob,
+            &SystemClock,
+            PassOn {
+                token_id: vec![1; 16],
+                bearer: *cat.device_id(),
+                scope: models.scope,
+                delegations_remaining: 0,
+                expires,
+            },
+        )
+        .await?;
+    let to_cat = Credential::from(to_cat);
+    // A statement of ours alone is not enough.
+    for (group, kept) in [ours, theirs].into_iter().zip(&kept) {
+        kept.exchange.exchange(cx.node_id, &to_node).await?;
+        let of_group = vec![("group", bytes(group.0))];
+        drive(&node, None, "group-state", of_group, None).await?;
+        kept.exchange.exchange(cx.node_id, &to_node).await?;
+        refused_with(
+            shown(&work, bob).await,
+            "not-current",
+            "a grant without a statement of both groups",
+        )?;
+        kept.exchange.exchange(cx.second_id, &to_second).await?;
+    }
+    for (credential, member) in [(&work, bob), (&work, eve), (&to_cat, cat)] {
+        shown(credential, member).await?;
+    }
+    refused_with(shown(&work, dan).await, "not-a-member", "a stranger")?;
+    refused_with(
+        shown(&to_cat, dan).await,
+        "not-the-bearer",
+        "another than the bearer",
+    )?;
+
+    their_admin.remove(*bob.device_id()).await?;
+    kept[1].exchange.exchange(cx.second_id, &to_second).await?;
+    for (credential, member) in [(&work, bob), (&to_cat, cat)] {
+        refused_with(
+            shown(credential, member).await,
+            "not-a-member",
+            "what a removed member held or passed on",
+        )?;
+    }
+    shown(&work, eve).await?;
+
+    let withdrawal = grants(&our_admin, &kept[0], &[]).await?.hash();
+    kept[0].exchange.exchange(cx.node_id, &to_node).await?;
+    ensure(
+        kept[0].freshness.completion(&withdrawal).await == Some(Completion::Complete),
+        "the signer did not acknowledge the withdrawal",
+    )?;
+    kept[0].exchange.exchange(cx.second_id, &to_second).await?;
+    refused_with(shown(&work, eve).await, "not-in-force", "a withdrawn grant")?;
+    for session in [&node, &hub.session] {
+        session.close().await?;
+    }
+    Ok("a host works for a member of another group by a grant once it has a statement of each, and for whom the member passed it on to; a removal there, heard of over the relay, ends both, and a withdrawal ends the rest".to_owned())
+}
+
 /// Runs every check against the hub and the nodes, printing a line for each, and returns whether all went as expected.
 pub async fn run(hub: &str, node: &str, second: &str) -> Outcome<bool> {
     let mut ids = Vec::new();
@@ -1631,5 +1786,6 @@ pub async fn run(hub: &str, node: &str, second: &str) -> Outcome<bool> {
     check!("threshold signing", threshold);
     check!("groups", groups);
     check!("group removal", group_removal);
+    check!("group grants", group_grants);
     Ok(as_expected)
 }
