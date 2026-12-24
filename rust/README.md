@@ -43,6 +43,8 @@ crates/
                                certificates that are short-lived, renewed and revocable (see Inviting a peer).
   wire-mesh-forward/           A TCP or HTTP connection carried to a service on another peer, to the services
                                and callers its owner allows (see Reaching a service on a peer).
+  wire-mesh-http/              HTTP requests signed with a device's key, for services that speak HTTP outside
+                               a mesh session (conformance/spec/signed-http.md).
   wire-mesh-hub-worker/        The hosted relay hub as a Cloudflare Worker: RelayHub and HubMailbox over
                                the hibernating WebSockets and storage of one Durable Object.
   wire-mesh-hub-deploy/        The hub-deploy binary: rolls a hub version out in stages and checks a

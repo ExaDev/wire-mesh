@@ -15,6 +15,7 @@ members = [
     "crates/wire-mesh-relay",
     "crates/wire-mesh-invite",
     "crates/wire-mesh-forward",
+    "crates/wire-mesh-http",
     "crates/wire-mesh-hub-worker",
     "crates/wire-mesh-hub-deploy",
     "crates/xtask",
