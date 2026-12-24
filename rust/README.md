@@ -186,7 +186,7 @@ Members are not to be served on the records alone, which cannot say that a remov
 - `Federation` keeps the groups that a host deals with. `check` says whether a `Credential` lets a member do what they ask, by the owner's `Rules`, which allow nothing until told to.
 - A record that changes the signers waits until enough of the old ones have called `stop`. `Freshness::office` shows who is in office, what a change waits for, and whether the last one was forced and so does not hold the window.
 
-`Exchange` passes all of this between devices. `keep_up` exchanges with a connected peer at once and whenever something new is held, so run it for every connection, and `ExchangeHandler` answers. A device that is a signer gives the exchange its `Signer`, which then acknowledges removals and stops for a change as it hears of them, and `state` has the other signers sign a new statement. Call it well before the last one ends.
+`Exchange` passes all of this between devices. `keep_up` exchanges with a connected peer at once and whenever something new is held, so run it for every connection, and `ExchangeHandler` answers. A device that is a signer gives the exchange its `Signer`, which then acknowledges removals and stops for a change as it hears of them, and `state` has the other signers sign a new statement. Call it well before the last one ends. Two groups that deal with each other each grant the other `records_right`. Their devices keep both groups, give each exchange the `Federation` with `across`, and show the other group's grant with `show_grant`, so a removal in one reaches the hosts of the other.
 
 Keep a signer's key and store on one device as well, and never put back an old copy of the store: it forgets a promise.
 
