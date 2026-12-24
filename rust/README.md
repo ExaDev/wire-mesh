@@ -153,7 +153,7 @@ The relay's address must be reachable from every member's network, so a relay be
 - `join` redeems it on the other device, by the first route that works. Your device issues a grant to the other member, or a certificate when the device is one of your own.
 - `renew` gets the same again with later expiries. A device certificate lasts a day by default.
 - `InvitationBook::withdraw` ends an invitation and what it gave, and `revoke_device` ends a device's certificate and every later one. Both end the relay tickets given with them, and return the revocations for you to pass on.
-- `BookOptions::removals` tells the book who was removed from a group, so that an invitation into it gives them nothing more. `KeptGroups` of `wire-mesh-group` answers from the groups you keep. An application without groups gives `NoGroups`.
+- `BookOptions::removals` tells the book who was removed from a group, so that an invitation into it gives them nothing more. `KeptGroups` of `wire-mesh-group` answers from the groups you keep: give it each with `keep` when you found or join it, because one it does not have has removed nobody. An application without groups gives `NoGroups`.
 
 The book answers through an `InvitationHandler` on sessions your application accepts, so the crate opens no port of its own. It reports each redemption and each refusal to its `log`, and a relay reports a refused ticket to `JoinRelay::on_token_refused`, so an owner sees every attempt. A revocation takes effect where it is known: telling other peers of one is the application's to do. A relay admits a ticket until its owner knows of the revocation or the ticket ends.
 
