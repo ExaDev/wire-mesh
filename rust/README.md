@@ -41,6 +41,8 @@ crates/
                                gave a ticket, as a library and a program (see A relay of your own).
   wire-mesh-invite/            Private invitations redeemed once, peer grants between members, and device
                                certificates that are short-lived, renewed and revocable (see Inviting a peer).
+  wire-mesh-forward/           A TCP or HTTP connection carried to a service on another peer, to the services
+                               and callers its owner allows (see Reaching a service on a peer).
   wire-mesh-hub-worker/        The hosted relay hub as a Cloudflare Worker: RelayHub and HubMailbox over
                                the hibernating WebSockets and storage of one Durable Object.
   wire-mesh-hub-deploy/        The hub-deploy binary: rolls a hub version out in stages and checks a
@@ -147,6 +149,15 @@ The relay's address must be reachable from every member's network, so a relay be
 - `InvitationBook::withdraw` ends an invitation and what it gave, and `revoke_device` ends a device's certificate and every later one.
 
 The book answers through an `InvitationHandler` on sessions your application accepts, so the crate opens no port of its own. It reports each redemption and each refusal to its `log`, and a relay reports a refused ticket to `JoinRelay::on_token_refused`, so an owner sees every attempt. A revocation takes effect where it is known: telling other peers of one is the application's to do.
+
+## Reaching a service on a peer
+
+`wire-mesh-forward` carries connections to a service on another peer, such as a web server or an SSH server, over streams of an existing session. [`forward.md`](../conformance/spec/forward.md) has the rules. It forwards single connections to services the owner names. It is not a VPN: no addresses, routes or packets are shared.
+
+- The peer with the service makes a `ForwardHost` and registers its `handler` on each session. `GrantedTcp` lets in the bearer of a grant from this device (`mint_forward_grant`), whose scope names a host and a port. A grant can be handed on for less than it covers and revoked. An application with its own rules, or one that has to look at each request inside the connection, implements `ForwardTarget`.
+- The other peer binds a `LocalForward` to an address on its own machine, or opens one forward at a time with `open_forward` and `carry`.
+
+Each connection has its own flow control, so one that is read slowly holds up no other. Through a relay the bytes are sealed between the two peers. When either end of a connection breaks, the other is closed, so a server learns that its client has gone.
 
 ## The hosted hub
 

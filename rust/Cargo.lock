@@ -2735,6 +2735,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "wire-mesh-forward"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "rand 0.8.8",
+ "serde_json",
+ "tokio",
+ "wire-mesh-core",
+ "wire-mesh-relay",
+ "wire-mesh-wire",
+]
+
+[[package]]
 name = "wire-mesh-hub-deploy"
 version = "0.1.0"
 dependencies = [

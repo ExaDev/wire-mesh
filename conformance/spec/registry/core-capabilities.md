@@ -23,6 +23,7 @@ Append-only. A bare `subsystem:action` capability verb is spec-owned and matched
 | `member:device` | `member` | `core/management` | active |
 | `peer:connect` | `peer` — a path names the group the invitation was for | `core/management` | active |
 | `peer:invitation` | `peer` — carried but never checked; the secret an invitation.redeem holds is what counts | `core/management` | active |
+| `forward:connect` | `service` — a path names a TCP host and port, or a name the owner gave (forward.md) | `core/management` | active |
 
 `manage:<authority>` is the convention for authority over tokens themselves (`manage:revoke`, `manage:grant`): the verb names the authority, and the token's `<authority>-capability` claim (`grants-capability`) names the verb that authority is over.
 
