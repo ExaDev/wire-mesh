@@ -1641,11 +1641,8 @@ async fn a_log_of_many_branches_keeps_no_signer_from_signing() {
     }
     pool.tell_all(&branches.iter().collect::<Vec<_>>()).await;
     let claims = desk.claims().await;
-    // What the signer promised is among those it names, and so is the log of an honest admin.
-    assert!(claims.heads.entries.contains(&first.hash()));
-    assert!(claims.heads.entries.contains(&honest.hash()));
     // However many there are, the statement does not grow with them.
-    assert_eq!(claims.heads.entries.len(), 8 + 1);
+    assert_eq!(claims.heads.entries, hashes(&[&first, &honest]));
     let statement = desk.signer.sign(&claims).await.expect("sign");
     pool.host.shown(&statement).await.expect("taken");
     assert_eq!(desk.claims().await.heads, claims.heads, "the same again");
@@ -1770,4 +1767,36 @@ async fn hosts_agree_on_the_office_whichever_stop_of_a_dishonest_signer_came_fir
         let host = host.restarted(&pool.founding).await;
         assert_eq!(host.freshness.office().await.term, change.hash());
     }
+}
+
+#[tokio::test]
+async fn a_stop_of_a_past_term_keeps_no_void_entries_coming() {
+    let group = taken_over().await;
+    let host = group.desk(&key()).await;
+    host.told(&[&group.added, &group.removed]).await;
+    let signer = group.desk(&group.others[0]).await;
+    signer.told(&[&group.added, &group.removed]).await;
+    let word = signer.signer.acknowledge(group.removed.hash()).await;
+    host.shown(&word.expect("acknowledge")).await.expect("new");
+    let late = StopClaims {
+        group: group.founding.group(),
+        term: group.founding.hash(),
+        replacement: group.removed.hash(),
+        heads: Heads {
+            chain: hashes(&[&group.removed]),
+            entries: BTreeSet::from([RecordHash([4; 32])]),
+        },
+    };
+    let late = vouched(&[&group.founder], late).await;
+    assert!(host.shown(&late).await.is_err());
+    let void = EntryClaims {
+        group: group.founding.group(),
+        admin: id(&group.founder),
+        number: 0,
+        previous: None,
+        member: id(&key()),
+        action: Action::Remove,
+    };
+    let void = signed(&[&group.founder], void).await;
+    assert!(host.store.accept(&void.encode()).await.is_err());
 }

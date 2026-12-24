@@ -631,7 +631,7 @@ impl Group {
             .any(|hash| self.record(hash).is_none())
     }
 
-    /// Notes that a stop of `signers` names `missing`. Says whether that is news.
+    /// Notes that a stop of `signers` names `missing`. Says whether that is news, which it is once for each signer: an honest one stops once.
     pub(crate) fn await_entries(
         &mut self,
         signers: impl Iterator<Item = DeviceId>,
@@ -639,9 +639,36 @@ impl Group {
     ) -> bool {
         let mut news = false;
         for signer in signers {
-            news |= self.awaited.insert(signer, missing.clone()).as_ref() != Some(missing);
+            self.awaited.entry(signer).or_insert_with(|| {
+                news = true;
+                missing.clone()
+            });
         }
         news
+    }
+
+    /// Forgets what [`Group::await_entries`] noted, once no stop is waited for.
+    pub(crate) fn await_nothing(&mut self) {
+        self.awaited.clear();
+    }
+
+    /// Those of `entries` that no other of them follows, by whose log they are in. Those not held are left out.
+    pub(crate) fn last_of<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a RecordHash>,
+    ) -> BTreeMap<DeviceId, BTreeSet<RecordHash>> {
+        let entries: BTreeSet<&RecordHash> = entries.collect();
+        let before = entries.iter().filter_map(|hash| self.entries.get(hash));
+        let before: BTreeSet<RecordHash> =
+            before.filter_map(|entry| entry.claims.previous).collect();
+        let covered = self.entries_to(before.iter());
+        let mut last: BTreeMap<DeviceId, BTreeSet<RecordHash>> = BTreeMap::new();
+        for hash in entries {
+            if let (Some(admin), false) = (self.admin_of(hash), covered.contains(hash)) {
+                last.entry(admin).or_default().insert(*hash);
+            }
+        }
+        last
     }
 
     /// The held entries that the settled removal of their admin voids, which therefore never count again.

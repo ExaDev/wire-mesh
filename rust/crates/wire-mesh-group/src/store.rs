@@ -240,6 +240,10 @@ impl GroupStore {
         }
     }
 
+    pub(crate) async fn await_nothing(&self) {
+        self.group.lock().await.await_nothing();
+    }
+
     /// Settles `record` as [`Group::settle`] does, and has stored that when it returns. Says whether it changed anything.
     pub(crate) async fn settle(&self, record: RecordHash) -> Result<bool, StoreError> {
         let mut held = self.group.lock().await;

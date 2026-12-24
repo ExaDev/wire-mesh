@@ -1,6 +1,6 @@
 //! Signing as one of a group's freshness signers, without ever leaving out what was promised.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use wire_mesh_wire::identity::DeviceId;
 
 use crate::freshness::{
     heads_bytes, heads_from, Completion, Freshness, FreshnessError, Service, SignerRefusal,
+    MAX_BRANCHES,
 };
 use crate::group::{Group, Heads};
 use crate::record::RecordHash;
@@ -20,9 +21,6 @@ use crate::store::StoreError;
 
 /// How long before the present a proposed statement is issued, so that signers whose clocks are behind by less can sign it at once.
 const ISSUE_MARGIN: Duration = Duration::from_secs(60);
-
-/// The most branches of one admin's log that a signer names or acknowledges of its own accord. An honest log has one, and more only once its key is in other hands. Without a bound, statements could become too long to sign.
-const MAX_BRANCHES: usize = 8;
 
 /// Why a signer signs nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +35,7 @@ pub enum SignerError {
     Lacks(BTreeSet<RecordHash>),
     /// These records of the admin chain are rivals of what this signer signed or acknowledged. Signing for both would let two hosts settle on different ones.
     Rival(BTreeSet<RecordHash>),
-    /// The log of this admin has more branches than a signer names, and the entry is on none of those this one does. The other admins have to remove the admin.
+    /// The log of this admin has more branches than a signer acknowledges, and the entry is on none of those this one did. The other admins have to remove the admin.
     TooManyBranches(DeviceId),
     /// The statement's issue time has not come by this signer's clock.
     NotYetIssued,
@@ -66,7 +64,7 @@ impl std::fmt::Display for SignerError {
                 f.write_str("this signer has promised to name a rival of a record that this names")
             }
             SignerError::TooManyBranches(_) => {
-                f.write_str("the entry's log has more branches than a signer names")
+                f.write_str("the entry's log has more branches than a signer acknowledges")
             }
             SignerError::NotYetIssued => f.write_str("the statement is issued in the future"),
             SignerError::LongerThanTheWindow => {
@@ -108,38 +106,32 @@ impl From<FreshnessError> for SignerError {
     }
 }
 
-/// The last records of `group` as a signer names them that has `promised` these. Of two rivals it names the one it promised, and both only when it promised both or neither. Of a log with more than [`MAX_BRANCHES`] it names a branch for each promise, and others only up to that many.
-fn last_heads(group: &Group, promised: &Heads) -> Heads {
+/// The last records of `group` as a signer names them that has `promised` these. Of two rivals it names the one it promised, and both only when it promised both or neither.
+///
+/// Of a log with more than [`MAX_BRANCHES`] it names what it promised and what is `spoken_for`, and nothing else: whatever it named besides, the other signers could not know that it is bound to it, and they would no longer sign the same.
+fn last_heads(group: &Group, promised: &Heads, spoken_for: &BTreeSet<RecordHash>) -> Heads {
     let mut group = group.clone();
     group.settle(group.unrivalled(&promised.chain));
     let mut heads = group.heads();
-    let mut branches: BTreeMap<DeviceId, Vec<RecordHash>> = BTreeMap::new();
-    for hash in &heads.entries {
-        if let Some(admin) = group.admin_of(hash) {
-            branches.entry(admin).or_default().push(*hash);
-        }
-    }
-    for (admin, ends) in branches {
-        if ends.len() <= MAX_BRANCHES {
-            continue;
-        }
-        let mut named = BTreeSet::new();
-        for entry in &promised.entries {
-            if group.admin_of(entry) == Some(admin)
-                && !group.entries_to(named.iter()).contains(entry)
-            {
-                named.extend(ends.iter().find(|end| group.follows(end, entry)));
-            }
-        }
-        for end in &ends {
-            if named.len() < MAX_BRANCHES {
-                named.insert(*end);
-            } else if !named.contains(end) {
-                heads.entries.remove(end);
-            }
-        }
+    let bound = group.last_of(promised.entries.iter().chain(spoken_for));
+    for admin in crowded(&group) {
+        heads
+            .entries
+            .retain(|entry| group.admin_of(entry) != Some(admin));
+        heads
+            .entries
+            .extend(bound.get(&admin).into_iter().flatten());
     }
     heads
+}
+
+/// The admins whose logs have more branches that count than a signer acknowledges.
+fn crowded(group: &Group) -> Vec<DeviceId> {
+    let branches = group.last_of(group.heads().entries.iter());
+    let crowded = branches
+        .into_iter()
+        .filter(|(_, ends)| ends.len() > MAX_BRANCHES);
+    crowded.map(|(admin, _)| admin).collect()
 }
 
 /// One freshness signer of a group, on the one device that signs with its key.
@@ -201,6 +193,10 @@ impl Signer {
         }
     }
 
+    async fn last_heads(&self, group: &Group, promised: &Heads) -> Heads {
+        last_heads(group, promised, &self.freshness.spoken_for().await)
+    }
+
     async fn promise(&self, promised: &Heads) -> Result<(), StoreError> {
         let (key, value) = (self.floor_key(), heads_bytes(promised));
         Ok(self.freshness.store().storage().set(&key, value).await?)
@@ -240,7 +236,7 @@ impl Signer {
         Ok(StatementClaims {
             group: group.id(),
             term: service.current.record,
-            heads: last_heads(&group, &self.promised(&group).await?),
+            heads: self.last_heads(&group, &self.promised(&group).await?).await,
             issued,
             expires: issued.saturating_add(self.window_ms()),
         })
@@ -307,8 +303,13 @@ impl Signer {
                 return Err(SignerError::Rival(rivals));
             }
         } else if let Some(admin) = group.admin_of(&record) {
-            let named = last_heads(&group, &promised).entries;
-            if !group.is_void(&record) && !group.entries_to(named.iter()).contains(&record) {
+            let mut acknowledged = self.freshness.acknowledged_by(&self.id()).await;
+            acknowledged.insert(record);
+            let last = group.last_of(acknowledged.iter());
+            if crowded(&group).contains(&admin)
+                && !group.entries_to(promised.entries.iter()).contains(&record)
+                && last[&admin].len() > MAX_BRANCHES
+            {
                 return Err(SignerError::TooManyBranches(admin));
             }
         }
@@ -344,11 +345,19 @@ impl Signer {
         if service.change.is_some() {
             return self.stop().await.map(|_| ());
         }
-        let named = last_heads(&group, &self.promised(&group).await?);
-        let named = group.entries_to(named.entries.iter());
-        let mut incomplete = self.freshness.incomplete_removals().await;
-        // The rest is on branches that this signer does not name.
-        incomplete.retain(|removal| group.admin_of(removal).is_none() || named.contains(removal));
+        // It may have promised them by a statement that too few signed, of which the others know nothing.
+        let spoken_for = self.freshness.spoken_for().await;
+        let known = group.entries_to(spoken_for.iter());
+        let promised = self.promised(&group).await?;
+        let promised = group.last_of(promised.entries.iter());
+        for admin in crowded(&group) {
+            for entry in promised.get(&admin).into_iter().flatten() {
+                if !known.contains(entry) {
+                    self.acknowledge(*entry).await?;
+                }
+            }
+        }
+        let incomplete = self.freshness.incomplete_removals().await;
         for removal in &incomplete {
             // Acknowledging the last of a log is enough for those before it.
             let last = incomplete
@@ -359,7 +368,11 @@ impl Signer {
                 Some(Completion::Incomplete { acknowledged, .. }) if acknowledged.contains(&self.id())
             );
             if last && !done {
-                self.acknowledge(*removal).await?;
+                match self.acknowledge(*removal).await {
+                    // It stays incomplete until the other admins remove whose log it is in.
+                    Ok(_) | Err(SignerError::TooManyBranches(_)) => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(())
@@ -382,7 +395,7 @@ impl Signer {
             .map_err(SignerRefusal::from)?;
         let replacement = service.change.ok_or(SignerError::NothingToStopFor)?;
         let mut heads = self.promised(&group).await?;
-        let held = last_heads(&group, &heads);
+        let held = self.last_heads(&group, &heads).await;
         let reach = group.reach(&held).map_err(SignerRefusal::from)?;
         heads.advance(&held, &reach);
         // The change takes effect only once 2f+1 stop for it, which settles it, so what it voids never counts again.

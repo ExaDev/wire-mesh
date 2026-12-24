@@ -204,6 +204,21 @@ pub(crate) struct Service {
 /// What signers signed that is kept, by its hash: acknowledgements and stops.
 type Vouched = BTreeMap<RecordHash, SignerRecord>;
 
+/// The most branches of one admin's log that a signer acknowledges. An honest log has one, and more only once its key is in other hands. Without a bound, statements could become too long to sign.
+pub(crate) const MAX_BRANCHES: usize = 8;
+
+/// The records that `signer` acknowledged in `term`.
+fn acknowledged_by(vouched: &Vouched, term: RecordHash, signer: &DeviceId) -> BTreeSet<RecordHash> {
+    let theirs = vouched
+        .values()
+        .filter(|record| record.signers().any(|one| one == signer));
+    let acknowledged = theirs.filter_map(|record| match record.claims() {
+        SignerClaims::Acknowledgement(claims) if claims.term == term => Some(claims.record),
+        _ => None,
+    });
+    acknowledged.collect()
+}
+
 /// What each signer of `term` said on stopping. One who said two things is dishonest.
 fn stops_in(vouched: &Vouched, term: RecordHash) -> BTreeMap<DeviceId, Vec<&StopClaims>> {
     let mut said: BTreeMap<DeviceId, Vec<&StopClaims>> = BTreeMap::new();
@@ -570,7 +585,11 @@ impl Freshness {
     pub async fn accept(&self, encoded: &[u8]) -> Result<Accepted, FreshnessError> {
         let record = SignerRecord::decode(encoded).map_err(FreshnessError::Record)?;
         let mut state = self.state.lock().await;
-        let group = self.store.group().await;
+        let mut group = self.store.group().await;
+        if Service::of(&group, &state.vouched).change.is_none() {
+            self.store.await_nothing().await;
+            group.await_nothing();
+        }
         let (id, term) = record.claims().office();
         if id != group.id() {
             return Err(SignerRefusal::OtherGroup.into());
@@ -630,8 +649,14 @@ impl Freshness {
                 }
                 if let Err(unreached) = group.reach(&claims.heads) {
                     if let Unreached::Missing(missing) = &unreached {
-                        let signers = record.signers().copied();
-                        self.store.await_entries(signers, missing).await;
+                        // Only a change that waits needs it, and the exception must not outlast that.
+                        let service = Service::of(&group, &state.vouched);
+                        if service.current.record == claims.term
+                            && service.change == Some(claims.replacement)
+                        {
+                            let signers = record.signers().copied();
+                            self.store.await_entries(signers, missing).await;
+                        }
                     }
                     return Err(SignerRefusal::from(unreached).into());
                 }
@@ -787,6 +812,33 @@ impl Freshness {
         let state = self.state.lock().await;
         let stated = state.stated.as_ref().map(|stated| &stated.statement);
         state.vouched.values().chain(stated).cloned().collect()
+    }
+
+    /// Who signs now, with the entries that a statement has to name for any of them to sign it, as far as is known here: what the last statement named, what they started from, and what each acknowledged.
+    pub(crate) async fn spoken_for(&self) -> BTreeSet<RecordHash> {
+        let state = self.state.lock().await;
+        let group = self.store.group().await;
+        let service = Service::of(&group, &state.vouched);
+        let mut entries = service.current.start.entries.clone();
+        if let Some(stated) = &state.stated {
+            entries.extend(&stated.seen.entries);
+        }
+        for signer in &service.current.signers {
+            let acknowledged = acknowledged_by(&state.vouched, service.current.record, signer);
+            // An honest one acknowledges no more, so one that did cannot make statements too long.
+            for (_, last) in group.last_of(acknowledged.iter()) {
+                entries.extend(last.into_iter().take(MAX_BRANCHES));
+            }
+        }
+        entries
+    }
+
+    /// What `signer` acknowledged since it is in office.
+    pub(crate) async fn acknowledged_by(&self, signer: &DeviceId) -> BTreeSet<RecordHash> {
+        let state = self.state.lock().await;
+        let group = self.store.group().await;
+        let term = Service::of(&group, &state.vouched).current.record;
+        acknowledged_by(&state.vouched, term, signer)
     }
 
     /// The held entries that never count again and that nothing kept from the signers names, for no peer to be told of.

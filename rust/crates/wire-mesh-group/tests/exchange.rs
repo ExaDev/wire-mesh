@@ -892,3 +892,42 @@ async fn an_entry_that_a_settled_removal_voids_is_not_passed_on() {
     let held = [&founding, &counts, &undo].map(Record::hash);
     assert_eq!(other.records().await, BTreeSet::from(held));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signers_that_promised_different_branches_of_one_log_still_state_together() {
+    let (admins, signers) = (keys(3), keys(4));
+    let founding = founded(&admins, &signers).await;
+    let mut branches = Vec::new();
+    for _ in 0..32 {
+        branches.push(admission(&admins[2], &founding, None, BTreeSet::new()).await);
+    }
+    let mut nodes = Vec::new();
+    for (key, heard) in signers.iter().zip(branches.chunks(8)) {
+        let node = named(key, &founding).await;
+        for branch in heard {
+            node.told(branch).await;
+        }
+        // Each has acknowledged some of what it heard first, and signed a statement alone that names all of it.
+        let identity = Arc::clone(key) as Arc<dyn Identity>;
+        let signer = Signer::new(identity, Arc::clone(&node.freshness), DAY);
+        for branch in &heard[..4] {
+            let word = signer.acknowledge(branch.hash()).await;
+            word.expect("acknowledge");
+        }
+        let claims = signer.propose().await.expect("propose");
+        signer.sign(&claims).await.expect("sign");
+        nodes.push(node);
+    }
+    for node in &nodes {
+        for branch in &branches {
+            node.told(branch).await;
+        }
+    }
+    for (at, node) in nodes.iter().enumerate() {
+        let others = nodes.iter().enumerate();
+        let others = others.filter(|(other, _)| *other != at);
+        let others: Vec<_> = others.map(|(_, node)| node).collect();
+        node.state(&others).await.expect("state");
+        assert!(node.current().await);
+    }
+}
