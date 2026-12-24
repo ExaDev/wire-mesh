@@ -733,6 +733,19 @@ async fn an_incomplete_removal_is_shown_to_who_made_it() {
         needed: 3,
     };
     assert_eq!(desk.completion(&removal).await, incomplete(&[]));
+    // A signer's word on a record that is not held is not kept.
+    let of_nothing = AcknowledgementClaims {
+        group: pool.founding.group(),
+        term: pool.founding.hash(),
+        record: RecordHash([9; 32]),
+    };
+    assert_eq!(
+        desk.shown(&vouched(&[&pool.signers[0]], of_nothing).await)
+            .await,
+        Err(SignerRefusal::Missing(BTreeSet::from([RecordHash(
+            [9; 32]
+        )])))
+    );
     for (at, signer) in pool.desks[..3].iter().enumerate() {
         assert_eq!(
             desk.completion(&removal).await,
@@ -872,6 +885,14 @@ async fn a_change_of_signers_waits_until_2f_and_1_of_the_old_ones_have_stopped()
     assert_eq!(office.term, change.hash());
     assert_eq!(office.signers, ids(&new));
     assert!(office.holds_window && office.change.is_none());
+    // The new ones cannot leave out the record that appointed them.
+    let mut without = first;
+    without.heads.chain = hashes(&[&pool.founding]);
+    let without = vouched(&new.iter().collect::<Vec<_>>(), without).await;
+    assert_eq!(
+        pool.host.shown(&without).await,
+        Err(SignerRefusal::Behind(hashes(&[&change])))
+    );
     assert_eq!(pool.host.shown(&by_new).await, Ok(Accepted::New));
     // What was complete stays so, and the signer who did not stop is out of office.
     assert_eq!(pool.host.completion(&removal).await, Completion::Complete);
@@ -1174,6 +1195,15 @@ async fn a_voided_removal_is_neither_complete_nor_waited_for() {
     .await;
     pool.tell_all(&[&undo]).await;
     assert_eq!(pool.host.completion(&removal).await, Completion::Void);
+    // What waits is the record that removed the admin.
+    assert_eq!(
+        pool.host.freshness.incomplete_removals().await,
+        vec![undo.hash()]
+    );
+    let signer = &pool.desks[0].signer;
+    let acknowledged = signer.acknowledge(undo.hash()).await.expect("acknowledge");
+    pool.host.shown(&acknowledged).await.expect("taken");
+    assert_eq!(pool.host.completion(&undo).await, Completion::Complete);
     assert!(pool.host.freshness.incomplete_removals().await.is_empty());
 }
 

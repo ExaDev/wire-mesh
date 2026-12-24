@@ -1667,7 +1667,9 @@
         "current_until": 1700086400000,
         "term": "founding",
         "holds_window": true,
-        "removals": {}
+        "removals": {
+          "c_is_removed": 0
+        }
       },
       {
         "name": "nor_excused_by_a_chain_that_keeps_it",
@@ -1685,7 +1687,9 @@
         "current_until": 1700086400000,
         "term": "founding",
         "holds_window": true,
-        "removals": {}
+        "removals": {
+          "c_is_removed": 0
+        }
       },
       {
         "name": "two_acknowledge",

@@ -86,7 +86,7 @@ A signer MUST store what it promises before the signature leaves its device. One
 
 An acknowledgement says that its signer holds the record, and binds the signer as signing a statement that names it would. It brings along the records that `previous` links lead back to.
 
-A removal is **complete** once 2f+1 signers of one term have acknowledged it. Any 2f+1 that sign a later statement include an honest one of those, so no later statement leaves it out. A host that is cut off from then on takes no new work once the window has passed. Until a removal is complete the window does not bound it, and an implementation MUST show whoever made the removal that it is not. Any other record is completed in the same way, such as one that withdraws a grant.
+A removal is an entry that removes a member, or a record of the admin chain that removes an admin. It is **complete** once 2f+1 signers of one term have acknowledged it. Any 2f+1 that sign a later statement include an honest one of those, so no later statement leaves it out. A host that is cut off from then on takes no new work once the window has passed. Until a removal is complete the window does not bound it, and an implementation MUST show whoever made the removal that it is not. Any other record is completed in the same way, such as one that withdraws a grant.
 
 Both limits stretch by twice the largest error of any signer's or host's clock.
 

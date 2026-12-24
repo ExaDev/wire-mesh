@@ -695,13 +695,19 @@ impl Group {
         })
     }
 
-    /// The removals that count.
+    /// The entries that remove a member and count, and the records that remove an admin.
     pub(crate) fn removals(&self) -> BTreeSet<RecordHash> {
-        self.counting(self.current())
+        let of_members = self
+            .counting(self.current())
             .into_iter()
             .filter(|(_, entry)| entry.action == Action::Remove)
-            .map(|(hash, _)| hash)
-            .collect()
+            .map(|(hash, _)| hash);
+        let of_admins = self
+            .line()
+            .into_iter()
+            .filter(|(_, claims)| !claims.removed.is_empty())
+            .map(|(hash, _)| hash);
+        of_members.chain(of_admins).collect()
     }
 
     /// Whether `hash` is an entry that is held and does not count.
