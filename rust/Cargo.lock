@@ -2803,6 +2803,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wire-mesh-introduce"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "wire-mesh-core",
+ "wire-mesh-group",
+ "wire-mesh-invite",
+ "wire-mesh-wire",
+]
+
+[[package]]
 name = "wire-mesh-invite"
 version = "0.1.0"
 dependencies = [

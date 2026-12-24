@@ -14,7 +14,7 @@ A certificate is short-lived, a day unless the member chooses otherwise, and is 
 
 A peer grant is one member's word that another may connect. It is a capability-token whose issuer is the member granting, whose bearer is the other member (not one of their devices), whose capability is `peer:connect` and whose scope is `{ kind: "peer" }`, with the group as its `path` when the invitation it came from was for one. It cannot be delegated, by the same two rules as a certificate. Its token-id is the id of the invitation, below, and a renewed grant keeps it.
 
-A device accepts a peer when the connection authenticates the peer's device, that device's certificate holds, and the certificate's issuer bears a grant that this device's own member issued. A grant that names a group gives no membership of it.
+A device accepts a peer when the connection authenticates the peer's device, that device's certificate holds, and the certificate's issuer bears a grant that this device's own member issued, or is a member this host's rules reach by an introduction ([`introductions.md`](introductions.md)). A grant that names a group gives no membership of it.
 
 ## Invitations
 
