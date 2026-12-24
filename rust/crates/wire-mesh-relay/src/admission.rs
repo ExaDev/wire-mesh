@@ -141,16 +141,21 @@ pub(crate) async fn signers(relay: &dyn Identity, token: &CoseSign1) -> Vec<Devi
     Vec::new()
 }
 
+fn random_token_id() -> Vec<u8> {
+    let mut token_id = vec![0; TOKEN_ID_BYTES];
+    rand::thread_rng().fill_bytes(&mut token_id);
+    token_id
+}
+
 async fn mint(
     issuer: &dyn Identity,
     clock: &dyn Clock,
+    token_id: Vec<u8>,
     bearer: DeviceId,
     expires: u64,
     delegations: u64,
     parent: Option<&CoseSign1>,
 ) -> Result<CoseSign1, MintError> {
-    let mut token_id = vec![0; TOKEN_ID_BYTES];
-    rand::thread_rng().fill_bytes(&mut token_id);
     mint_capability_token(MintCapabilityToken {
         identity: issuer,
         clock,
@@ -182,7 +187,16 @@ pub async fn mint_relay_grant(
     expires: u64,
     delegations: u64,
 ) -> Result<CoseSign1, MintError> {
-    mint(relay, clock, bearer, expires, delegations, None).await
+    mint(
+        relay,
+        clock,
+        random_token_id(),
+        bearer,
+        expires,
+        delegations,
+        None,
+    )
+    .await
 }
 
 /// Mints a ticket: `holder`, to whom `grant` was given, lets `bearer` use the same relay until `expires` (milliseconds since the Unix epoch). `delegations` is how many further tickets may follow from this one, and must be less than the grant's.
@@ -198,7 +212,34 @@ pub async fn mint_relay_ticket(
     expires: u64,
     delegations: u64,
 ) -> Result<CoseSign1, MintError> {
-    mint(holder, clock, bearer, expires, delegations, Some(grant)).await
+    let token_id = random_token_id();
+    mint_relay_ticket_as(holder, clock, token_id, grant, bearer, expires, delegations).await
+}
+
+/// Mints a ticket as [`mint_relay_ticket`] does, with a token-id that `holder` chose. One revocation by `holder` ends every ticket it signed with that id, and whatever was handed on from them, at a relay that knows of it.
+///
+/// # Errors
+///
+/// Those of [`mint_relay_ticket`].
+pub async fn mint_relay_ticket_as(
+    holder: &dyn Identity,
+    clock: &dyn Clock,
+    token_id: Vec<u8>,
+    grant: &CoseSign1,
+    bearer: DeviceId,
+    expires: u64,
+    delegations: u64,
+) -> Result<CoseSign1, MintError> {
+    mint(
+        holder,
+        clock,
+        token_id,
+        bearer,
+        expires,
+        delegations,
+        Some(grant),
+    )
+    .await
 }
 
 /// Hands `ticket`, of which `holder` is the bearer, on to `bearer`, for as long as the ticket itself lasts. The result cannot be handed on again.

@@ -18,7 +18,7 @@ pub mod join;
 
 pub use book::{
     BookError, BookEvent, BookLog, BookOptions, HeldRelay, InvitationBook, InvitationHandler,
-    InvitationState, InvitationSummary, Outcome, Refusal,
+    InvitationState, InvitationSummary, NoGroups, Outcome, Refusal, Removals,
 };
 pub use certificate::{
     device_certificate_id, issue_device_certificate, verify_device_certificate, CertifiedDevice,

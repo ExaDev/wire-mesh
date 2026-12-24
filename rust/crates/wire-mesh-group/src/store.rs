@@ -353,7 +353,9 @@ impl GroupStore {
         self.changes.send_modify(|count| *count += 1);
     }
 
-    pub(crate) fn id(&self) -> GroupId {
+    /// The group whose records these are.
+    #[must_use]
+    pub fn id(&self) -> GroupId {
         self.id
     }
 

@@ -15,13 +15,13 @@ use wire_mesh_core::domain::{
 use wire_mesh_core::ports::{Clock, Identity, KeyValueStorage, Transport};
 use wire_mesh_group::{
     read_membership_request, verify_group_grant, Action, Admin, AdminClaims, AdminError, Claims,
-    Freshness, Gate, GateRefusal, GroupStore, MembershipRequest, Record, RequestRefusal, Signer,
-    Standing, Terms, VerifiedGroupGrant,
+    Freshness, Gate, GateRefusal, GroupStore, KeptGroups, MembershipRequest, Record,
+    RequestRefusal, Signer, Standing, Terms, VerifiedGroupGrant,
 };
 use wire_mesh_invite::{
     device_certificate_id, issue_device_certificate, join, BookOptions, CredentialRefusal,
-    Invitation, InvitationBook, InvitationHandler, Join, Purpose, DEFAULT_CERTIFICATE_LIFETIME,
-    INVITATION_VERB,
+    Invitation, InvitationBook, InvitationHandler, Join, NoGroups, Purpose, Removals,
+    DEFAULT_CERTIFICATE_LIFETIME, INVITATION_VERB,
 };
 use wire_mesh_relay::tls_identity;
 use wire_mesh_wire::identity::DeviceId;
@@ -78,6 +78,7 @@ async fn redeemed(inviter: &Key, group: Option<String>, invitee: &Key) -> CoseSi
         device: Arc::clone(&device) as Arc<dyn Identity>,
         clock: Arc::new(SystemClock),
         revocations: revocations(&device).await,
+        removals: Arc::new(NoGroups),
         certificate_lifetime: DEFAULT_CERTIFICATE_LIFETIME,
         grant_lifetime: HOUR,
         addresses: vec![listening.address()],
@@ -497,4 +498,26 @@ async fn removing_whoever_passed_a_token_on_voids_it_and_all_that_rests_on_it() 
         gate.delegation(&to_cat, cat).await,
         Err(GateRefusal::StatementExpired { .. })
     ));
+}
+
+#[tokio::test]
+async fn a_book_learns_whom_a_kept_group_removed_and_that_the_invited_were_not() {
+    let (_, desks) = admins().await;
+    let member = *key().device_id();
+    let (store, admin) = &desks[0];
+    let groups = KeptGroups(vec![Arc::clone(store)]);
+    let name = store.id().to_string();
+    assert!(!groups.is_removed(&name, member).await);
+    let removal = admin.remove(member).await.expect("remove");
+    assert!(groups.is_removed(&name, member).await);
+    assert!(!groups.is_removed("another group", member).await);
+
+    let seen = BTreeSet::from([removal.hash()]);
+    admin.admit(member, &seen).await.expect("admit");
+    assert!(groups.is_removed(&name, member).await);
+    let second = desks[1].0.accept(&removal.encode()).await;
+    second.expect("accept");
+    let admission = desks[1].1.admit(member, &seen).await.expect("admit");
+    store.accept(&admission.encode()).await.expect("accept");
+    assert!(!groups.is_removed(&name, member).await);
 }

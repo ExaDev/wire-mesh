@@ -1,7 +1,8 @@
 //! Invitations between peers over real connections on this machine: mutual TLS between the two, and a relay that both must be admitted to.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -14,15 +15,15 @@ use wire_mesh_core::ports::{Clock, Identity, KeyValueStorage, ListenGuard, Trans
 use wire_mesh_invite::{
     issue_device_certificate, join, renew, verify_device_certificate, verify_peer_grant, BookError,
     BookEvent, BookOptions, CredentialRefusal, Credentials, HeldRelay, Invitation, InvitationBook,
-    InvitationHandler, InvitationState, Join, JoinError, Joined, Outcome, Purpose, Refusal, Route,
-    Via, DEFAULT_CERTIFICATE_LIFETIME, INVITATION_VERB,
+    InvitationHandler, InvitationState, Join, JoinError, Joined, NoGroups, Outcome, Purpose,
+    Refusal, Removals, Route, Via, DEFAULT_CERTIFICATE_LIFETIME, INVITATION_VERB,
 };
 use wire_mesh_relay::{
     dial, join_relay, mint_relay_grant, tls_identity, JoinRelay, Membership, RefusedToken, Relay,
     RelayOptions, RelaySettings,
 };
 use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageCommand, ManageOutcome, ManageParams};
+use wire_mesh_wire::management::{ManageCommand, ManageOutcome, ManageParams, RevocationEntry};
 use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
 
@@ -32,6 +33,9 @@ const MONTH: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Longer than any step here takes, so a step that never happens fails instead of hanging.
 const STEP: Duration = Duration::from_secs(20);
+
+/// How often a relay here reads its revocations again.
+const RECHECK_EVERY: Duration = Duration::from_millis(100);
 
 const PEER: Purpose = Purpose::Peer { group: None };
 
@@ -54,6 +58,18 @@ impl Clock for ShiftedClock {
 
 fn key() -> Arc<NodeIdentity> {
     Arc::new(NodeIdentity::generate_ed25519())
+}
+
+/// Who was removed from which group, as a test says.
+#[derive(Default)]
+struct Removed(Mutex<BTreeSet<(String, DeviceId)>>);
+
+#[async_trait::async_trait]
+impl Removals for Removed {
+    async fn is_removed(&self, group: &str, member: DeviceId) -> bool {
+        let removed = self.0.lock().expect("lock");
+        removed.contains(&(group.to_owned(), member))
+    }
 }
 
 /// A machine nobody has heard of, with a member's key of its own.
@@ -97,6 +113,7 @@ struct Inviter {
     device: Arc<NodeIdentity>,
     storage: Arc<dyn KeyValueStorage>,
     revocations: Arc<RevocationStore>,
+    removed: Arc<Removed>,
     clock: Arc<ShiftedClock>,
     book: Arc<InvitationBook>,
     events: mpsc::UnboundedReceiver<BookEvent>,
@@ -156,12 +173,14 @@ impl Inviter {
             listening = Some(guard);
         }
         let (log, events) = mpsc::unbounded_channel();
+        let removed = Arc::new(Removed::default());
         let book = Arc::new(InvitationBook::new(BookOptions {
             storage: Arc::clone(&storage),
             member: Arc::clone(&member) as Arc<dyn Identity>,
             device: Arc::clone(&device) as Arc<dyn Identity>,
             clock: Arc::clone(&clock) as Arc<dyn Clock>,
             revocations: Arc::clone(&revocations),
+            removals: Arc::clone(&removed) as Arc<dyn Removals>,
             certificate_lifetime: DAY,
             grant_lifetime: MONTH,
             addresses,
@@ -176,6 +195,7 @@ impl Inviter {
             device,
             storage,
             revocations,
+            removed,
             clock,
             book,
             events,
@@ -249,6 +269,11 @@ impl Inviter {
         )
         .await
     }
+}
+
+/// Whose key signed `entry`.
+fn signer(entry: &RevocationEntry) -> DeviceId {
+    entry.decode_claims().expect("claims").issuer
 }
 
 fn refused(code: &str) -> Result<Joined, JoinError> {
@@ -345,7 +370,7 @@ async fn a_withdrawn_invitation_gives_nothing_and_what_it_gave_is_revoked() {
     let guest = Clean::new();
     let unused = inviter.invite(PEER).await;
     let id = unused.secret.id();
-    assert_eq!(inviter.book.withdraw(&id).await.expect("withdrawn"), None);
+    inviter.book.withdraw(&id).await.expect("withdrawn");
     assert_eq!(guest.join(&unused).await, refused("withdrawn"));
     assert_eq!(
         inviter.seen(guest.id()).await,
@@ -357,8 +382,8 @@ async fn a_withdrawn_invitation_gives_nothing_and_what_it_gave_is_revoked() {
     let joined = guest.join(&used).await.expect("joined");
     let member = *guest.member.device_id();
     inviter.admits(&joined, member).await.expect("holds");
-    let entry = inviter.book.withdraw(&used.secret.id()).await;
-    assert!(entry.expect("withdrawn").is_some());
+    let withdrawn = inviter.book.withdraw(&used.secret.id()).await;
+    withdrawn.expect("withdrawn");
     assert!(matches!(
         inviter.admits(&joined, member).await,
         Err(CredentialRefusal::Token(TokenRejection::Revoked { .. }))
@@ -368,6 +393,49 @@ async fn a_withdrawn_invitation_gives_nothing_and_what_it_gave_is_revoked() {
         inviter.renewed_by(&guest.device, Some(&certificate)).await,
         Err(JoinError::Refused("withdrawn".to_owned()))
     );
+}
+
+#[tokio::test]
+async fn a_member_removed_from_the_group_renews_and_redeems_nothing_for_it() {
+    let mut inviter = Inviter::listening().await;
+    let lab = Purpose::Peer {
+        group: Some("lab".to_owned()),
+    };
+    let guest = Clean::new();
+    let member = *guest.member.device_id();
+    let first = inviter.invite(lab.clone()).await;
+    guest.join(&first).await.expect("joined");
+    let second = inviter.invite(lab).await;
+    let elsewhere = inviter.invite(PEER).await;
+
+    let removal = ("lab".to_owned(), member);
+    let removed = Arc::clone(&inviter.removed);
+    removed.0.lock().expect("lock").insert(removal.clone());
+    let certificate = guest.certificate().await;
+    assert_eq!(
+        inviter.renewed_by(&guest.device, Some(&certificate)).await,
+        Err(JoinError::Refused("withdrawn".to_owned()))
+    );
+    for invitation in [&first, &second] {
+        assert_eq!(guest.join(invitation).await, refused("withdrawn"));
+    }
+    inviter.seen(guest.id()).await;
+    assert_eq!(
+        inviter.seen(guest.id()).await,
+        Outcome::Refused(Refusal::Withdrawn)
+    );
+    // The refusal did not use up the secret, and what names another group or none is no part of it.
+    let all = inviter.book.invitations().await.expect("read");
+    let open = |id| {
+        all.iter()
+            .any(|one| one.id == id && one.state == InvitationState::Open)
+    };
+    assert!(open(second.secret.id()));
+    guest.join(&elsewhere).await.expect("joined");
+
+    // Nor is a member who is back.
+    removed.0.lock().expect("lock").remove(&removal);
+    guest.join(&second).await.expect("joined");
 }
 
 /// Presents `certificate` with the invitation's secret, as a device that ignores the rules would.
@@ -560,7 +628,9 @@ async fn a_device_of_the_inviters_own_is_certified_for_a_day_renews_and_can_be_r
     let after_sleep = after_sleep.certificate.expect("certificate");
     verify(after_sleep.clone()).await.expect("holds");
 
-    inviter.book.revoke_device(id).await.expect("revoked");
+    let entries = inviter.book.revoke_device(id).await.expect("revoked");
+    let signers: Vec<DeviceId> = entries.iter().map(signer).collect();
+    assert_eq!(signers, [member, *inviter.device.device_id()]);
     assert!(matches!(
         verify(after_sleep).await,
         Err(CredentialRefusal::Token(TokenRejection::Revoked { .. }))
@@ -622,6 +692,7 @@ async fn a_restarted_inviter_remembers_what_was_redeemed_and_keeps_no_secret() {
         device: Arc::clone(&inviter.device) as Arc<dyn Identity>,
         clock: Arc::new(SystemClock),
         revocations: Arc::clone(&inviter.revocations),
+        removals: Arc::new(NoGroups),
         certificate_lifetime: DAY,
         grant_lifetime: MONTH,
         addresses: Vec::new(),
@@ -682,6 +753,8 @@ async fn a_relay_whose_grant_has_ended_or_is_too_narrow_does_not_stop_the_other_
 /// A relay run by someone who is neither the inviter nor the guest.
 struct Relayed {
     _relay: Relay,
+    owner: Arc<NodeIdentity>,
+    kept: Arc<dyn KeyValueStorage>,
     clock: Arc<ShiftedClock>,
     inviter: Inviter,
     membership: Membership,
@@ -692,15 +765,19 @@ impl Relayed {
     async fn start() -> Self {
         let owner = key();
         let clock = Arc::new(ShiftedClock::default());
+        let kept: Arc<dyn KeyValueStorage> = Arc::new(MemoryStorage::new());
         let relay = Relay::start(
             &RelaySettings {
                 enabled: true,
                 listen: "127.0.0.1:0".to_owned(),
             },
             Arc::clone(&owner),
-            Arc::new(MemoryStorage::new()),
+            Arc::clone(&kept),
             Arc::clone(&clock) as Arc<dyn Clock>,
-            RelayOptions::default(),
+            RelayOptions {
+                recheck_interval: RECHECK_EVERY,
+                ..RelayOptions::default()
+            },
             Arc::new(|_| {}),
         )
         .await
@@ -746,10 +823,53 @@ impl Relayed {
         .expect("the inviter joins");
         Relayed {
             _relay: relay,
+            owner,
+            kept,
             clock,
             inviter,
             membership,
             told,
+        }
+    }
+
+    /// Tells the relay of `entries`, as its owner would.
+    async fn tell(&self, entries: &[RevocationEntry]) {
+        let store = RevocationStore::load(Arc::clone(&self.kept), &*self.owner).await;
+        let store = store.expect("load");
+        for entry in entries {
+            let told = store.admit_and_persist(&*self.owner, entry.clone()).await;
+            told.expect("admitted");
+        }
+    }
+
+    /// Whether the relay admits `identity` by the ticket in `route`, once it says as `expected` or a step has passed.
+    async fn admits(&self, identity: &Arc<NodeIdentity>, route: &Route, expected: bool) -> bool {
+        let Route::Relay {
+            address,
+            relay,
+            ticket,
+        } = route
+        else {
+            panic!("{route:?}");
+        };
+        let mut left = STEP.as_millis() / RECHECK_EVERY.as_millis();
+        loop {
+            let joined = join_relay(JoinRelay {
+                address: address.clone(),
+                relay: *relay,
+                identity: Arc::clone(identity),
+                token: Some(ticket.clone()),
+                domains: vec!["core/management".to_owned()],
+                registry: HandlerRegistry::new(),
+                on_token_refused: None,
+                direct: None,
+            })
+            .await;
+            left -= 1;
+            if joined.is_ok() == expected || left == 0 {
+                return joined.is_ok();
+            }
+            tokio::time::sleep(RECHECK_EVERY).await;
         }
     }
 
@@ -858,4 +978,36 @@ async fn an_expired_or_over_scoped_relay_ticket_is_refused_and_shown_to_the_invi
     relayed.clock.advance(2 * HOUR);
     refused_with(guest.join(&invitation).await, "expired");
     assert_eq!(relayed.told().await, told("expired"));
+}
+
+#[tokio::test]
+async fn a_relay_that_is_told_refuses_every_ticket_a_withdrawn_invitation_gave() {
+    let relayed = Relayed::start().await;
+    let book = &relayed.inviter.book;
+    let guest = Clean::new();
+    let used = relayed.inviter.invite(PEER).await;
+    let first = guest.join(&used).await.expect("joined").credentials.routes;
+    // Given again, with a later ticket.
+    let second = guest.join(&used).await.expect("again").credentials.routes;
+    let other = Clean::new();
+    let kept = relayed.inviter.invite(PEER).await;
+    let others = other.join(&kept).await.expect("joined").credentials.routes;
+    let unused = relayed.inviter.invite(PEER).await;
+
+    for route in first.iter().chain(&second) {
+        assert!(relayed.admits(&guest.device, route, true).await);
+    }
+    for invitation in [&used, &unused] {
+        let entries = book.withdraw(&invitation.secret.id()).await;
+        relayed.tell(&entries.expect("withdrawn")).await;
+    }
+    for route in first.iter().chain(&second) {
+        assert!(!relayed.admits(&guest.device, route, false).await);
+    }
+    // Whoever has the secret gets no further than the relay either.
+    match Clean::new().join(&unused).await {
+        Err(JoinError::Unreachable(routes)) => assert!(routes[0].1.contains("revoked")),
+        other => panic!("not refused by the relay: {other:?}"),
+    }
+    assert!(relayed.admits(&other.device, &others[0], true).await);
 }
