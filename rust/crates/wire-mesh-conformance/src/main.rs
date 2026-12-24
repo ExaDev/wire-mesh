@@ -52,6 +52,7 @@ mod coordinator_election;
 mod data_sync;
 mod device_proof;
 mod file_storage;
+mod freshness;
 mod gossip_directory;
 mod groups;
 mod introspection;
@@ -64,7 +65,7 @@ mod secure_channel;
 mod specification;
 
 /// The vector files this binary checks, each with the top-level keys it reads.
-const CONSUMED: [&str; 16] = [
+const CONSUMED: [&str; 17] = [
     "frames.v1.json",
     "handshake.v1.json",
     "tokens.v1.json",
@@ -81,6 +82,7 @@ const CONSUMED: [&str; 16] = [
     GOSSIP_DIRECTORY_FILE,
     DEVICE_PROOF_FILE,
     GROUPS_FILE,
+    FRESHNESS_FILE,
 ];
 
 /// The vector file whose `bulk` section [`bulk`] checks.
@@ -119,11 +121,14 @@ const DEVICE_PROOF_FILE: &str = "device-proof.v1.json";
 /// The vector file whose `groups` section [`groups`] checks.
 const GROUPS_FILE: &str = "groups.v1.json";
 
+/// The vector file whose `freshness` section [`freshness`] checks.
+const FRESHNESS_FILE: &str = "freshness.v1.json";
+
 /// The top-level keys every consumed file may carry: the ones `validate_vector_file` reads.
 const CONSUMED_KEYS: [&str; 3] = ["protocol_version", "description", "vectors"];
 
 /// The top-level section a file carries besides the shared keys, with the file that carries it.
-const SECTIONS: [(&str, &str); 12] = [
+const SECTIONS: [(&str, &str); 13] = [
     (BULK_FILE, "bulk"),
     (SECURE_CHANNEL_FILE, "secure_channel"),
     (SECURE_CHANNEL_FILE, "handshake_scenarios"),
@@ -136,6 +141,7 @@ const SECTIONS: [(&str, &str); 12] = [
     (INTROSPECTION_FILE, "introspection"),
     (DEVICE_PROOF_FILE, "device_proof"),
     (GROUPS_FILE, "groups"),
+    (FRESHNESS_FILE, "freshness"),
 ];
 
 /// Vector files this binary does not check yet, each with the issue that tracks checking it. The run reports them as not consumed and fails if a file is missing from here and from [`CONSUMED`].
@@ -289,6 +295,9 @@ async fn main() {
                 }
                 (DEVICE_PROOF_FILE, _) => device_proof::check_section(section, &wires).await,
                 (GROUPS_FILE, _) => groups::check_section(section, &wires, &specification).await,
+                (FRESHNESS_FILE, _) => {
+                    freshness::check_section(section, &wires, &specification).await
+                }
                 (INTROSPECTION_FILE, _) => introspection::check_section(section, &wires).await,
                 (_, RELAY_SCENARIOS_SECTION) => {
                     relay_scenarios::check_section(section, &wires).await
@@ -449,6 +458,7 @@ fn check_against_specification(
         "adverts.v1.json" => specification.check("peer-advert", &wire),
         "tokens.v1.json" | MINT_FILE => specification.check("cose-sign1", &wire),
         GROUPS_FILE => specification.check("group-record", &wire),
+        FRESHNESS_FILE => specification.check(freshness::Offered::decode(&wire)?.rule(), &wire),
         // The grammar gives the ephemeral key's size, so it refuses exactly the hellos the codec refuses for it.
         SECURE_CHANNEL_FILE
             if matches!(
@@ -507,6 +517,10 @@ async fn check_vector(file: &str, vector: Vector, verifier: &NodeIdentity) -> Re
             }) if vector.name.starts_with("establish_") => {}
             Err(e) => return Err(format!("typed decode failed: {e}")),
         },
+        FRESHNESS_FILE => {
+            let offered = freshness::Offered::decode(&expected)?;
+            report_first_divergence(&expected, &offered.encode())?;
+        }
         GROUPS_FILE => {
             let record = Record::decode(&expected).map_err(|e| format!("decode failed: {e}"))?;
             report_first_divergence(&expected, &record.encode())?;
