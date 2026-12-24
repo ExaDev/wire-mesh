@@ -1,74 +1,23 @@
 //! A connection this host dialled. A task of its own reads it from the moment it opens, so a close by the peer is seen when it happens and no answer is left unread for a later request to take.
 
 use std::collections::BTreeMap;
-use std::pin::{pin, Pin};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::pin;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use fabric_schema::identity::HostId;
 use fabric_traits::{FabricError, FabricResult};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::AbortHandle;
 use tokio::time::{timeout, timeout_at, Instant};
 use wire_mesh_core::adapters::AuthenticatedStream;
 use wire_mesh_kernel::frame::{FramePayload, Greeting};
 
+use crate::connection::Shared;
 use crate::{read_kernel_frame, write_kernel_frame, Inbox};
 
 /// The longest [`Lane::settle`] waits, however steadily the peer sends.
 const SETTLE_LIMIT: Duration = Duration::from_secs(600);
-
-/// One connection shared by the task that reads it and the callers that write it, which each hold it only for the length of one poll.
-#[derive(Debug, Clone)]
-struct Shared {
-    stream: Arc<StdMutex<AuthenticatedStream>>,
-    /// How many bytes have been read from it.
-    received: Arc<AtomicU64>,
-}
-
-impl Shared {
-    fn lock(&self) -> MutexGuard<'_, AuthenticatedStream> {
-        // A panic inside a poll leaves no state of ours to distrust: the connection fails by itself if it is broken.
-        self.stream
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-impl AsyncRead for Shared {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let polled = Pin::new(&mut *self.lock()).poll_read(cx, buf);
-        let read = buf.filled().len() - before;
-        self.received.fetch_add(read as u64, Ordering::Relaxed);
-        polled
-    }
-}
-
-impl AsyncWrite for Shared {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut *self.lock()).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut *self.lock()).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut *self.lock()).poll_shutdown(cx)
-    }
-}
 
 #[derive(Debug, Default)]
 struct State {
@@ -150,10 +99,7 @@ impl Lane {
         inbox: Inbox,
         silence: Duration,
     ) -> Self {
-        let connection = Shared {
-            stream: Arc::new(StdMutex::new(connection)),
-            received: Arc::default(),
-        };
+        let connection = Shared::new(connection);
         let shared = Arc::new(StdMutex::new(State::default()));
         let mut inbound = connection.clone();
         let reading = Arc::clone(&shared);
@@ -226,10 +172,7 @@ impl Lane {
 
     /// The key only this connection's two ends can derive from `label` and `context`.
     pub(crate) fn export_key(&self, label: &[u8], context: &[u8]) -> FabricResult<[u8; 32]> {
-        self.connection
-            .lock()
-            .export_key(label, context)
-            .map_err(crate::core_error)
+        self.connection.export_key(label, context)
     }
 
     pub(crate) async fn write(&self, frame: &FramePayload) -> FabricResult<()> {
@@ -262,7 +205,7 @@ impl Lane {
             answer.await
         });
         let ends = Instant::now() + SETTLE_LIMIT;
-        let received = || self.connection.received.load(Ordering::Relaxed);
+        let received = || self.connection.received();
         let mut before = received();
         loop {
             let check = ends.min(Instant::now() + self.silence);
