@@ -19,12 +19,13 @@ pub mod state;
 mod tests {
     use super::cose::{
         CapabilityToken, CapabilityVerifier, CborBstr, CoseAlg, CoseError, CoseProtectedHeader,
-        CoseSign1, HandleRecord, NodeId, PeerAdvert, RevocationEntry, TargetKind,
+        CoseSign1, HandleRecord, NodeId, PeerAdvert, PublicKey, RevocationEntry, TargetKind,
         VerificationParams,
     };
     use super::erasure::{encode_scalar, encode_table, gf_mul_scalar, gf_mul_table, reconstruct};
     use super::frame::{
-        negotiate_cipher, CipherSuite, FramePayload, GossipSubFrame, Opcode, RelaySubFrame,
+        negotiate_cipher, CipherSuite, FrameError, FramePayload, GossipSubFrame, Greeting, Opcode,
+        RelaySubFrame, PROTOCOL_VERSION,
     };
     use super::state::{
         compute_resume_mac, GossipDirectory, KernelAction, KernelEvent, MeshKernel,
@@ -125,6 +126,97 @@ mod tests {
                 ]
             ),
             Some(CipherSuite::X25519MlKem768Aes256Gcm)
+        );
+    }
+
+    #[test]
+    fn a_hello_announces_exactly_the_algorithms_that_verify_here() {
+        let ed25519 = SigningKey::from_bytes(&[1; 32]);
+        let es256 = p256::ecdsa::SigningKey::from_slice(&[1; 32]).unwrap();
+        let envelopes: [(CoseSign1, PublicKey); 2] = [
+            (
+                CoseSign1::sign(&ed25519, [1; 32], None, vec![1], b"").unwrap(),
+                ed25519.verifying_key().into(),
+            ),
+            (
+                CoseSign1::sign(&es256, [1; 32], None, vec![1], b"").unwrap(),
+                (*es256.verifying_key()).into(),
+            ),
+        ];
+        let mut verified = 0;
+        for (envelope, key) in &envelopes {
+            let header = envelope.verify(key, b"").unwrap();
+            assert_eq!(envelope.named_algorithm().unwrap(), header.alg);
+            verified |= header.alg.capability_bit();
+        }
+        let hello = FramePayload::hello([1; 32], String::from("uk-lon"), Vec::new());
+        let FramePayload::Hello {
+            version,
+            capabilities_bits,
+            ..
+        } = hello
+        else {
+            panic!("{hello:?}");
+        };
+        assert_eq!(version, PROTOCOL_VERSION);
+        assert_eq!(capabilities_bits, verified);
+        // The positions that the frame table assigns.
+        assert_eq!(CoseAlg::EdDsa.capability_bit(), 0b001);
+        assert_eq!(CoseAlg::Es256.capability_bit(), 0b010);
+        assert_eq!(CoseAlg::MlDsa65.capability_bit(), 0b100);
+    }
+
+    #[test]
+    fn two_releases_use_the_lower_version_and_ignore_unknown_bits() {
+        let next = PROTOCOL_VERSION + 1;
+        for (peer, used) in [
+            (PROTOCOL_VERSION, PROTOCOL_VERSION),
+            (next, PROTOCOL_VERSION),
+        ] {
+            // The next release frames its HELLO with version 1 too, so this one can read it.
+            let hello = FramePayload::Hello {
+                version: peer,
+                cipher_suites: Vec::new(),
+                capabilities_bits: 1 << 31 | CoseAlg::Es256.capability_bit(),
+                node_id: [2; 32],
+                region: String::from("uk-lon"),
+            };
+            let encoded = hello.encode_frame().unwrap();
+            assert_eq!(encoded[0], 1 << 4);
+            let (decoded, _) = FramePayload::decode_frame(&encoded).unwrap();
+            let FramePayload::Hello {
+                version,
+                capabilities_bits,
+                ..
+            } = decoded
+            else {
+                panic!("{decoded:?}");
+            };
+            let greeting = Greeting::from_peer(version, capabilities_bits).unwrap();
+            assert_eq!(greeting.version, used);
+            assert!(greeting.verifies(CoseAlg::Es256));
+            assert!(!greeting.verifies(CoseAlg::EdDsa));
+            assert!(!greeting.verifies(CoseAlg::None));
+        }
+        assert_eq!(
+            Greeting::from_peer(0, 1),
+            Err(FrameError::UnsupportedVersion(0))
+        );
+
+        let mut kernel = MeshKernel::new([1; 32], 8, []);
+        let refused = kernel.handle_event(KernelEvent::FrameReceived {
+            from_peer: [2; 32],
+            frame: FramePayload::Hello {
+                version: 0,
+                cipher_suites: Vec::new(),
+                capabilities_bits: 1,
+                node_id: [2; 32],
+                region: String::from("uk-lon"),
+            },
+        });
+        assert!(
+            matches!(refused[..], [KernelAction::SenderRejected { .. }]),
+            "{refused:?}"
         );
     }
 

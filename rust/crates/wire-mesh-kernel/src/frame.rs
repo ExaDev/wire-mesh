@@ -9,6 +9,8 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::cose::{CoseAlg, PublicKey};
+
 /// Current fixed-binary protocol version packed into high nibble of `ver_flags`.
 pub const PROTOCOL_VERSION: u8 = 1;
 /// Size of fixed header prefix in bytes (`ver_flags + kind + len_u32_be`).
@@ -89,6 +91,32 @@ impl CipherSuite {
             2 => Ok(Self::X25519MlKem768Aes256Gcm),
             other => Err(FrameError::UnknownCipherSuite(other)),
         }
+    }
+}
+
+/// What a peer's `HELLO` settles for the connection it came on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Greeting {
+    /// The newest protocol version both ends speak.
+    pub version: u8,
+    capabilities_bits: u32,
+}
+
+impl Greeting {
+    /// Takes the `version` and `capabilities_bits` a peer sent. Fails for version `0`, which no release speaks.
+    pub fn from_peer(version: u8, capabilities_bits: u32) -> Result<Self, FrameError> {
+        if version == 0 {
+            return Err(FrameError::UnsupportedVersion(version));
+        }
+        Ok(Self {
+            version: version.min(PROTOCOL_VERSION),
+            capabilities_bits,
+        })
+    }
+
+    /// Whether the peer announced that it verifies `algorithm`. Bits that stand for no algorithm known here change nothing.
+    pub fn verifies(&self, algorithm: CoseAlg) -> bool {
+        self.capabilities_bits & algorithm.capability_bit() != 0
     }
 }
 
@@ -259,6 +287,17 @@ impl BinaryFrameHeader {
 }
 
 impl FramePayload {
+    /// The `HELLO` this release sends: the newest version it speaks and the signature algorithms it verifies.
+    pub fn hello(node_id: [u8; 32], region: String, cipher_suites: Vec<CipherSuite>) -> Self {
+        Self::Hello {
+            version: PROTOCOL_VERSION,
+            cipher_suites,
+            capabilities_bits: PublicKey::capabilities_bits(),
+            node_id,
+            region,
+        }
+    }
+
     pub fn opcode(&self) -> Opcode {
         match self {
             Self::Hello { .. } => Opcode::Hello,

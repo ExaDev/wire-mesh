@@ -7,10 +7,11 @@
 
 use crate::cose::PeerAdvert;
 use crate::frame::{
-    negotiate_cipher, CipherSuite, FramePayload, GossipSubFrame, RelaySubFrame, MAX_FRAME_BODY_LEN,
+    negotiate_cipher, CipherSuite, FramePayload, GossipSubFrame, Greeting, RelaySubFrame,
+    MAX_FRAME_BODY_LEN,
 };
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
@@ -398,7 +399,7 @@ pub enum KernelAction {
     UntrustedPeer {
         peer: [u8; 32],
     },
-    /// The frame named a sender other than the peer it came from, and changed nothing.
+    /// The frame named a sender other than the peer it came from, or a protocol version no release speaks, and changed nothing.
     SenderRejected {
         peer: [u8; 32],
         reason: String,
@@ -628,10 +629,23 @@ impl MeshKernel {
         }
     }
 
-    /// Why `frame` may not act, when it names a sender other than `from_peer` or a stream that is not `from_peer`'s.
+    /// Why `frame` may not act, when it names a sender other than `from_peer`, a protocol version no release speaks or a stream that is not `from_peer`'s.
     fn refusal(&self, from_peer: &[u8; 32], frame: &FramePayload) -> Option<KernelAction> {
         if frame.named_sender().is_some_and(|named| named != from_peer) {
             return Some(sender_rejected(*from_peer));
+        }
+        if let FramePayload::Hello {
+            version,
+            capabilities_bits,
+            ..
+        } = frame
+        {
+            return Greeting::from_peer(*version, *capabilities_bits)
+                .err()
+                .map(|error| KernelAction::SenderRejected {
+                    peer: *from_peer,
+                    reason: error.to_string(),
+                });
         }
         let stream_id = frame.stream_id()?;
         let own = self
