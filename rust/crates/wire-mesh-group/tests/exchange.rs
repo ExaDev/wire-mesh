@@ -691,7 +691,7 @@ async fn across(
         kept(&device, foundings[1]).await,
     ];
     let federation = Arc::new(Federation::new(
-        groups.iter().map(Arc::clone),
+        groups.iter().cloned(),
         key(),
         Arc::new(SystemClock),
         Arc::new(RevocationView::new()),
@@ -764,11 +764,12 @@ async fn a_removal_in_one_group_reaches_the_hosts_of_another_it_deals_with() {
     let our_admin = across(&admins[OURS][0], key(), foundings, sees).await;
     let their_admin = across(&admins[THEIRS][0], key(), foundings, sees).await;
     let host = across(&owner, key(), foundings, sees).await;
-    let admit = |node: &Node, member: &Key| node.admin.admit(id(member));
-    admit(&our_admin.nodes[OURS], &owner).await.expect("admit");
-    admit(&their_admin.nodes[THEIRS], &bob)
-        .await
-        .expect("admit");
+    for (node, member) in [
+        (&our_admin.nodes[OURS], &owner),
+        (&their_admin.nodes[THEIRS], &bob),
+    ] {
+        node.admin.admit(id(member)).await.expect("admit");
+    }
     grants(
         &admins[OURS],
         &our_admin.nodes[OURS],

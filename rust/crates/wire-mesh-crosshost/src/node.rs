@@ -146,7 +146,7 @@ impl KeptGroup {
         let [ours, theirs] = foundings;
         let groups = [kept(identity, ours).await?, kept(identity, theirs).await?];
         let federation = Arc::new(Federation::new(
-            groups.iter().map(Arc::clone),
+            groups.iter().cloned(),
             Arc::clone(identity) as Arc<dyn Identity>,
             Arc::new(SystemClock),
             Arc::new(RevocationView::new()),
