@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity};
-use wire_mesh_core::ports::{Identity, KeyValueStorage};
+use wire_mesh_core::ports::{CoreError, Identity, KeyValueStorage};
 use wire_mesh_group::{
     Accepted, Action, Admin, AdminClaims, AdminError, Claims, EntryClaims, GrantHash, Group,
     GroupId, GroupStore, Place, Record, RecordError, RecordHash, Refusal, StoreError, Terms,
     MAX_RECORD_BYTES,
 };
-use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_wire::identity::{DeviceId, IdentityKey};
 
 type Key = Arc<NodeIdentity>;
 
@@ -206,16 +206,59 @@ async fn one_admin_cannot_change_the_chain_of_a_2_of_3_group() {
     let stranger = key();
     let helped = signed(&[&admins[0], &stranger], next.clone()).await;
     assert_eq!(take(&mut group, &helped).await, too_few);
-    let forged = tampered(&helped, |bytes| {
-        replace(bytes, &id(&stranger).0, &id(&admins[1]).0);
-    });
-    if let Ok(forged) = forged {
-        assert_eq!(take(&mut group, &forged).await, too_few);
-    }
+    let forger = InAnothersName {
+        claimed: admins[1].clone(),
+        signs: key(),
+    };
+    let forged = Record::sign(&forger, next.clone().into())
+        .await
+        .expect("sign");
+    let mut backed = alone.clone();
+    assert!(backed.merge(&forged));
+    assert_eq!(backed.signers().count(), 2);
+    assert_eq!(take(&mut group, &backed).await, too_few);
+    // The forgery got there first, and what the admin signs is gathered without it.
+    let genuine = signed(&[&admins[1]], next.clone()).await;
+    assert!(backed.merge(&genuine));
+    assert_eq!(take(&mut group, &backed).await, too_few);
     assert_eq!(group.head(), founding.hash());
     let both = signed(&[&admins[0], &admins[2]], next).await;
     assert_eq!(take(&mut group, &both).await, Ok(Accepted::New));
     assert_eq!(group.terms().member_threshold, 3);
+}
+
+/// Signs with a key of its own and says that another did.
+struct InAnothersName {
+    claimed: Key,
+    signs: Key,
+}
+
+#[async_trait::async_trait]
+impl Identity for InAnothersName {
+    fn device_id(&self) -> &DeviceId {
+        self.claimed.device_id()
+    }
+
+    fn identity_key(&self) -> &IdentityKey {
+        self.claimed.identity_key()
+    }
+
+    async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, CoreError> {
+        self.signs.sign(message).await
+    }
+
+    async fn verify(
+        &self,
+        key: &IdentityKey,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<bool, CoreError> {
+        self.signs.verify(key, message, signature).await
+    }
+
+    fn derive_device_id(&self, public_key: &[u8]) -> DeviceId {
+        self.signs.derive_device_id(public_key)
+    }
 }
 
 fn replace(bytes: &mut [u8], from: &[u8], to: &[u8]) {

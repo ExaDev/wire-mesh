@@ -21,6 +21,7 @@ sha2 = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 wire-mesh-relay = { path = "../wire-mesh-relay" }
 
 [[test]]
