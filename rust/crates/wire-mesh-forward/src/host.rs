@@ -122,6 +122,12 @@ impl ForwardHost {
         })
     }
 
+    /// How many forwards `caller` holds now, over all of its sessions. An application that has two sessions with a peer can wait for this to reach zero before it closes one of them.
+    #[must_use]
+    pub fn held_by(&self, caller: &DeviceId) -> usize {
+        self.counts().get(caller).copied().unwrap_or(0)
+    }
+
     fn counts(&self) -> MutexGuard<'_, HashMap<DeviceId, usize>> {
         // Every change is one entry's, so a panic elsewhere has not torn it.
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
