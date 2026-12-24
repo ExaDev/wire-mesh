@@ -37,6 +37,18 @@ pub enum CoseAlg {
     MlDsa65,
 }
 
+impl CoseAlg {
+    /// The bit that stands for this algorithm in a `HELLO`'s `capabilities_bits`, or no bit for one that signs nothing.
+    pub const fn capability_bit(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::EdDsa => 1,
+            Self::Es256 => 1 << 1,
+            Self::MlDsa65 => 1 << 2,
+        }
+    }
+}
+
 /// A key that signs envelopes, whichever algorithm it is for.
 pub trait EnvelopeSigner {
     /// The algorithm the envelope names.
@@ -83,6 +95,16 @@ impl From<p256::ecdsa::VerifyingKey> for PublicKey {
 }
 
 impl PublicKey {
+    /// The algorithms a key can be for, which are all that [`CoseSign1::verify`] accepts.
+    pub const ALGORITHMS: [CoseAlg; 2] = [CoseAlg::EdDsa, CoseAlg::Es256];
+
+    /// [`Self::ALGORITHMS`] as a `HELLO` announces them.
+    pub fn capabilities_bits() -> u32 {
+        Self::ALGORITHMS
+            .iter()
+            .fold(0, |bits, algorithm| bits | algorithm.capability_bit())
+    }
+
     pub fn algorithm(&self) -> CoseAlg {
         match self {
             Self::Ed25519(_) => CoseAlg::EdDsa,
@@ -199,6 +221,13 @@ impl CoseSign1 {
             payload,
             signature,
         })
+    }
+
+    /// The algorithm the protected header names, which nothing has verified yet.
+    pub fn named_algorithm(&self) -> Result<CoseAlg, CoseError> {
+        minicbor::decode::<CoseProtectedHeader>(&self.protected_bytes)
+            .map(|header| header.alg)
+            .map_err(|e| CoseError::Decode(e.to_string()))
     }
 
     /// The envelope's protected header, once `key` has verified the signature. Fails when the header names an algorithm other than the key's, or a critical parameter unknown here.

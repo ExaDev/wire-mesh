@@ -166,13 +166,11 @@ fn kernel_vectors() -> Result<String, String> {
     let resume_mac = compute_resume_mac(&session_key, &stream_id, 12);
 
     let frame_samples = vec![
-        FramePayload::Hello {
-            version: 1,
-            cipher_suites: vec![CipherSuite::X25519MlKem768ChaCha20Poly1305],
-            capabilities_bits: 0x07,
-            node_id: issuer_id,
-            region: String::from("uk-lon"),
-        },
+        FramePayload::hello(
+            issuer_id,
+            String::from("uk-lon"),
+            vec![CipherSuite::X25519MlKem768ChaCha20Poly1305],
+        ),
         FramePayload::Ping {
             nonce: 1,
             sent_ms: 100,
