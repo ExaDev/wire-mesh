@@ -31,8 +31,8 @@ use wire_mesh_core::domain::stream::{ByteStream, StreamError, StreamEvent, Strea
 use wire_mesh_core::domain::tokens::{verdict_authorises, verify_capability_token, TokenVerdict};
 use wire_mesh_core::ports::{Clock, Connection, CoreError, Identity, KeyValueStorage, Transport};
 use wire_mesh_group::{
-    Exchange, ExchangeHandler, Freshness, Gate, GateRefusal, Group, GroupId, GroupStore, Record,
-    Signer, GROUP_RECORDS_VERB,
+    Credential, Exchange, ExchangeHandler, Federation, Freshness, Gate, GateRefusal, Group,
+    GroupId, GroupStore, Record, Right, Rules, Signer, Source, GROUP_RECORDS_VERB,
 };
 use wire_mesh_threshold::keygen_network::{
     handle_keygen_confirm, handle_keygen_round1, handle_keygen_round2, run_fresh_threshold_dkg,
@@ -92,25 +92,72 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct KeptGroup {
     pub freshness: Arc<Freshness>,
     pub exchange: Arc<Exchange>,
+    /// The groups it is kept with, when it deals with another.
+    federation: Option<Arc<Federation>>,
+}
+
+/// What the owner of a node lets a member do on the word of a group that the check founded.
+pub fn pooled_work() -> Right {
+    Right {
+        capability: CapabilityVerb("example.com/pool:work".to_owned()),
+        scope: CapabilityScope {
+            kind: "example.com/pool".to_owned(),
+            path: None,
+        },
+    }
+}
+
+/// What the device `identity` keeps of the group that `founding` founds.
+async fn kept(identity: &Arc<NodeIdentity>, founding: Record) -> Outcome<Arc<Freshness>> {
+    let verifier = Arc::clone(identity) as Arc<dyn Identity>;
+    let storage = Arc::new(MemoryStorage::new());
+    let store = GroupStore::found(storage, verifier, founding.group(), founding).await?;
+    let freshness = Freshness::open(Arc::new(store), Arc::new(SystemClock)).await?;
+    Ok(Arc::new(freshness))
+}
+
+fn exchange_of(identity: &Arc<NodeIdentity>, freshness: &Arc<Freshness>) -> Exchange {
+    let key = Arc::clone(identity) as Arc<dyn Identity>;
+    Exchange::new(
+        Arc::clone(freshness),
+        Arc::new(RevocationView::new()),
+        Some(Signer::new(key, Arc::clone(freshness), FRESHNESS_WINDOW)),
+    )
 }
 
 impl KeptGroup {
     /// Keeps the group that `founding` founds for the device `identity`, which signs for it if the group says so.
     pub async fn new(identity: &Arc<NodeIdentity>, founding: Record) -> Outcome<Self> {
-        let key = || Arc::clone(identity) as Arc<dyn Identity>;
-        let storage = Arc::new(MemoryStorage::new());
-        let store = GroupStore::found(storage, key(), founding.group(), founding).await?;
-        let freshness = Arc::new(Freshness::open(Arc::new(store), Arc::new(SystemClock)).await?);
-        let signer = Signer::new(key(), Arc::clone(&freshness), FRESHNESS_WINDOW);
-        let exchange = Exchange::new(
-            Arc::clone(&freshness),
-            Arc::new(RevocationView::new()),
-            Some(signer),
-        );
+        let freshness = kept(identity, founding).await?;
+        let exchange = exchange_of(identity, &freshness);
         Ok(KeptGroup {
             freshness,
             exchange: Arc::new(exchange),
+            federation: None,
         })
+    }
+
+    /// Keeps two groups that deal with each other. The device shows `grant`, by which the second shows its records to the first.
+    pub async fn dealing(
+        identity: &Arc<NodeIdentity>,
+        foundings: [Record; 2],
+        grant: Credential,
+    ) -> Outcome<[Self; 2]> {
+        let [ours, theirs] = foundings;
+        let groups = [kept(identity, ours).await?, kept(identity, theirs).await?];
+        let federation = Arc::new(Federation::new(
+            groups.iter().map(Arc::clone),
+            Arc::clone(identity) as Arc<dyn Identity>,
+            Arc::new(SystemClock),
+            Arc::new(RevocationView::new()),
+        ));
+        let dealing = groups.map(|freshness| KeptGroup {
+            exchange: Arc::new(exchange_of(identity, &freshness).across(Arc::clone(&federation))),
+            freshness,
+            federation: Some(Arc::clone(&federation)),
+        });
+        dealing[1].exchange.show_grant(grant).await;
+        Ok(dealing)
     }
 }
 
@@ -607,6 +654,37 @@ impl Driver {
                 let kept = KeptGroup::new(&node.identity, founding).await?;
                 lock(&node.groups).insert(id, kept);
                 ok(vec![])
+            }
+            "groups-keep" => {
+                let foundings = [
+                    Record::decode(&fields.bytes("ours")?)?,
+                    Record::decode(&fields.bytes("theirs")?)?,
+                ];
+                let ids = foundings.each_ref().map(Record::group);
+                let grant = Credential::decode(&fields.bytes("grant")?)?;
+                let kept = KeptGroup::dealing(&node.identity, foundings, grant).await?;
+                lock(&node.groups).extend(ids.into_iter().zip(kept));
+                ok(vec![])
+            }
+            // Whether this node, whose owner honours what the group grants, would work for `member` by the credential.
+            "grant-admits" => {
+                let kept = node.kept_group(fields.bytes("group")?)?;
+                let federation = kept.federation.ok_or("it deals with no other group")?;
+                let source = Source::Group(kept.freshness.store().group().await.id());
+                let rules = Rules {
+                    honours: [(source, vec![pooled_work()])].into(),
+                    blocked: [].into(),
+                };
+                let credential = Credential::decode(&fields.bytes("credential")?)?;
+                let mut wanted = pooled_work();
+                wanted.scope.path = Some("models/small".to_owned());
+                match federation
+                    .check(&credential, fields.device("member")?, &wanted, &rules)
+                    .await
+                {
+                    Ok(_) => ok(vec![]),
+                    Err(refusal) => Ok(refused(refusal.code(), String::new())),
+                }
             }
             // Signs, as the group's only signer, that the records held here are the last.
             "group-state" => {
