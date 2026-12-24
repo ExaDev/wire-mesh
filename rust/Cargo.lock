@@ -2905,6 +2905,7 @@ dependencies = [
  "p256",
  "rand 0.8.8",
  "rustix",
+ "serde_json",
  "tempfile",
  "tokio",
  "wire-mesh-core",
@@ -3005,9 +3006,9 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "minicbor",
+ "p256",
  "serde",
  "serde_json",
- "p256",
  "wire-mesh-kernel",
 ]
 
