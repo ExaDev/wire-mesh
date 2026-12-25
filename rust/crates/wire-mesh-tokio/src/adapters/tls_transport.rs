@@ -15,11 +15,13 @@ use p256::ecdsa::{DerSignature, SigningKey as P256SigningKey};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::Resumption;
 use rustls::crypto::{
     aws_lc_rs, verify_tls12_signature, verify_tls13_signature, CryptoProvider, SupportedKxGroup,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::server::NoServerSessionStorage;
 use rustls::{
     ClientConfig, DigitallySignedStruct, DistinguishedName, Error as RustlsError, ServerConfig,
     SignatureScheme, SupportedCipherSuite, SupportedProtocolVersion,
@@ -338,13 +340,15 @@ impl TlsTransport {
             expected_peer,
             provider: Arc::clone(&self.provider),
         });
-        ClientConfig::builder_with_provider(Arc::clone(&self.provider))
+        let mut config = ClientConfig::builder_with_provider(Arc::clone(&self.provider))
             .with_protocol_versions(versions)
             .map_err(|e| CoreError::Crypto(format!("tls protocol config failed: {e}")))?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_client_auth_cert(vec![cert], key)
-            .map_err(|e| CoreError::Crypto(format!("invalid client TLS identity: {e}")))
+            .map_err(|e| CoreError::Crypto(format!("invalid client TLS identity: {e}")))?;
+        config.resumption = Resumption::disabled();
+        Ok(config)
     }
 
     pub(crate) fn server_config(
@@ -360,12 +364,16 @@ impl TlsTransport {
             clients,
             provider: Arc::clone(&self.provider),
         });
-        ServerConfig::builder_with_provider(Arc::clone(&self.provider))
+        let mut config = ServerConfig::builder_with_provider(Arc::clone(&self.provider))
             .with_protocol_versions(versions)
             .map_err(|e| CoreError::Crypto(format!("tls protocol config failed: {e}")))?
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![cert], key)
-            .map_err(|e| CoreError::Crypto(format!("invalid server TLS identity: {e}")))
+            .map_err(|e| CoreError::Crypto(format!("invalid server TLS identity: {e}")))?;
+        // A resumed connection takes the client's certificate from the one before it without asking the verifier, and rests on the keys of that one.
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+        Ok(config)
     }
 
     /// Opens a connection to `expected` at `address` for a protocol with framing of its own. Fails unless the far side proves it holds the key `expected` is the id of. TLS 1.3 only.
@@ -1364,6 +1372,50 @@ mod tests {
             let (socket, _) = listener.accept().await.expect("accept");
             acceptor.accept(socket).await
         })
+    }
+
+    #[tokio::test]
+    async fn no_connection_resumes_an_earlier_one() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = TlsTransport::new(TlsIdentity::generate_p256());
+        let client = TlsTransport::new(TlsIdentity::generate_p256());
+        for (server_resumes, client_resumes) in [(true, true), (true, false), (false, true)] {
+            let mut accepting = server
+                .server_config(ClientAuth::Required, PEER_VERSIONS)
+                .expect("server");
+            if server_resumes {
+                accepting.session_storage = rustls::server::ServerSessionMemoryCache::new(8);
+                accepting.send_tls13_tickets = 2;
+            }
+            let mut dialling = client.client_config(None, PEER_VERSIONS).expect("client");
+            if client_resumes {
+                dialling.resumption = Resumption::in_memory_sessions(8);
+            }
+            let acceptor = TlsAcceptor::from(Arc::new(accepting));
+            let connector = TlsConnector::from(Arc::new(dialling));
+            let mut last = None;
+            for _ in 0..2 {
+                let (near, far) = tokio::io::duplex(64 * 1024);
+                let name = ServerName::try_from("wire-mesh.invalid").expect("name");
+                let (dialled, accepted) =
+                    tokio::join!(connector.connect(name, near), acceptor.accept(far));
+                let (mut dialled, mut accepted) =
+                    (dialled.expect("connect"), accepted.expect("accept"));
+                // A server sends its tickets ahead of its first data.
+                accepted.write_all(b"x").await.expect("write");
+                accepted.flush().await.expect("flush");
+                dialled.read_u8().await.expect("read");
+                last = dialled.get_ref().1.handshake_kind();
+            }
+            // Only two ends that are both made to resume do, which shows that this would see it.
+            let expected = if server_resumes && client_resumes {
+                rustls::HandshakeKind::Resumed
+            } else {
+                rustls::HandshakeKind::Full
+            };
+            assert_eq!(last, Some(expected));
+        }
     }
 
     #[tokio::test]

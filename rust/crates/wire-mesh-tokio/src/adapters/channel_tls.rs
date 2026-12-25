@@ -3,9 +3,7 @@
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-use rustls::client::Resumption;
 use rustls::pki_types::ServerName;
-use rustls::server::NoServerSessionStorage;
 use rustls::{ClientConnection, Connection, ServerConnection};
 use wire_mesh_kernel::adapters::NodeIdentity;
 use wire_mesh_kernel::ports::CoreError;
@@ -76,7 +74,6 @@ impl ChannelSecurity for ChannelTls {
     fn start(&self, peer: DeviceId) -> Result<Box<dyn ChannelSession>, CoreError> {
         let mut config = self.transport.client_config(Some(peer), PEER_VERSIONS)?;
         config.alpn_protocols = vec![ALPN.to_vec()];
-        config.resumption = Resumption::disabled();
         let name = ServerName::try_from(SERVER_NAME).map_err(refused)?;
         let connection = ClientConnection::new(Arc::new(config), name).map_err(refused)?;
         Ok(Box::new(TlsSession::new(connection.into())))
@@ -87,8 +84,6 @@ impl ChannelSecurity for ChannelTls {
             .transport
             .server_config(ClientAuth::Exactly(peer), PEER_VERSIONS)?;
         config.alpn_protocols = vec![ALPN.to_vec()];
-        config.session_storage = Arc::new(NoServerSessionStorage {});
-        config.send_tls13_tickets = 0;
         let connection = ServerConnection::new(Arc::new(config)).map_err(refused)?;
         Ok(Box::new(TlsSession::new(connection.into())))
     }
