@@ -108,7 +108,7 @@ jobs:
 
       - name: Test
         working-directory: rust
-        run: cargo test --locked -- --test-threads=2
+        run: cargo test --locked --no-fail-fast -- --test-threads=2
 
       - name: Generate the SDKs and use each against the golden vectors
         working-directory: rust
