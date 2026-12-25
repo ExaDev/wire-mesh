@@ -3,12 +3,13 @@
 //! Only the Binding method is spoken, without authentication: the answer is a hint about where to try, and an address that is wrong opens no path.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 
 use tokio::net::UdpSocket;
 use tokio::task::AbortHandle;
 
 use crate::adapters::listener::{accept_until_fatal, ListenerStatus};
-use wire_mesh_kernel::ports::{CoreError, ListenGuard, Stopped};
+use wire_mesh_kernel::ports::{CoreError, ListenGuard, OnConnection, Stopped, Transport};
 
 const BINDING_REQUEST: u16 = 0x0001;
 const BINDING_SUCCESS: u16 = 0x0101;
@@ -21,6 +22,9 @@ const IPV6: u8 = 2;
 
 /// The largest datagram read: above any STUN message of either kind this module speaks.
 const MAX_DATAGRAM: usize = 1500;
+
+/// How many port numbers [`StunResponder::beside`] tries when it may choose. Windows reserves blocks of ports for each protocol by itself, so a number free over one is often not free over the other.
+const PORT_CHOICES: usize = 64;
 
 pub(crate) type TransactionId = [u8; TRANSACTION_ID_LEN];
 
@@ -158,6 +162,35 @@ impl StunResponder {
             status,
         })
     }
+
+    /// Listens on `address` over `transport`, which must be a TCP one, and answers STUN on the UDP port of the same number. With port 0 that is a number free for both.
+    ///
+    /// # Errors
+    ///
+    /// A [`CoreError::Transport`] when `address` is not an `ip:port` or cannot be bound over both.
+    pub async fn beside(
+        transport: &dyn Transport,
+        address: &str,
+        on_connection: OnConnection,
+    ) -> Result<(Box<dyn ListenGuard>, Self), CoreError> {
+        let wanted: SocketAddr = address
+            .parse()
+            .map_err(|_| CoreError::Transport(format!("{address} is not an ip:port")))?;
+        let attempts = if wanted.port() == 0 { PORT_CHOICES } else { 1 };
+        // The numbers that were not free over TCP stay taken, so that the system chooses others.
+        let mut passed_over = Vec::new();
+        loop {
+            let responder = Self::bind(wanted).await?;
+            let listening = transport
+                .listen(&responder.address(), Arc::clone(&on_connection))
+                .await;
+            match listening {
+                Ok(listening) => return Ok((listening, responder)),
+                Err(error) if passed_over.len() + 1 == attempts => return Err(error),
+                Err(_) => passed_over.push(responder),
+            }
+        }
+    }
 }
 
 impl ListenGuard for StunResponder {
@@ -178,7 +211,13 @@ impl Drop for StunResponder {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use wire_mesh_kernel::ports::Connection;
+
     use super::*;
+    use crate::adapters::TcpTransport;
 
     /// The transaction id of the sample messages of RFC 5769.
     const SAMPLE_ID: TransactionId = [
@@ -189,6 +228,54 @@ mod tests {
         let mut out = header(BINDING_SUCCESS, attributes.len() as u16, &SAMPLE_ID);
         out.extend_from_slice(attributes);
         out
+    }
+
+    /// Refuses the first so many addresses it is asked to listen on, as a system does whose TCP port of that number is taken or reserved.
+    struct Taken(AtomicUsize);
+
+    #[async_trait]
+    impl Transport for Taken {
+        async fn connect(&self, _: &str) -> Result<Box<dyn Connection>, CoreError> {
+            unreachable!("these tests only listen")
+        }
+
+        async fn listen(
+            &self,
+            address: &str,
+            on_connection: OnConnection,
+        ) -> Result<Box<dyn ListenGuard>, CoreError> {
+            if self.0.load(Ordering::Relaxed) > 0 {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+                return Err(CoreError::Transport("taken".to_owned()));
+            }
+            TcpTransport::new().listen(address, on_connection).await
+        }
+    }
+
+    async fn beside(taken: usize, address: &str) -> Result<(String, String), CoreError> {
+        let transport = Taken(AtomicUsize::new(taken));
+        let (listening, responder) =
+            StunResponder::beside(&transport, address, Arc::new(|_| {})).await?;
+        Ok((listening.address(), responder.address()))
+    }
+
+    #[tokio::test]
+    async fn a_number_that_is_free_for_udp_alone_is_passed_over() {
+        let (tcp, udp) = beside(3, "127.0.0.1:0").await.unwrap();
+        assert_eq!(tcp, udp);
+        assert!(!tcp.ends_with(":0"), "{tcp}");
+        assert!(beside(PORT_CHOICES, "127.0.0.1:0").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_number_that_was_asked_for_is_not_exchanged_for_another() {
+        let free = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let refused = beside(1, &free).await.unwrap_err().to_string();
+        assert!(refused.contains("taken"), "{refused}");
     }
 
     #[test]
