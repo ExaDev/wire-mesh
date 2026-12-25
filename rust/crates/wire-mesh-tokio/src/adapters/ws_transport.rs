@@ -1173,9 +1173,7 @@ mod tests {
                     true,
                 ),
             ] {
-                let config = server
-                    .server_config(ClientAuth::Optional, PEER_VERSIONS)
-                    .expect("server");
+                let config = server.server_config(ClientAuth::Optional).expect("server");
                 let (address, serving) = serve_once(config).await;
                 let connected = dial.connect(&address).await.is_ok();
                 let handshake = serving.await.expect("server");
@@ -1200,7 +1198,7 @@ mod tests {
             (TlsTransport::new(TlsIdentity::generate_p256()), false),
             (TlsTransport::classical(), true),
         ] {
-            let config = client.client_config(None, PEER_VERSIONS).expect("client");
+            let config = client.client_config(None).expect("client");
             let socket = TcpStream::connect(guard.address()).await.expect("dial");
             let connected = TlsConnector::from(Arc::new(config))
                 .connect(
@@ -1238,7 +1236,7 @@ mod tests {
             .await
             .expect("listen");
         let mut config = TlsTransport::new(TlsIdentity::generate_p256())
-            .client_config(None, PEER_VERSIONS)
+            .client_config(None)
             .expect("client");
         config.resumption = rustls::client::Resumption::in_memory_sessions(8);
         let connector = TlsConnector::from(Arc::new(config));

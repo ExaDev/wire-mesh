@@ -9,7 +9,7 @@ use wire_mesh_kernel::adapters::NodeIdentity;
 use wire_mesh_kernel::ports::CoreError;
 use wire_mesh_kernel::wire::identity::DeviceId;
 
-use crate::adapters::tls_transport::{ClientAuth, TlsIdentity, TlsTransport, PEER_VERSIONS};
+use crate::adapters::tls_transport::{ClientAuth, TlsIdentity, TlsTransport};
 use crate::domain::relay_channels::{ChannelSecurity, ChannelSession, RecordKind};
 
 /// Names the protocol inside the TLS, so that a handshake made for another one cannot be passed off as a channel's.
@@ -41,10 +41,8 @@ impl ChannelTls {
             transport: TlsTransport::new(identity),
             device,
         };
-        channels.transport.client_config(None, PEER_VERSIONS)?;
-        channels
-            .transport
-            .server_config(ClientAuth::Required, PEER_VERSIONS)?;
+        channels.transport.client_config(None)?;
+        channels.transport.server_config(ClientAuth::Required)?;
         Ok(channels)
     }
 
@@ -72,7 +70,7 @@ impl ChannelSecurity for ChannelTls {
     }
 
     fn start(&self, peer: DeviceId) -> Result<Box<dyn ChannelSession>, CoreError> {
-        let mut config = self.transport.client_config(Some(peer), PEER_VERSIONS)?;
+        let mut config = self.transport.client_config(Some(peer))?;
         config.alpn_protocols = vec![ALPN.to_vec()];
         let name = ServerName::try_from(SERVER_NAME).map_err(refused)?;
         let connection = ClientConnection::new(Arc::new(config), name).map_err(refused)?;
@@ -80,9 +78,7 @@ impl ChannelSecurity for ChannelTls {
     }
 
     fn answer(&self, peer: DeviceId) -> Result<Box<dyn ChannelSession>, CoreError> {
-        let mut config = self
-            .transport
-            .server_config(ClientAuth::Exactly(peer), PEER_VERSIONS)?;
+        let mut config = self.transport.server_config(ClientAuth::Exactly(peer))?;
         config.alpn_protocols = vec![ALPN.to_vec()];
         let connection = ServerConnection::new(Arc::new(config)).map_err(refused)?;
         Ok(Box::new(TlsSession::new(connection.into())))
@@ -234,7 +230,7 @@ mod tests {
         for alpn in [vec![], vec![b"wire-mesh/1".to_vec()]] {
             let mut config = a
                 .transport
-                .client_config(Some(b.local_device()), PEER_VERSIONS)
+                .client_config(Some(b.local_device()))
                 .expect("config");
             config.alpn_protocols = alpn;
             let name = ServerName::try_from(SERVER_NAME).expect("name");

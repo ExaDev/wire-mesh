@@ -24,7 +24,7 @@ use crate::adapters::framing::FramedConnection;
 use crate::adapters::listener::ListenerStatus;
 use crate::adapters::tcp_transport::parse_host_port;
 use crate::adapters::tls_transport::{
-    derive_peer_device_id, ClientAuth, TlsIdentity, TlsTransport, PEER_VERSIONS,
+    derive_peer_device_id, ClientAuth, TlsIdentity, TlsTransport,
 };
 
 const ALPN: &[u8] = b"wire-mesh/1";
@@ -68,7 +68,7 @@ pub(super) fn dialling(
     alpn: &[u8],
     transport: TransportConfig,
 ) -> Result<quinn::ClientConfig, CoreError> {
-    let mut config = tls.client_config(expected, PEER_VERSIONS)?;
+    let mut config = tls.client_config(expected)?;
     config.alpn_protocols = vec![alpn.to_vec()];
     let config =
         QuicClientConfig::try_from(config).map_err(|e| CoreError::Crypto(e.to_string()))?;
@@ -84,7 +84,7 @@ pub(super) fn accepting(
     alpn: &[u8],
     transport: TransportConfig,
 ) -> Result<quinn::ServerConfig, CoreError> {
-    let mut config = tls.server_config(clients, PEER_VERSIONS)?;
+    let mut config = tls.server_config(clients)?;
     config.alpn_protocols = vec![alpn.to_vec()];
     let config =
         QuicServerConfig::try_from(config).map_err(|e| CoreError::Crypto(e.to_string()))?;
