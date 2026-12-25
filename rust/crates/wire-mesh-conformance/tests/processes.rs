@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
+use std::net::{TcpListener, UdpSocket};
 use std::process::{Child, Command, Stdio};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_cross-host");
@@ -26,7 +26,7 @@ const ROLES: u16 = 3;
 /// Ports below the ranges Linux and macOS take the ports of outgoing connections from, so nothing else this test does can land on one.
 const CANDIDATES: std::ops::Range<u16> = 20_000..32_000;
 
-/// One address for each role, whose ports are free and do not run into each other's.
+/// One address for each role, whose ports are free over TCP, and over UDP for the STUN responder of the hub, and do not run into each other's.
 fn free_addresses() -> [String; ROLES as usize] {
     let block = PORTS_PER_ROLE * ROLES;
     let blocks = (CANDIDATES.end - CANDIDATES.start) / block;
@@ -36,7 +36,10 @@ fn free_addresses() -> [String; ROLES as usize] {
         .map(|step| (first + u32::from(step)) % u32::from(blocks))
         .map(|index| CANDIDATES.start + index as u16 * block)
         .find(|base| {
-            (*base..base + block).all(|port| TcpListener::bind(("127.0.0.1", port)).is_ok())
+            (*base..base + block).all(|port| {
+                TcpListener::bind(("127.0.0.1", port)).is_ok()
+                    && UdpSocket::bind(("127.0.0.1", port)).is_ok()
+            })
         })
         .expect("a run of free ports");
     std::array::from_fn(|role| format!("127.0.0.1:{}", base + role as u16 * PORTS_PER_ROLE))
