@@ -1164,26 +1164,25 @@ mod tests {
             (TlsTransport::classical(), true),
         ] {
             let device = server.device_id().expect("device");
-            for (dial, trusts_the_certificate) in [
+            let mut outcomes = Vec::new();
+            for dial in [
                 // It sees the certificate, and refuses it, only once the two agree on a key exchange.
-                (WsTransport::new(), false),
-                (WsTransport::new().danger_accept_invalid_certs(true), true),
-                (
-                    WsTransport::new().with_expected_server_peer(Some(device)),
-                    true,
-                ),
+                WsTransport::new(),
+                WsTransport::new().danger_accept_invalid_certs(true),
+                WsTransport::new().with_expected_server_peer(Some(device)),
             ] {
                 let config = server.server_config(ClientAuth::Optional).expect("server");
                 let (address, serving) = serve_once(config).await;
                 let connected = dial.connect(&address).await.is_ok();
                 let handshake = serving.await.expect("server");
-                assert_eq!(
-                    agreed_on_no_key_exchange(&handshake),
-                    classical,
-                    "{handshake:?}"
-                );
-                assert_eq!(connected, trusts_the_certificate && !classical);
+                outcomes.push((agreed_on_no_key_exchange(&handshake), connected));
             }
+            let expected = if classical {
+                [(true, false); 3]
+            } else {
+                [(false, false), (false, true), (false, true)]
+            };
+            assert_eq!(outcomes, expected, "to a classical server: {classical}");
         }
     }
 
