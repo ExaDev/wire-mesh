@@ -2,7 +2,7 @@
 //!
 //! One socket does everything for one attempt, because a NAT's mapping belongs to the socket that made it: it asks STUN servers what address it is seen at, probes the addresses the peer named until a probe has gone each way, and then carries QUIC, which makes the path reliable and ordered and keeps the mapping alive.
 //!
-//! A probe carries a tag only the holders of both nonces can make, and the first thing each end sends over QUIC is another, bound to that connection's TLS secrets. The nonces travelled sealed, so neither a stranger that finds the socket nor someone on the way can take the peer's place. The QUIC certificates are made for the attempt and prove nothing.
+//! A probe carries a tag only the holders of both nonces can make, and the first thing each end sends over QUIC is another, bound to that connection's TLS secrets. The nonces travelled sealed, so a stranger that finds the socket is not taken for the peer. The QUIC certificates are those of the two devices, and each end takes no other than the peer's.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -23,7 +23,7 @@ use crate::adapters::quic_transport::{
     accepting, dialling, framed, one_stream, transport_error, SERVER_NAME,
 };
 use crate::adapters::stun::{binding_request, mapped_address, TransactionId};
-use crate::adapters::tls_transport::{TlsIdentity, TlsTransport};
+use crate::adapters::tls_transport::{ClientAuth, TlsIdentity, TlsTransport};
 use crate::domain::direct_paths::MAX_CANDIDATES;
 use wire_mesh_kernel::ports::{Connection, CoreError, PathAttempt, PathFinder, PunchTerms};
 
@@ -158,16 +158,20 @@ impl Default for HolePunchConfig {
 }
 
 /// Opens direct paths by UDP hole punching.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct HolePuncher {
     config: HolePunchConfig,
+    tls: TlsTransport,
 }
 
 impl HolePuncher {
-    /// A path finder working as `config` says.
+    /// A path finder for the device `identity` proves, which must be the one the session's relay client speaks for, working as `config` says.
     #[must_use]
-    pub fn new(config: HolePunchConfig) -> Self {
-        HolePuncher { config }
+    pub fn new(config: HolePunchConfig, identity: TlsIdentity) -> Self {
+        HolePuncher {
+            config,
+            tls: TlsTransport::new(identity).over_quic(),
+        }
     }
 }
 
@@ -343,6 +347,7 @@ impl PathFinder for HolePuncher {
             ipv6: local.is_ipv6(),
             socket: Some(socket),
             candidates,
+            tls: self.tls.clone(),
         }))
     }
 }
@@ -353,6 +358,7 @@ struct Punch {
     ipv6: bool,
     on_loopback: bool,
     candidates: Vec<WireCandidate>,
+    tls: TlsTransport,
 }
 
 /// The addresses of the peer that work.
@@ -435,7 +441,7 @@ impl Punch {
         }
     }
 
-    /// Runs QUIC on the punched socket and has each end prove that it knows both nonces.
+    /// Runs QUIC on the punched socket and has each end prove that it is the device it says and knows both nonces.
     async fn connect(
         &mut self,
         reached: Reached,
@@ -447,7 +453,6 @@ impl Punch {
             .ok_or_else(used_up)?
             .into_std()
             .map_err(|e| transport_error("the UDP socket could not be handed over", e))?;
-        let tls = TlsTransport::new(TlsIdentity::generate_p256()).over_quic();
         let mut transport = one_stream()?;
         transport.initial_rtt(INITIAL_RTT);
         let endpoint = |server| {
@@ -461,7 +466,7 @@ impl Punch {
         };
         match reached {
             Reached::Connect(address) => {
-                let config = dialling(&tls, None, ALPN, transport)?;
+                let config = dialling(&self.tls, Some(tagger.peer), ALPN, transport)?;
                 let connection = endpoint(None)?
                     .connect_with(config, address, SERVER_NAME)
                     .map_err(|e| transport_error("QUIC could not connect", e))?
@@ -474,7 +479,8 @@ impl Punch {
                 prove(connection, send, receive, tagger).await
             }
             Reached::Accept(heard) => {
-                let config = accepting(&tls, false, ALPN, transport)?;
+                let config =
+                    accepting(&self.tls, ClientAuth::Exactly(tagger.peer), ALPN, transport)?;
                 let endpoint = endpoint(Some(config))?;
                 loop {
                     let incoming = endpoint
@@ -540,7 +546,13 @@ async fn prove(
             "the far end of the path is not the peer".to_owned(),
         ));
     }
-    Ok(Box::new(framed(connection, send, receive, None, "direct")))
+    Ok(Box::new(framed(
+        connection,
+        send,
+        receive,
+        tagger.peer,
+        "direct",
+    )))
 }
 
 #[cfg(test)]
@@ -553,24 +565,34 @@ mod tests {
 
     use crate::adapters::StunResponder;
     use wire_mesh_kernel::ports::ListenGuard;
-    use wire_mesh_kernel::wire::secure_channel::SecureDataFrame;
+    use wire_mesh_kernel::wire::secure_channel::{ChannelId, PathDataFrame};
 
-    const LOW: DeviceId = DeviceId([1; 32]);
-    const HIGH: DeviceId = DeviceId([2; 32]);
-
-    fn on_loopback(stun_servers: Vec<String>) -> HolePuncher {
-        HolePuncher::new(HolePunchConfig {
-            bind: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
-            stun_servers,
-        })
+    /// Two devices, the one that connects first.
+    fn pair() -> [TlsIdentity; 2] {
+        let mut pair = [TlsIdentity::generate_p256(), TlsIdentity::generate_p256()];
+        pair.sort_by_key(|identity| id(identity).0);
+        pair
     }
 
-    fn terms(local: DeviceId, peer_candidates: Vec<WireCandidate>) -> PunchTerms {
-        let (peer, local_nonce, peer_nonce) = if local == LOW {
-            (HIGH, 10, 20)
-        } else {
-            (LOW, 20, 10)
+    fn id(identity: &TlsIdentity) -> DeviceId {
+        identity.device_id().expect("a device")
+    }
+
+    fn on_loopback(identity: &TlsIdentity, stun_servers: Vec<String>) -> HolePuncher {
+        let config = HolePunchConfig {
+            bind: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
+            stun_servers,
         };
+        HolePuncher::new(config, identity.clone())
+    }
+
+    fn terms(
+        local: &TlsIdentity,
+        peer: &TlsIdentity,
+        peer_candidates: Vec<WireCandidate>,
+    ) -> PunchTerms {
+        let (local, peer) = (id(local), id(peer));
+        let (local_nonce, peer_nonce) = if local.0 < peer.0 { (10, 20) } else { (20, 10) };
         PunchTerms {
             local,
             peer,
@@ -581,9 +603,10 @@ mod tests {
     }
 
     fn data(counter: u64, length: usize) -> Frame {
-        Frame::SecureData(SecureDataFrame {
+        Frame::PathData(PathDataFrame {
+            channel: ChannelId([1; 16]),
             counter,
-            ciphertext: vec![counter as u8; length],
+            frame: vec![counter as u8; length],
         })
     }
 
@@ -596,21 +619,21 @@ mod tests {
         .expect("nothing arrived in time")
     }
 
-    async fn attempts() -> [Box<dyn PathAttempt>; 2] {
-        let finder = on_loopback(Vec::new());
-        [
-            finder.begin().await.expect("a socket"),
-            finder.begin().await.expect("a socket"),
-        ]
+    async fn attempt(identity: &TlsIdentity) -> Box<dyn PathAttempt> {
+        on_loopback(identity, Vec::new())
+            .begin()
+            .await
+            .expect("a socket")
     }
 
     #[tokio::test]
     async fn two_attempts_that_share_their_nonces_open_a_path_that_carries_frames_both_ways() {
-        let [mut low, mut high] = attempts().await;
+        let [one, two] = pair();
+        let (mut low, mut high) = (attempt(&one).await, attempt(&two).await);
         let (to_low, to_high) = (low.candidates(), high.candidates());
         let (low, high) = tokio::join!(
-            low.open(terms(LOW, to_high)),
-            high.open(terms(HIGH, to_low))
+            low.open(terms(&one, &two, to_high)),
+            high.open(terms(&two, &one, to_low))
         );
         let (mut low, mut high) = (low.expect("low"), high.expect("high"));
         let (mut at_low, mut at_high) =
@@ -629,39 +652,62 @@ mod tests {
 
     #[tokio::test]
     async fn an_end_that_does_not_know_the_nonces_opens_nothing() {
-        let [mut low, mut high] = attempts().await;
+        let [one, two] = pair();
+        let (mut low, mut high) = (attempt(&one).await, attempt(&two).await);
         let (to_low, to_high) = (low.candidates(), high.candidates());
         let stranger = PunchTerms {
             local_nonce: 21,
-            ..terms(HIGH, to_low)
+            ..terms(&two, &one, to_low)
         };
-        let (low, high) = tokio::join!(low.open(terms(LOW, to_high)), high.open(stranger));
+        let (low, high) = tokio::join!(low.open(terms(&one, &two, to_high)), high.open(stranger));
         assert!(low.is_err() && high.is_err());
     }
 
     #[tokio::test]
+    async fn an_end_that_knows_the_nonces_and_is_another_device_opens_nothing() {
+        for impostor_connects in [true, false] {
+            let [one, two] = pair();
+            let impostor = TlsIdentity::generate_p256();
+            let (mut low, mut high) = if impostor_connects {
+                (attempt(&impostor).await, attempt(&two).await)
+            } else {
+                (attempt(&one).await, attempt(&impostor).await)
+            };
+            let (to_low, to_high) = (low.candidates(), high.candidates());
+            let (low, high) = tokio::join!(
+                low.open(terms(&one, &two, to_high)),
+                high.open(terms(&two, &one, to_low))
+            );
+            let honest = if impostor_connects { high } else { low };
+            assert!(honest.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn an_attempt_can_be_tried_again_with_the_terms_of_a_peer_that_started_over() {
-        let [mut low, mut high] = attempts().await;
+        let [one, two] = pair();
+        let (mut low, mut high) = (attempt(&one).await, attempt(&two).await);
         let (to_low, to_high) = (low.candidates(), high.candidates());
         let old = PunchTerms {
             peer_nonce: 19,
-            ..terms(LOW, to_high.clone())
+            ..terms(&one, &two, to_high.clone())
         };
         assert!(timeout(Duration::from_millis(200), low.open(old))
             .await
             .is_err());
         let (low, high) = tokio::join!(
-            low.open(terms(LOW, to_high)),
-            high.open(terms(HIGH, to_low))
+            low.open(terms(&one, &two, to_high)),
+            high.open(terms(&two, &one, to_low))
         );
         assert!(low.is_ok() && high.is_ok());
     }
 
     #[test]
     fn a_probe_is_read_only_by_its_recipient_and_only_whole() {
+        let [one, two] = pair();
         let (low, high) = (
-            Tagger::new(&terms(LOW, Vec::new())),
-            Tagger::new(&terms(HIGH, Vec::new())),
+            Tagger::new(&terms(&one, &two, Vec::new())),
+            Tagger::new(&terms(&two, &one, Vec::new())),
         );
         let id = [9; PROBE_ID_LEN];
         for purpose in [Purpose::Ping, Purpose::Pong] {
@@ -687,7 +733,8 @@ mod tests {
         let server = StunResponder::bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0))
             .await
             .expect("a responder");
-        let attempt = on_loopback(vec![server.address()])
+        let [one, _] = pair();
+        let attempt = on_loopback(&one, vec![server.address()])
             .begin()
             .await
             .expect("a socket");
@@ -703,7 +750,11 @@ mod tests {
     async fn a_silent_stun_server_costs_its_window_and_nothing_more() {
         let silent = bound(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).expect("a socket");
         let address = silent.local_addr().expect("address").to_string();
-        let attempt = on_loopback(vec![address]).begin().await.expect("a socket");
+        let [one, _] = pair();
+        let attempt = on_loopback(&one, vec![address])
+            .begin()
+            .await
+            .expect("a socket");
         assert_eq!(attempt.candidates().len(), 1);
     }
 

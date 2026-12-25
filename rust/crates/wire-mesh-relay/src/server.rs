@@ -28,14 +28,13 @@ use wire_mesh_kernel::wire::tokens::CoseSign1;
 use wire_mesh_kernel::wire::transport::{GossipFrame, PeerAdvert, PingFrame};
 use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
 use wire_mesh_kernel::wire::Frame;
-use wire_mesh_tokio::adapters::{StunResponder, TlsTransport};
+use wire_mesh_tokio::adapters::{StunResponder, TlsIdentity, TlsTransport};
 
 use crate::admission::{
     is_relay_use, relay_refused_command, relay_scope, signers, verify_relay_admission, Admission,
     AdmissionRefusal, RefusedToken,
 };
 use crate::link::Link;
-use crate::tls_identity;
 
 /// The settings by which a peer switches its relay on. It is off unless they say otherwise.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -456,7 +455,7 @@ impl Relay {
         let revocations = Revocations::read(&storage, &identity)
             .await
             .map_err(CoreError::Storage)?;
-        let transport = TlsTransport::new(tls_identity(&identity)?).require_client_cert(true);
+        let transport = TlsTransport::new(TlsIdentity::of(&identity)?).require_client_cert(true);
         let shared = Arc::new(Shared {
             hub: RelayHub::new(RelayHubOptions::new(
                 Arc::clone(&identity) as Arc<dyn Identity>,

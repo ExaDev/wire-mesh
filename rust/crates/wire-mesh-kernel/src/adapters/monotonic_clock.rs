@@ -1,4 +1,4 @@
-//! A clock that never steps backwards: milliseconds from an arbitrary origin (the moment it was made), as `Instant` gives them. Suited to rules measured in elapsed time and not in calendar time, such as the windows of `domain::relay_channels::RelayChannels`.
+//! A clock that never steps backwards: milliseconds from an arbitrary origin (the moment it was made), as `Instant` gives them. Suited to rules measured in elapsed time and not in calendar time, such as the windows of `wire_mesh_tokio::domain::relay_channels`.
 
 use std::time::Instant;
 

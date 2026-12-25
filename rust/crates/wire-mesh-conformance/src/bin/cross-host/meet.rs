@@ -12,7 +12,9 @@ use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::management::{ManageOutcome, ManageParams};
 use wire_mesh_kernel::wire::value::CborValue;
 use wire_mesh_kernel::wire::{decode_frame, Frame};
-use wire_mesh_tokio::adapters::{HolePunchConfig, HolePuncher, TcpTransport, WsTransport};
+use wire_mesh_tokio::adapters::{
+    HolePunchConfig, HolePuncher, TcpTransport, TlsIdentity, WsTransport,
+};
 use wire_mesh_tokio::domain::direct_paths::{DirectOptions, PeerPolicy};
 use wire_mesh_tokio::domain::session::{
     HandlerRegistry, IncomingManageRequest, ManageRequestHandler, SessionEvent,
@@ -62,11 +64,14 @@ async fn join(hub: &str, stun: &str, may_connect: PeerPolicy) -> Outcome<(HubSes
         inner: connection,
         seen: Arc::clone(&seen),
     });
-    let options = relayed(&identity, hub).direct_paths(DirectOptions {
-        finder: Arc::new(HolePuncher::new(HolePunchConfig {
-            stun_servers: vec![stun.to_owned()],
-            ..HolePunchConfig::default()
-        })),
+    let options = relayed(&identity, hub)?.direct_paths(DirectOptions {
+        finder: Arc::new(HolePuncher::new(
+            HolePunchConfig {
+                stun_servers: vec![stun.to_owned()],
+                ..HolePunchConfig::default()
+            },
+            TlsIdentity::of(&identity)?,
+        )),
         may_connect,
         clock: Arc::new(SystemClock),
     });

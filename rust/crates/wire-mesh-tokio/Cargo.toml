@@ -55,7 +55,6 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
-wire-mesh-kernel = { path = "../wire-mesh-kernel", features = ["conformance"] }
 # "test-util" lets a test move the clock past a timeout instead of waiting for it.
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { version = "0.1", default-features = false }

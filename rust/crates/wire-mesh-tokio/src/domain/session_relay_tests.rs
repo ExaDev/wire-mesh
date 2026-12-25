@@ -18,11 +18,13 @@ use wire_mesh_kernel::wire::value::CanonicalMap;
 use wire_mesh_kernel::wire::{decode_frame, encode_frame, Frame};
 
 use super::*;
+use crate::adapters::ChannelTls;
+use crate::domain::relay_channels::ChannelSecurity;
+use crate::domain::relay_client::{HubLink, RelayClient, RelayOptions};
 use crate::domain::stream::{StreamEvent, StreamExit};
 use wire_mesh_kernel::adapters::NodeIdentity;
-use wire_mesh_kernel::domain::relay_channels::{RelayChannels, RelayOptions};
-use wire_mesh_kernel::domain::relay_client::{HubLink, RelayClient};
-use wire_mesh_kernel::ports::{Clock, Identity};
+use wire_mesh_kernel::ports::Clock;
+use wire_mesh_kernel::wire::secure_channel::{ChannelRefusalFrame, CHANNEL_VERSION};
 
 /// What the hub does with the frames its nodes send.
 pub(super) struct Hub {
@@ -115,6 +117,11 @@ impl Hub {
         if let Some(node) = self.nodes.lock().expect("lock").get(&to) {
             let _ = node.send(frame);
         }
+    }
+
+    /// Loses what was kept back, and holds nothing more.
+    fn lose(&self) {
+        self.held.lock().expect("lock").take();
     }
 
     /// The `relay-connect` frames a device sent.
@@ -210,19 +217,22 @@ pub(super) async fn node_answering(
     answering: impl FnOnce(HandlerRegistry) -> HandlerRegistry,
     adjust: impl FnOnce(SessionOptions) -> SessionOptions,
 ) -> Node {
-    let identity = NodeIdentity::generate_ed25519();
-    node_as(hub, identity, answered, answering, adjust).await
+    node_as(hub, security(), answered, answering, adjust).await
+}
+
+/// A new device.
+fn security() -> ChannelTls {
+    ChannelTls::of(&NodeIdentity::generate_ed25519()).expect("tls")
 }
 
 async fn node_as(
     hub: &Arc<Hub>,
-    identity: NodeIdentity,
+    security: ChannelTls,
     answered: &Arc<Mutex<usize>>,
     answering: impl FnOnce(HandlerRegistry) -> HandlerRegistry,
     adjust: impl FnOnce(SessionOptions) -> SessionOptions,
 ) -> Node {
-    let identity = Arc::new(identity);
-    let id = *identity.device_id();
+    let id = security.local_device();
     let (to_node, inbound) = mpsc::unbounded_channel();
     hub.nodes.lock().expect("lock").insert(id, to_node);
     let connection = Box::new(HubConnection {
@@ -239,13 +249,12 @@ async fn node_as(
         .register("relay:stream", Arc::new(EchoStream))
         .register("relay:hang", Arc::new(Hanging));
     let options = SessionOptions::new().relayed(move |link: Arc<dyn HubLink>| {
-        let channels = Arc::new(RelayChannels::new(
-            identity,
-            RelayClient::hello_sender(Arc::clone(&link)),
+        RelayClient::new(
+            link,
+            Arc::new(security),
             Arc::new(Zero),
             RelayOptions::default(),
-        ));
-        Arc::new(RelayClient::new(link, channels))
+        )
     });
     let (session, events) = Session::accept_with(
         connection,
@@ -306,7 +315,7 @@ fn is_ok(outcome: &ManageOutcome) -> bool {
 }
 
 #[tokio::test]
-async fn a_request_through_the_hub_is_answered_by_the_target_and_the_hub_sees_only_hellos_and_ciphertext(
+async fn a_request_through_the_hub_is_answered_by_the_target_and_the_hub_sees_only_messages_of_the_channel(
 ) {
     let hub = Hub::new();
     let (answered_a, answered_b) = (Arc::default(), Arc::new(Mutex::new(0)));
@@ -320,12 +329,12 @@ async fn a_request_through_the_hub_is_answered_by_the_target_and_the_hub_sees_on
     assert!(is_ok(&outcome));
     assert_eq!(*answered_b.lock().expect("lock"), 1);
     assert_eq!(hub.connects_from(&a.id), 1);
-    // Every relay-data the hub saw is a hello or sealed data, never a frame in the clear.
+    // Every relay-data the hub saw is a message of the channel, never a frame in the clear.
     for (_, frame) in hub.seen.lock().expect("lock").iter() {
         if let Frame::RelayData(data) = frame {
             assert!(matches!(
                 decode_frame(&data.payload),
-                Ok(Frame::SecureHello(_) | Frame::SecureData(_))
+                Ok(Frame::ChannelInvite(_) | Frame::ChannelTls(_))
             ));
         }
     }
@@ -356,8 +365,8 @@ struct Raw {
 }
 
 async fn raw(hub: &Arc<Hub>) -> Raw {
-    let identity = Arc::new(NodeIdentity::generate_ed25519());
-    let id = *identity.device_id();
+    let security = security();
+    let id = security.local_device();
     let (to_node, mut inbound) = mpsc::unbounded_channel();
     hub.nodes.lock().expect("lock").insert(id, to_node);
     let link: Arc<dyn HubLink> = Arc::new(ConnectionLink(Arc::new(AsyncMutex::new(Box::new(
@@ -367,17 +376,16 @@ async fn raw(hub: &Arc<Hub>) -> Raw {
             inbound: None,
         },
     )))));
-    let channels = Arc::new(RelayChannels::new(
-        identity,
-        RelayClient::hello_sender(Arc::clone(&link)),
+    let client = RelayClient::new(
+        link,
+        Arc::new(security),
         Arc::new(Zero),
         RelayOptions::default(),
-    ));
-    let client = Arc::new(RelayClient::new(link, channels));
+    );
     let pump = Arc::clone(&client);
     tokio::spawn(async move {
         while let Some(frame) = inbound.recv().await {
-            pump.on_frame(&frame).await;
+            pump.on_frame(&frame);
         }
     });
     Raw { id, client }
@@ -556,14 +564,25 @@ fn from_hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
+/// Asks `b` to echo, and says whether it did.
+async fn echoes(a: &Node, b: DeviceId) -> bool {
+    let wait = Some(Duration::from_secs(5));
+    let outcome = a
+        .session
+        .send_manage_request_via(b, echo(), scope(), None, wait);
+    matches!(within(outcome).await, Ok(ManageOutcome::Ok(_)))
+}
+
 #[tokio::test]
-async fn a_device_that_offers_only_a_classical_key_agreement_is_not_answered() {
+async fn a_device_whose_channel_is_of_the_retired_version_is_refused_and_told_which_one_is_spoken()
+{
     let hub = Hub::new();
     let old = NodeIdentity::from_ed25519_secret(&[0xa1; 32]).expect("a secret");
     let old = *old.device_id();
+    let own = NodeIdentity::from_ed25519_secret(&[0xb2; 32]).expect("a secret");
     let b = node_as(
         &hub,
-        NodeIdentity::from_ed25519_secret(&[0xb2; 32]).expect("a secret"),
+        ChannelTls::of(&own).expect("tls"),
         &Arc::default(),
         |registry| registry,
         |options| options,
@@ -576,25 +595,110 @@ async fn a_device_that_offers_only_a_classical_key_agreement_is_not_answered() {
             source_device: None,
         }),
     );
-    hub.handle(
-        old,
-        Frame::RelayData(RelayDataFrame {
-            payload: from_hex(CLASSICAL_HELLO),
-            to_device: Some(b.id),
-            from_device: None,
-        }),
-    );
-    settle().await;
-    for (from, frame) in hub.seen.lock().expect("lock").iter() {
-        let Frame::RelayData(data) = frame else {
-            continue;
-        };
-        assert!(
-            *from != b.id || !data.payload.windows(7).any(|window| window == b"secure-"),
-            "the hello was answered with {:?}",
-            decode_frame(&data.payload)
+    let asking = b
+        .session
+        .send_manage_request_via(old, echo(), scope(), None, None);
+    let answering = async {
+        settle().await;
+        hub.seen.lock().expect("lock").clear();
+        hub.handle(
+            old,
+            Frame::RelayData(RelayDataFrame {
+                payload: from_hex(CLASSICAL_HELLO),
+                to_device: Some(b.id),
+                from_device: None,
+            }),
         );
+        settle().await;
+    };
+    let (asked, ()) = within(async { tokio::join!(asking, answering) }).await;
+    let error = asked.expect_err("there is no channel with it").to_string();
+    assert!(error.contains("version 1"), "{error}");
+    let seen = hub.seen.lock().expect("lock");
+    let answers: Vec<Frame> = seen
+        .iter()
+        .filter_map(|(from, frame)| match frame {
+            Frame::RelayData(data) if *from == b.id => decode_frame(&data.payload).ok(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        answers,
+        [Frame::ChannelRefusal(ChannelRefusalFrame {
+            version: CHANNEL_VERSION
+        })]
+    );
+}
+
+#[tokio::test]
+async fn a_device_that_offers_only_a_classical_key_agreement_is_refused_whichever_side_starts() {
+    for classical in [true, false] {
+        for old_one_starts in [true, false] {
+            let hub = Hub::new();
+            let (old, new) = loop {
+                let old = if classical {
+                    ChannelTls::classical()
+                } else {
+                    ChannelTls::of(&NodeIdentity::generate_es256()).expect("tls")
+                };
+                let new = security();
+                if (old.local_device().0 < new.local_device().0) == old_one_starts {
+                    break (old, new);
+                }
+            };
+            let answered = Arc::new(Mutex::new(0));
+            let mut nodes = Vec::new();
+            for security in [old, new] {
+                nodes.push(
+                    node_as(
+                        &hub,
+                        security,
+                        &answered,
+                        |registry| registry,
+                        |options| options,
+                    )
+                    .await,
+                );
+            }
+            assert_eq!(echoes(&nodes[0], nodes[1].id).await, !classical);
+            assert_eq!(echoes(&nodes[1], nodes[0].id).await, !classical);
+            assert_eq!(
+                *answered.lock().expect("lock"),
+                if classical { 0 } else { 2 }
+            );
+        }
     }
+}
+
+#[tokio::test]
+async fn a_frame_the_hub_lost_ends_the_channel_at_once_and_the_next_request_makes_another() {
+    let hub = Hub::new();
+    let mut a = node(&hub, &Arc::default()).await;
+    let mut b = node(&hub, &Arc::default()).await;
+    assert!(echoes(&a, b.id).await);
+    let stream = open_echo(&a, b.id).await;
+    hub.hold();
+    let have = DataFrame::Have(wire_mesh_kernel::wire::data::DataHaveFrame {
+        peer: DeviceId([7; 32]),
+        head_seq: 1,
+    });
+    within(a.session.send_data_frame_via(b.id, have))
+        .await
+        .expect("sent");
+    hub.lose();
+    // Fails when the other side reports the loss, with no timeout of its own.
+    let after = a
+        .session
+        .send_manage_request_via(b.id, echo(), scope(), None, None);
+    assert!(within(after).await.is_err());
+    assert!(within(stream.recv()).await.is_err());
+    let (a_id, b_id) = (a.id, b.id);
+    for (node, peer) in [(&mut a, b_id), (&mut b, a_id)] {
+        let lost = SessionEvent::ChannelLost { peer };
+        within(async { while node.events.recv().await.expect("events") != lost {} }).await;
+    }
+    assert!(echoes(&a, b.id).await);
+    assert!(echoes(&b, a.id).await);
 }
 
 #[tokio::test]
