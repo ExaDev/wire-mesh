@@ -676,6 +676,7 @@ impl ClusterRpcNode {
                     let handler_node = tcp_node.clone();
                     let acceptor = acceptor.clone();
                     tokio::spawn(async move {
+                        let _ = stream.set_nodelay(true);
                         let Ok(stream) = acceptor.accept(stream).await else {
                             return;
                         };
