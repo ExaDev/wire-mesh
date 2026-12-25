@@ -343,11 +343,18 @@ impl TlsTransport {
         address: SocketAddr,
         expected: DeviceId,
     ) -> Result<AuthenticatedStream, CoreError> {
-        let socket = TcpStream::connect(address)
+        self.handshake_over(dial(address).await?, Some(expected))
             .await
-            .map_err(|e| CoreError::Transport(format!("connect to {address} failed: {e}")))?;
-        let _ = socket.set_nodelay(true);
-        self.connect_over(socket, expected).await
+    }
+
+    /// Opens a connection to whichever peer answers at `address`, for a caller that knows whom it expects by something other than a [`DeviceId`], such as the hash of a certificate. As with [`Self::connect_authenticated`], both sides prove the key of the certificate they present, and the connection is TLS 1.3 with the same key exchange and no other.
+    ///
+    /// Anybody can answer with a certificate of their own, so the caller must check [`AuthenticatedStream::peer_certificate`] before it sends anything on the stream or trusts anything from it.
+    pub async fn connect_unpinned(
+        &self,
+        address: SocketAddr,
+    ) -> Result<AuthenticatedStream, CoreError> {
+        self.handshake_over(dial(address).await?, None).await
     }
 
     /// [`Self::connect_authenticated`] over any `stream` of bytes to `expected`, such as one that a relay carries.
@@ -356,7 +363,15 @@ impl TlsTransport {
         stream: impl ByteStream + 'static,
         expected: DeviceId,
     ) -> Result<AuthenticatedStream, CoreError> {
-        let config = self.client_config(Some(expected), PEER_VERSIONS)?;
+        self.handshake_over(stream, Some(expected)).await
+    }
+
+    async fn handshake_over(
+        &self,
+        stream: impl ByteStream + 'static,
+        expected: Option<DeviceId>,
+    ) -> Result<AuthenticatedStream, CoreError> {
+        let config = self.client_config(expected, PEER_VERSIONS)?;
         let name = ServerName::try_from("wire-mesh.invalid")
             .map_err(|e| CoreError::Transport(format!("invalid TLS server name: {e}")))?;
         let stream = TlsConnector::from(Arc::new(config))
@@ -374,6 +389,14 @@ impl TlsTransport {
             handshake_timeout: self.accept_handshake_timeout,
         })
     }
+}
+
+async fn dial(address: SocketAddr) -> Result<TcpStream, CoreError> {
+    let socket = TcpStream::connect(address)
+        .await
+        .map_err(|e| CoreError::Transport(format!("connect to {address} failed: {e}")))?;
+    let _ = socket.set_nodelay(true);
+    Ok(socket)
 }
 
 /// The versions a peer connection uses. The post-quantum key exchange exists only in TLS 1.3, and a key exported from TLS 1.2 is bound to its connection only with an extension the peer may leave out.
@@ -413,30 +436,43 @@ impl<S: AsyncRead + AsyncWrite + std::fmt::Debug + Send + Unpin> ByteStream for 
 pub struct AuthenticatedStream {
     stream: TlsStream<Box<dyn ByteStream>>,
     peer: DeviceId,
+    certificate: CertificateDer<'static>,
     aead: PeerAead,
 }
 
 impl AuthenticatedStream {
     fn new(stream: TlsStream<Box<dyn ByteStream>>) -> Result<Self, CoreError> {
-        let peer = stream
+        let certificate = stream
             .get_ref()
             .1
             .peer_certificates()
             .and_then(|certs| certs.first())
-            .map(|cert| derive_peer_device_id(cert.as_ref()))
-            .ok_or_else(|| CoreError::Crypto("the peer presented no certificate".to_owned()))??;
+            .cloned()
+            .ok_or_else(|| CoreError::Crypto("the peer presented no certificate".to_owned()))?;
+        let peer = derive_peer_device_id(certificate.as_ref())?;
         let negotiated = stream.get_ref().1.negotiated_cipher_suite();
         let aead = PeerAead::ALL
             .into_iter()
             .find(|aead| negotiated == Some(aead.suite()))
             .ok_or_else(|| CoreError::Crypto("no known cipher was negotiated".to_owned()))?;
-        Ok(Self { stream, peer, aead })
+        Ok(Self {
+            stream,
+            peer,
+            certificate,
+            aead,
+        })
     }
 
     /// The device-id the peer proved in the handshake.
     #[must_use]
     pub fn peer_device_id(&self) -> DeviceId {
         self.peer
+    }
+
+    /// The certificate whose key the peer proved it holds in the handshake, as DER. Nothing in it was checked but that key: anyone can make one that carries any name or date.
+    #[must_use]
+    pub fn peer_certificate(&self) -> &[u8] {
+        self.certificate.as_ref()
     }
 
     /// The authenticated encryption the handshake settled on.
