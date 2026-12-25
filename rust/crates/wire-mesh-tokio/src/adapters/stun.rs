@@ -3,7 +3,6 @@
 //! Only the Binding method is spoken, without authentication: the answer is a hint about where to try, and an address that is wrong opens no path.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
 
 use tokio::net::UdpSocket;
 use tokio::task::AbortHandle;
@@ -23,9 +22,6 @@ const IPV6: u8 = 2;
 
 /// The largest datagram read: above any STUN message of either kind this module speaks.
 const MAX_DATAGRAM: usize = 1500;
-
-/// How many port numbers [`StunResponder::beside`] tries when it may choose. Windows reserves blocks of ports for each protocol by itself, so a number free over one is often not free over the other.
-const PORT_CHOICES: usize = 64;
 
 pub(crate) type TransactionId = [u8; TRANSACTION_ID_LEN];
 
@@ -164,7 +160,9 @@ impl StunResponder {
         })
     }
 
-    /// Listens on `address` over `transport`, which must be a TCP one, and answers STUN on the UDP port of the same number. With port 0 that is a number free for both.
+    /// Listens on `address` over `transport`, which must be a TCP one, and answers STUN on the UDP port of the same number.
+    ///
+    /// With port 0 the system chooses a number for each of the two, which need not be the same. It chooses for one protocol without regard to the other, so no number it gives is sure to be free for both: Windows can reserve a whole block of them for one alone.
     ///
     /// # Errors
     ///
@@ -176,20 +174,9 @@ impl StunResponder {
     ) -> Result<(Box<dyn ListenGuard>, Self), CoreError> {
         let host_port = address.split_once("://").map_or(address, |(_, rest)| rest);
         let wanted = parse_host_port(host_port, "")?;
-        let attempts = if wanted.port() == 0 { PORT_CHOICES } else { 1 };
-        // The numbers that were not free over TCP stay taken, so that the system chooses others.
-        let mut passed_over = Vec::new();
-        loop {
-            let responder = Self::bind(wanted).await?;
-            let listening = transport
-                .listen(&responder.address(), Arc::clone(&on_connection))
-                .await;
-            match listening {
-                Ok(listening) => return Ok((listening, responder)),
-                Err(error) if passed_over.len() + 1 == attempts => return Err(error),
-                Err(_) => passed_over.push(responder),
-            }
-        }
+        let responder = Self::bind(wanted).await?;
+        let listening = transport.listen(&wanted.to_string(), on_connection).await?;
+        Ok((listening, responder))
     }
 }
 
@@ -211,7 +198,7 @@ impl Drop for StunResponder {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     use async_trait::async_trait;
     use wire_mesh_kernel::ports::Connection;
@@ -230,11 +217,11 @@ mod tests {
         out
     }
 
-    /// Refuses the first so many addresses it is asked to listen on, as a system does whose TCP port of that number is taken or reserved.
-    struct Taken(AtomicUsize);
+    /// Listens on no number it is given, as a system refuses to over TCP when it has reserved all of those.
+    struct Reserving;
 
     #[async_trait]
-    impl Transport for Taken {
+    impl Transport for Reserving {
         async fn connect(&self, _: &str) -> Result<Box<dyn Connection>, CoreError> {
             unreachable!("these tests only listen")
         }
@@ -244,46 +231,44 @@ mod tests {
             address: &str,
             on_connection: OnConnection,
         ) -> Result<Box<dyn ListenGuard>, CoreError> {
-            if self.0.load(Ordering::Relaxed) > 0 {
-                self.0.fetch_sub(1, Ordering::Relaxed);
-                return Err(CoreError::Transport("taken".to_owned()));
+            if !address.ends_with(":0") {
+                return Err(CoreError::Transport(format!("{address} is reserved")));
             }
             TcpTransport::new().listen(address, on_connection).await
         }
     }
 
-    async fn beside(taken: usize, address: &str) -> Result<(String, String), CoreError> {
-        let transport = Taken(AtomicUsize::new(taken));
+    async fn beside(address: &str) -> Result<[SocketAddr; 2], CoreError> {
         let (listening, responder) =
-            StunResponder::beside(&transport, address, Arc::new(|_| {})).await?;
-        Ok((listening.address(), responder.address()))
+            StunResponder::beside(&Reserving, address, Arc::new(|_| {})).await?;
+        Ok([listening.address(), responder.address()].map(|bound| bound.parse().expect("address")))
     }
 
     #[tokio::test]
-    async fn a_number_that_is_free_for_udp_alone_is_passed_over() {
-        let (tcp, udp) = beside(3, "127.0.0.1:0").await.unwrap();
-        assert_eq!(tcp, udp);
-        assert!(!tcp.ends_with(":0"), "{tcp}");
-        assert!(beside(PORT_CHOICES, "127.0.0.1:0").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn a_host_name_and_a_scheme_are_accepted_as_the_transports_do() {
-        for address in ["localhost:0", "tls://127.0.0.1:0"] {
-            let (tcp, udp) = beside(0, address).await.unwrap();
-            assert_eq!(tcp, udp, "{address}");
+    async fn either_protocol_may_have_reserved_every_number_the_other_would_choose() {
+        // A host name and a scheme are accepted as the transports accept them.
+        for address in ["127.0.0.1:0", "localhost:0", "tls://127.0.0.1:0"] {
+            for bound in beside(address).await.expect(address) {
+                assert!(bound.ip().is_loopback() && bound.port() != 0, "{bound}");
+            }
         }
     }
 
     #[tokio::test]
-    async fn a_number_that_was_asked_for_is_not_exchanged_for_another() {
-        let free = std::net::UdpSocket::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .to_string();
-        let refused = beside(1, &free).await.unwrap_err().to_string();
-        assert!(refused.contains("taken"), "{refused}");
+    async fn a_number_that_was_asked_for_is_asked_of_both_protocols() {
+        let holder = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let wanted = holder.local_addr().expect("address").to_string();
+        let refused = beside(&wanted).await.unwrap_err().to_string();
+        assert!(
+            refused.contains(&format!("bind {wanted} for STUN")),
+            "{refused}"
+        );
+        drop(holder);
+        let refused = beside(&wanted).await.unwrap_err().to_string();
+        assert!(
+            refused.contains(&format!("{wanted} is reserved")),
+            "{refused}"
+        );
     }
 
     #[test]

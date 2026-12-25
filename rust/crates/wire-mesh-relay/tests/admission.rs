@@ -303,7 +303,7 @@ async fn members_that_ask_for_direct_paths_open_one_which_ends_with_the_membersh
         finder: Arc::new(HolePuncher::new(
             HolePunchConfig {
                 bind: "127.0.0.1:0".parse().expect("address"),
-                stun_servers: vec![relay.relay.address().to_owned()],
+                stun_servers: vec![relay.relay.stun_address()],
             },
             TlsIdentity::of(identity).expect("tls"),
         )),
