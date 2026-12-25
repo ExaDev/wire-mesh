@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use wire_mesh_core::ports::Identity;
-use wire_mesh_wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_kernel::ports::Identity;
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
 
 use crate::record::{
     signing_input, Action, AdminClaims, Claims, EntryClaims, GrantHash, GroupId, Place, Record,
@@ -50,7 +50,7 @@ impl std::fmt::Display for Refusal {
             Refusal::NotAnAdmin(id) => write!(
                 f,
                 "{} is no admin of the group",
-                wire_mesh_core::domain::device_id_to_hex(id)
+                wire_mesh_kernel::domain::device_id_to_hex(id)
             ),
             Refusal::BadSignature => f.write_str("the entry's signature does not verify"),
             Refusal::Void => f.write_str("the removal of its admin voids the entry"),

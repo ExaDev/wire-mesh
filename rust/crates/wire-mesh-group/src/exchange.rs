@@ -6,15 +6,15 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
-use wire_mesh_core::domain::session::{IncomingManageRequest, ManageRequestHandler};
-use wire_mesh_core::domain::RevocationCheck;
 use wire_mesh_invite::{verify_device_certificate, Via};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{
+use wire_mesh_kernel::domain::RevocationCheck;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{
     ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams,
 };
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
+use wire_mesh_tokio::domain::session::{IncomingManageRequest, ManageRequestHandler};
 
 use crate::federation::{Federation, Right};
 use crate::freshness::{Freshness, FreshnessError, SignerRefusal};
@@ -776,10 +776,10 @@ impl ManageRequestHandler for ExchangeHandler {
 mod tests {
     use super::*;
     use crate::{Admin, AdminClaims, Terms};
-    use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity, SystemClock};
-    use wire_mesh_core::domain::{bytes_from_hex, RevocationView};
-    use wire_mesh_core::ports::{CoreError, Identity, KeyValueStorage};
-    use wire_mesh_wire::{decode_frame, Frame};
+    use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity, SystemClock};
+    use wire_mesh_kernel::domain::{bytes_from_hex, RevocationView};
+    use wire_mesh_kernel::ports::{CoreError, Identity, KeyValueStorage};
+    use wire_mesh_kernel::wire::{decode_frame, Frame};
 
     /// A group whose one admin is its one signer as well.
     async fn founded() -> (Arc<NodeIdentity>, Record) {

@@ -6,16 +6,16 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
-use wire_mesh_core::domain::mint::{mint_revocation_entry, MintError, MintRefusal};
-use wire_mesh_core::domain::session::{IncomingManageRequest, ManageRequestHandler};
-use wire_mesh_core::domain::{
+use wire_mesh_kernel::domain::mint::{mint_revocation_entry, MintError, MintRefusal};
+use wire_mesh_kernel::domain::{
     bytes_from_hex, device_id_from_hex, device_id_to_hex, RevocationError, RevocationStore,
 };
-use wire_mesh_core::ports::{Clock, CoreError, Identity, KeyValueStorage};
+use wire_mesh_kernel::ports::{Clock, CoreError, Identity, KeyValueStorage};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{ManageError, ManageOutcome, RevocationEntry};
+use wire_mesh_kernel::wire::tokens::CoseSign1;
 use wire_mesh_relay::mint_relay_ticket_as;
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageError, ManageOutcome, RevocationEntry};
-use wire_mesh_wire::tokens::CoseSign1;
+use wire_mesh_tokio::domain::session::{IncomingManageRequest, ManageRequestHandler};
 
 use crate::certificate::{
     after, device_certificate_id, issue_device_certificate, verify_device_certificate,

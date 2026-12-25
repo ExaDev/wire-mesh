@@ -2,7 +2,7 @@
 //!
 //! A socket is written and read within one call of the runtime's, and so is the object's SQLite database, whose tables are apart from the key-value storage of the mailbox.
 
-use wire_mesh_core::ports::CoreError;
+use wire_mesh_kernel::ports::CoreError;
 use worker::{SqlStorage, SqlStorageValue};
 
 /// The number a state is stored under. No two sockets of one Durable Object share one.

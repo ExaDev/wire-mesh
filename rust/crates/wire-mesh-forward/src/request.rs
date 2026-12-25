@@ -2,12 +2,12 @@
 
 use std::time::Duration;
 
-use wire_mesh_core::domain::session::{OpenStreamError, Session};
-use wire_mesh_core::domain::stream::{ByteStream, StreamError, DEFAULT_STREAM_WINDOW};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageCommand, ManageParams};
-use wire_mesh_wire::tokens::{CapabilityVerb, CoseSign1};
-use wire_mesh_wire::value::CborValue;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{ManageCommand, ManageParams};
+use wire_mesh_kernel::wire::tokens::{CapabilityVerb, CoseSign1};
+use wire_mesh_kernel::wire::value::CborValue;
+use wire_mesh_tokio::domain::session::{OpenStreamError, Session};
+use wire_mesh_tokio::domain::stream::{ByteStream, StreamError, DEFAULT_STREAM_WINDOW};
 
 use crate::service::Service;
 
@@ -79,8 +79,8 @@ pub async fn open_forward(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wire_mesh_core::domain::bytes_from_hex;
-    use wire_mesh_wire::{decode_frame, Frame};
+    use wire_mesh_kernel::domain::bytes_from_hex;
+    use wire_mesh_kernel::wire::{decode_frame, Frame};
 
     #[test]
     fn the_command_is_the_one_the_vector_holds() {

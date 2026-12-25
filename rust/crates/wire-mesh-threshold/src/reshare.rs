@@ -318,7 +318,7 @@ mod tests {
     use crate::identifiers::identifier_for_device;
     use crate::nonce_store::NonceStore;
     use std::collections::BTreeMap as Map;
-    use wire_mesh_wire::identity::DeviceId;
+    use wire_mesh_kernel::wire::identity::DeviceId;
 
     /// Fresh 3-of-3 DKG (T=2), matching `signing.rs`'s own fixture, kept
     /// local since reshare's tests need the raw `KeyPackage`s (including

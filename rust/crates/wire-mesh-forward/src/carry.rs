@@ -2,7 +2,7 @@
 
 use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
-use wire_mesh_core::domain::stream::{
+use wire_mesh_tokio::domain::stream::{
     ByteStream, StreamError, StreamEvent, StreamExit, MAX_STREAM_CHUNK,
 };
 

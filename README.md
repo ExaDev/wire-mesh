@@ -90,11 +90,11 @@ rust/                              the implementation, a Cargo workspace
 
 The source committed here is Rust only, which `cargo run -p xtask -- check-pure-rust` enforces, so the grammar is fenced blocks in Markdown rather than `.cddl` files, and bindings for other languages are generated and never committed.
 
-Two wire formats live in the workspace. The specification describes the CBOR protocol of `wire-mesh-wire` and `wire-mesh-core`. `wire-mesh-kernel`, `wire-mesh-domains` and `wire-mesh-tokio` speak a separate, fixed-binary format that `kernel-vectors.json` pins and the specification does not describe; a peer of one cannot talk to a peer of the other.
+Two wire formats live in the workspace. `wire-mesh-kernel` holds the logic of both and `wire-mesh-tokio` runs both over sockets. The specification describes the CBOR protocol of devices, rooms and hubs, which is the kernel's `cbor` feature. Hosts speak a separate, fixed-binary format that `kernel-vectors.json` pins and the specification does not describe; a peer of one cannot talk to a peer of the other.
 
 ## Implementations
 
-The Rust workspace is described in [`rust/README.md`](rust/README.md). The unified `wire-mesh` facade crate re-exports `wire-mesh-wire` (the grammar as hand-written types over a canonical, strict CBOR codec), `wire-mesh-core` (the ports, the domain logic and the adapters) and optionally `wire-mesh-threshold`.
+The Rust workspace is described in [`rust/README.md`](rust/README.md). `wire-mesh-kernel` is the logic (the grammar as hand-written types over a canonical, strict CBOR codec, the ports a program supplies and the domain logic over them), `wire-mesh-tokio` the sessions and transports, and `wire-mesh-threshold` the signing that several devices do together.
 
 The hub at `mesh.exadev.io` is built from it too (see [The hosted hub](rust/README.md#the-hosted-hub)).
 

@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::Value;
-use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity};
-use wire_mesh_core::domain::bytes_to_hex;
-use wire_mesh_core::ports::Clock;
 use wire_mesh_group::{
     Completion, Freshness, FreshnessError, GroupStore, Record, RecordHash, Refusal, SignerRecord,
     SignerRefusal, Standing, StoreError,
 };
+use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity};
+use wire_mesh_kernel::domain::bytes_to_hex;
+use wire_mesh_kernel::ports::Clock;
 
 use super::groups::{check_record_claims, same, Wires};
 use super::obj::{Check, Obj};

@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use wire_mesh_core::domain::{
-    verify_capability_token, RevocationCheck, TokenRejection, TokenVerdict,
-};
 #[cfg(feature = "invitations")]
 use wire_mesh_invite::{verify_device_certificate, CredentialRefusal};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::tokens::{CoseSign1, TokenClaims};
+use wire_mesh_kernel::domain::{
+    verify_capability_token, RevocationCheck, TokenRejection, TokenVerdict,
+};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::tokens::{CoseSign1, TokenClaims};
 
 use crate::freshness::{Freshness, Standing};
 use crate::group::Group;

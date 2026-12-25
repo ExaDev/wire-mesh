@@ -10,14 +10,15 @@ use fabric_schema::otel::W3cTraceContext;
 use fabric_traits::{FabricResult, MeshTransport, QosClass, StreamHandle, TransportEvent};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use wire_mesh_core::adapters::{PeerAead, SystemClock, TlsIdentity, TlsTransport};
-use wire_mesh_core::ports::Clock;
 use wire_mesh_domains::DOMAIN_CORE_DATA;
+use wire_mesh_kernel::adapters::SystemClock;
 use wire_mesh_kernel::cose::{CoseAlg, EnvelopeSigner};
 use wire_mesh_kernel::frame::{CipherSuite, FramePayload, Opcode, PROTOCOL_VERSION};
+use wire_mesh_kernel::ports::Clock;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_tokio::adapters::{PeerAead, TlsIdentity, TlsTransport};
 use wire_mesh_tokio::stream_token::sign_stream_token;
 use wire_mesh_tokio::{read_kernel_frame, write_kernel_frame, TokioMeshTransport};
-use wire_mesh_wire::identity::DeviceId;
 
 const REGION: &str = "uk-lon";
 const ISSUER: HostId = HostId([0x77; 32]);

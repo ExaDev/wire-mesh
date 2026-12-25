@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use crate::adapters::{AuthenticatedStream, TlsIdentity, TlsTransport};
 use ed25519_dalek::SigningKey;
 use fabric_schema::identity::HostId;
 use fabric_schema::otel::W3cTraceContext;
@@ -13,16 +14,16 @@ use fabric_traits::{FabricResult, MeshTransport, QosClass, StreamHandle, Transpo
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
-use wire_mesh_core::adapters::{AuthenticatedStream, SystemClock, TlsIdentity, TlsTransport};
-use wire_mesh_core::ports::Clock;
 use wire_mesh_domains::DOMAIN_CORE_DATA;
+use wire_mesh_kernel::adapters::SystemClock;
 use wire_mesh_kernel::frame::{
     BinaryFrameHeader, FramePayload, GossipSubFrame, Opcode, RelaySubFrame, MAX_FRAME_BODY_LEN,
 };
+use wire_mesh_kernel::ports::Clock;
 use wire_mesh_kernel::state::{
     KernelEvent, MAX_STREAMS_FROM_PEER, MAX_STREAMS_PER_PEER, RELAY_AUDIENCE, STREAM_BUFFER_BYTES,
 };
-use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_kernel::wire::identity::DeviceId;
 
 use crate::cluster_rpc::{read_rpc_frame, ClusterRpcNode, ClusterRpcOp, MAX_RPC_FRAME_LEN};
 use crate::patience::Limits;

@@ -10,7 +10,7 @@
 //! between rounds fails closed, the session aborts, and the nonce is
 //! discarded, never re-derived or resumed from partial state. This trait is
 //! the contract that obligation is checked against; concrete storage
-//! (SQLite, a file, `wire-mesh-core`'s own `KeyValueStorage` port) lives in
+//! (SQLite, a file, the `KeyValueStorage` port of `wire-mesh-kernel`) lives in
 //! an adapter, never here.
 
 use std::collections::BTreeMap;

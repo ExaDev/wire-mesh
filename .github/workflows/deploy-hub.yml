@@ -7,12 +7,11 @@ name: Deploy hub
 on:
   push:
     branches: [main]
-    # Every deploy closes every client's connection, so rust/Cargo.lock is left out: most of its changes concern other crates. Run the workflow by hand for one that matters here.
+    # Every deploy closes every client's connection, so rust/Cargo.lock is left out: most of its changes concern other crates. Run the workflow by hand for one that matters here, or of wire-mesh-tokio, over which hub-deploy only checks the hub.
     paths:
       - "rust/crates/wire-mesh-hub-worker/**"
       - "rust/crates/wire-mesh-hub-deploy/**"
-      - "rust/crates/wire-mesh-core/**"
-      - "rust/crates/wire-mesh-wire/**"
+      - "rust/crates/wire-mesh-kernel/**"
       - "justfile"
       - ".github/workflows/deploy-hub.yml"
   workflow_dispatch:

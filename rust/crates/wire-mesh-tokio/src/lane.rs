@@ -5,12 +5,12 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
+use crate::adapters::AuthenticatedStream;
 use fabric_schema::identity::HostId;
 use fabric_traits::{FabricError, FabricResult};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::AbortHandle;
 use tokio::time::{timeout, timeout_at, Instant};
-use wire_mesh_core::adapters::AuthenticatedStream;
 use wire_mesh_kernel::frame::{FramePayload, Greeting, RelaySubFrame};
 
 use crate::connection::Shared;

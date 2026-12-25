@@ -7,9 +7,9 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use serde::Serialize;
-use wire_mesh_core::domain::{DeviceProofOptions, HubMailbox, ProvenDevices};
-use wire_mesh_core::ports::{Clock, CoreError, KeyValueStorage, SourceTag};
-use wire_mesh_wire::value::CborValue;
+use wire_mesh_kernel::domain::{DeviceProofOptions, HubMailbox, ProvenDevices};
+use wire_mesh_kernel::ports::{Clock, CoreError, KeyValueStorage, SourceTag};
+use wire_mesh_kernel::wire::value::CborValue;
 use worker::js_sys::Map;
 use worker::wasm_bindgen::JsValue;
 use worker::worker_sys::ext::WebSocketExt;

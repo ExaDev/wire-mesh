@@ -6,15 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme = "../../README.md"
 keywords = ["wire-mesh", "frost", "threshold-signing", "ed25519", "dkg"]
 categories = ["cryptography", "authentication", "network-programming"]
 
 [dependencies]
-wire-mesh-wire = { path = "../wire-mesh-wire", version = "0.1.0" }
-# Without "net": this crate opens no connection, and mio has no support for wasm32-unknown-unknown, which it also builds for.
-wire-mesh-core = { path = "../wire-mesh-core", version = "0.1.0", default-features = false }
+wire-mesh-kernel = { path = "../wire-mesh-kernel", version = "0.1.0", features = ["cbor"] }
 frost-ed25519 = { workspace = true }
 # frost-ed25519's own `keys` module re-exports SecretShare/KeyPackage/ PublicKeyPackage/VerifiableSecretSharingCommitment as ciphersuite-fixed type aliases but NOT CoefficientCommitment -- reshare.rs needs that one type directly (to sum T survivors' broadcast commitment vectors), so it is named as `frost_core::keys::CoefficientCommitment<frost_ed25519::Ed25519Sha512>`, pinned to the identical version frost-ed25519 itself depends on.
 frost-core = { workspace = true }
@@ -27,8 +24,8 @@ async-trait = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
-# With "net", which tests/session_runtime_network.rs runs the session runtime on. A build of the crate alone does not get it.
-wire-mesh-core = { path = "../wire-mesh-core", version = "0.1.0" }
+# Without a version, so that publishing leaves it out: tests/session_runtime_network.rs runs over its sessions, and it is on no registry.
+wire-mesh-tokio = { path = "../wire-mesh-tokio" }
 
 [lints]
 workspace = true

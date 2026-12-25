@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use futures_core::Stream;
 use tokio::sync::{watch, RwLock};
-use wire_mesh_core::ports::{Connection, CoreError};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::Frame;
+use wire_mesh_kernel::ports::{Connection, CoreError};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::Frame;
 
 /// A connection the hub sends through, whose owner can close it while the hub still holds it.
 ///

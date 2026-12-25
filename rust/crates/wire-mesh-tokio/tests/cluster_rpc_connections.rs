@@ -13,7 +13,7 @@ use fabric_traits::{FabricError, FabricResult};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
-use wire_mesh_core::adapters::{TlsIdentity, TlsTransport};
+use wire_mesh_tokio::adapters::{TlsIdentity, TlsTransport};
 use wire_mesh_tokio::cluster_rpc::{
     read_rpc_frame, write_rpc_frame, ClusterRpcEnvelope, ClusterRpcHandler, ClusterRpcNode,
     ClusterRpcOp,

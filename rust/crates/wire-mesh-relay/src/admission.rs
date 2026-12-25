@@ -1,18 +1,18 @@
 //! Who may use a relay: the tokens that say so, and the check a relay makes of one.
 
 use rand::RngCore;
-use wire_mesh_core::domain::cose::{sig_structure, sign_cose_sign1};
-use wire_mesh_core::domain::mint::{mint_capability_token, MintCapabilityToken, MintError};
-use wire_mesh_core::domain::tokens::MAX_CHAIN_DEPTH;
-use wire_mesh_core::domain::{
+use wire_mesh_kernel::domain::cose::{sig_structure, sign_cose_sign1};
+use wire_mesh_kernel::domain::mint::{mint_capability_token, MintCapabilityToken, MintError};
+use wire_mesh_kernel::domain::tokens::MAX_CHAIN_DEPTH;
+use wire_mesh_kernel::domain::{
     verify_capability_token, RevocationCheck, RevocationView, TokenRejection, TokenVerdict,
 };
-use wire_mesh_core::ports::{Clock, CoreError, Identity};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageCommand, ManageParams};
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1, TokenClaims};
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
-use wire_mesh_wire::DecodeError;
+use wire_mesh_kernel::ports::{Clock, CoreError, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{ManageCommand, ManageParams};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1, TokenClaims};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::DecodeError;
 
 /// The capability a grant and a ticket carry (`conformance/spec/registry/core-capabilities.md`).
 pub const RELAY_USE_CAPABILITY: &str = "relay:use";
@@ -389,10 +389,10 @@ pub async fn relay_of(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wire_mesh_core::domain::bytes_from_hex;
-    use wire_mesh_wire::{decode_frame, Frame};
+    use wire_mesh_kernel::domain::bytes_from_hex;
+    use wire_mesh_kernel::wire::{decode_frame, Frame};
 
-    fn vector(name: &str) -> wire_mesh_wire::management::ManageRequestFrame {
+    fn vector(name: &str) -> wire_mesh_kernel::wire::management::ManageRequestFrame {
         let vectors: serde_json::Value =
             serde_json::from_str(include_str!("../../../../conformance/frames.v1.json"))
                 .expect("json");

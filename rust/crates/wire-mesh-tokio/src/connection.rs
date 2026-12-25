@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::task::{Context, Poll};
 
+use crate::adapters::{AuthenticatedStream, PeerAead};
 use fabric_traits::{FabricError, FabricResult};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use wire_mesh_core::adapters::{AuthenticatedStream, PeerAead};
 use wire_mesh_kernel::frame::{CipherSuite, FramePayload, Greeting};
 
 use crate::lane::Lane;

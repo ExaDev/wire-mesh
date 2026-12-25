@@ -5,8 +5,7 @@
 //! a caller-supplied [`ManageRequestSender`], and [`handle_threshold_commit`]/
 //! [`handle_threshold_sign`]/[`handle_threshold_abort`] are the participant-
 //! side handlers a real dispatch loop calls once it has already decoded a
-//! `ManageParams::Threshold*` variant (`wire-mesh-wire::threshold`, this
-//! issue's own Rust wire codec).
+//! `ManageParams::Threshold*` variant ([`wire_mesh_kernel::wire::threshold`]).
 //!
 //! This crate has no transport dependency of its own, so that it builds for
 //! `wasm32-unknown-unknown` too: [`ManageRequestSender`] is the transport-agnostic
@@ -27,15 +26,15 @@ use frost_ed25519::keys::KeyPackage;
 use frost_ed25519::round1::SigningCommitments;
 use frost_ed25519::round2::SignatureShare;
 use frost_ed25519::Identifier;
-use wire_mesh_core::ports::identity::Identity;
-use wire_mesh_core::ports::CoreError;
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageCommand, ManageOutcome, ManageParams};
-use wire_mesh_wire::threshold::{
+use wire_mesh_kernel::ports::identity::Identity;
+use wire_mesh_kernel::ports::CoreError;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{ManageCommand, ManageOutcome, ManageParams};
+use wire_mesh_kernel::wire::threshold::{
     ThresholdCommit, ThresholdCommitment, ThresholdSign, ThresholdSubject as WireThresholdSubject,
 };
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
-use wire_mesh_wire::value::CborValue;
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_kernel::wire::value::CborValue;
 
 use crate::identifiers::identifier_for_device;
 use crate::identity::ThresholdCoordinator;
@@ -116,7 +115,7 @@ pub trait ManageRequestSender: Send + Sync {
 }
 
 fn bytes_field<'a>(
-    extra: &'a wire_mesh_wire::value::CanonicalMap<String, CborValue>,
+    extra: &'a wire_mesh_kernel::wire::value::CanonicalMap<String, CborValue>,
     key: &str,
 ) -> Option<&'a [u8]> {
     match extra.get(&key.to_owned()) {
@@ -126,7 +125,7 @@ fn bytes_field<'a>(
 }
 
 fn device_id_field(
-    extra: &wire_mesh_wire::value::CanonicalMap<String, CborValue>,
+    extra: &wire_mesh_kernel::wire::value::CanonicalMap<String, CborValue>,
     key: &str,
 ) -> Option<DeviceId> {
     let bytes = bytes_field(extra, key)?;
@@ -458,8 +457,8 @@ mod tests {
     use frost_ed25519::keys::PublicKeyPackage;
     use std::collections::BTreeMap as Map;
     use std::sync::Mutex as StdMutex;
-    use wire_mesh_core::adapters::node_identity::NodeIdentity;
-    use wire_mesh_wire::value::CanonicalMap;
+    use wire_mesh_kernel::adapters::node_identity::NodeIdentity;
+    use wire_mesh_kernel::wire::value::CanonicalMap;
 
     /// A fresh T=2-of-3 DKG purely as test fixture setup -- identical in
     /// shape to `signing.rs`'s own `dkg_fixture`, kept local for the same
@@ -528,7 +527,7 @@ mod tests {
             let inbox = round2_inbox.get(&id).expect("inbox");
             let (kp, pkp) = dkg_round3(s2, &others1, inbox).expect("round3");
             group_device_id = Some(
-                wire_mesh_core::adapters::node_identity::derive_device_id_from_public_key(
+                wire_mesh_kernel::adapters::node_identity::derive_device_id_from_public_key(
                     &pkp.verifying_key().serialize().expect("serialize"),
                 ),
             );
@@ -564,11 +563,11 @@ mod tests {
                 .insert(key.to_owned(), CborValue::Bytes(value))
                 .expect("unique key");
         }
-        ManageOutcome::Ok(wire_mesh_wire::management::ManageOk { extra })
+        ManageOutcome::Ok(wire_mesh_kernel::wire::management::ManageOk { extra })
     }
 
     fn manage_error(code: &str) -> ManageOutcome {
-        ManageOutcome::Error(wire_mesh_wire::management::ManageError {
+        ManageOutcome::Error(wire_mesh_kernel::wire::management::ManageError {
             code: code.to_owned(),
             message: None,
         })

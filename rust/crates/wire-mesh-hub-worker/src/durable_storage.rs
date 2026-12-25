@@ -1,9 +1,9 @@
-//! A Durable Object's storage as core's [`KeyValueStorage`] port, so what the mailbox holds outlives the object being evicted.
+//! A Durable Object's storage as the [`KeyValueStorage`] port, so what the mailbox holds outlives the object being evicted.
 //!
 //! Each value is stored as a JavaScript `Uint8Array`. That is the form in which the logs already held were written, and the only one the hub that wrote them reads, so a rollback to it finds every log intact.
 
 use serde_bytes::ByteBuf;
-use wire_mesh_core::ports::{CoreError, KeyValueStorage};
+use wire_mesh_kernel::ports::{CoreError, KeyValueStorage};
 use worker::js_sys::Uint8Array;
 use worker::send::{IntoSendFuture, SendWrapper};
 use worker::{ListOptions, Storage};

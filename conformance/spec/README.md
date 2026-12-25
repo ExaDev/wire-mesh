@@ -1,6 +1,6 @@
 # The wire-mesh protocol specification
 
-The normative description of the CBOR wire protocol that `wire-mesh-wire` and `wire-mesh-core` implement. One file per area: the prose states what a conformant implementation must do, and the fenced `cddl` blocks give the shape of every structure in [CDDL](https://datatracker.ietf.org/doc/html/rfc8610) (RFC 8610). [`frame.md`](frame.md) lists every frame, so start there.
+The normative description of the CBOR wire protocol that `wire-mesh-kernel` implements with its `cbor` feature. One file per area: the prose states what a conformant implementation must do, and the fenced `cddl` blocks give the shape of every structure in [CDDL](https://datatracker.ietf.org/doc/html/rfc8610) (RFC 8610). [`frame.md`](frame.md) lists every frame, so start there.
 
 - [`frame.md`](frame.md), [`handshake.md`](handshake.md), [`transport.md`](transport.md), [`version.md`](version.md) and [`webtransport-binding.md`](webtransport-binding.md): connections, the frames every peer speaks, and relaying.
 - [`identity.md`](identity.md), [`tokens.md`](tokens.md), [`management.md`](management.md) and [`secure-channel.md`](secure-channel.md): who a peer is, what it may do, revocation, and end-to-end encryption through a relay.

@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::adapters::listener::{accept_until_fatal, ListenerStatus};
+use crate::adapters::{AuthenticatedStream, TlsIdentity, TlsTransport};
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use fabric_schema::clock::BootTime;
@@ -24,12 +26,10 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
-use wire_mesh_core::adapters::listener::{accept_until_fatal, ListenerStatus};
-use wire_mesh_core::adapters::node_identity::derive_device_id_from_public_key;
-use wire_mesh_core::adapters::{AuthenticatedStream, TlsIdentity, TlsTransport};
-use wire_mesh_core::ports::{CoreError, Stopped};
+use wire_mesh_kernel::adapters::node_identity::derive_device_id_from_public_key;
+use wire_mesh_kernel::ports::{CoreError, Stopped};
 use wire_mesh_kernel::state::MAX_TERM_ADVANCE;
-use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_kernel::wire::identity::DeviceId;
 
 use crate::core_error;
 use crate::patience::{read_body, write_frame, Limits, Probation, STRANGER_FRAME_LEN};

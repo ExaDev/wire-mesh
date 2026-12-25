@@ -4,18 +4,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
-use wire_mesh_core::adapters::{MonotonicClock, NodeIdentity, SystemClock, TlsTransport};
-use wire_mesh_core::domain::direct_paths::DirectOptions;
-use wire_mesh_core::domain::relay_channels::{RelayChannels, RelayOptions as ChannelOptions};
-use wire_mesh_core::domain::relay_client::{HubLink, RelayClient};
-use wire_mesh_core::domain::session::{
+use wire_mesh_kernel::adapters::{MonotonicClock, NodeIdentity, SystemClock};
+use wire_mesh_kernel::domain::relay_channels::{RelayChannels, RelayOptions as ChannelOptions};
+use wire_mesh_kernel::domain::relay_client::{HubLink, RelayClient};
+use wire_mesh_kernel::ports::{Connection, CoreError, Identity, Transport};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{ManageError, ManageOk, ManageOutcome};
+use wire_mesh_kernel::wire::tokens::CoseSign1;
+use wire_mesh_tokio::adapters::TlsTransport;
+use wire_mesh_tokio::domain::direct_paths::DirectOptions;
+use wire_mesh_tokio::domain::session::{
     GossipConfig, HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
     SessionEvent, SessionOptions, HANDSHAKE_TIMEOUT,
 };
-use wire_mesh_core::ports::{Connection, CoreError, Identity, Transport};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageError, ManageOk, ManageOutcome};
-use wire_mesh_wire::tokens::CoseSign1;
 
 use crate::admission::{
     refused_token, relay_scope, relay_use_command, RefusedToken, RELAY_USE_CAPABILITY,

@@ -3,7 +3,7 @@
 //! not against `FakeSender`/`FakeParticipant` test doubles (as
 //! `src/network.rs`'s own unit test already covers), but over two real
 //! TCP connections carrying real `manage-request`/`manage-response`
-//! frames through `wire_mesh_core::domain::session::Session`.
+//! frames through `wire_mesh_tokio::domain::session::Session`.
 //!
 //! The session runtime needs a networking stack, so it is a development
 //! dependency only: the crate itself also builds for `wasm32-unknown-unknown`.
@@ -14,11 +14,14 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use frost_ed25519::keys::{KeyPackage, PublicKeyPackage};
-use wire_mesh_core::adapters::node_identity::{derive_device_id_from_public_key, NodeIdentity};
-use wire_mesh_core::domain::session::{
-    HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
+use wire_mesh_kernel::adapters::node_identity::{derive_device_id_from_public_key, NodeIdentity};
+use wire_mesh_kernel::ports::{Connection, CoreError, Identity, OnConnection, Transport};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{
+    ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams,
 };
-use wire_mesh_core::ports::{Connection, CoreError, Identity, OnConnection, Transport};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CoseSign1};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
 use wire_mesh_threshold::dkg::{round1 as dkg_round1, round2 as dkg_round2, round3 as dkg_round3};
 use wire_mesh_threshold::identifiers::identifier_for_device;
 use wire_mesh_threshold::identity::ThresholdCoordinator;
@@ -29,12 +32,9 @@ use wire_mesh_threshold::network::{
 use wire_mesh_threshold::nonce_store::InMemoryNonceStore;
 use wire_mesh_threshold::signing::{aggregate, build_signing_package};
 use wire_mesh_threshold::subject::{to_be_signed, ThresholdSubject};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{
-    ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams,
+use wire_mesh_tokio::domain::session::{
+    HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
 };
-use wire_mesh_wire::tokens::{CapabilityScope, CoseSign1};
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
 
 fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
@@ -138,7 +138,7 @@ fn dkg_fixture(
 
 /// The participant side of the wire-mesh#171 protocol, wired onto
 /// wire-mesh#173's session runtime as a
-/// [`wire_mesh_core::domain::session::ManageRequestHandler`] registered
+/// [`wire_mesh_tokio::domain::session::ManageRequestHandler`] registered
 /// for [`THRESHOLD_SIGN_VERB`]: dispatches an incoming manage-request's
 /// decoded `ManageParams` variant to the matching `handle_threshold_*`
 /// function, exactly the wiring `network.rs`'s own module doc comment
@@ -260,7 +260,7 @@ async fn threshold_signing_round_trips_over_real_tcp_sessions() {
         .collect();
     let (key_packages, group, public_key_package) = dkg_fixture(&device_ids);
 
-    let transport = wire_mesh_core::adapters::TcpTransport::new();
+    let transport = wire_mesh_tokio::adapters::TcpTransport::new();
 
     // One TCP listener per participant, kept alive for the whole test
     // via `_listen_guards` (dropping a guard stops that listener).

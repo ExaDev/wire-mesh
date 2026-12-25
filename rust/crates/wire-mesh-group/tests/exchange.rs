@@ -6,10 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity, SystemClock, TlsTransport};
-use wire_mesh_core::domain::session::{IncomingManageRequest, ManageRequestHandler};
-use wire_mesh_core::domain::{HandlerRegistry, RevocationView, Session};
-use wire_mesh_core::ports::{Clock, Identity, KeyValueStorage, ListenGuard, Transport};
 use wire_mesh_group::{
     records_right, Action, Admin, AdminClaims, Claims, Completion, Credential, EntryClaims,
     Exchange, ExchangeError, ExchangeHandler, Federation, Freshness, Gate, GateRefusal,
@@ -17,11 +13,17 @@ use wire_mesh_group::{
     SignerRecord, Source, Standing, StatementClaims, Terms, GROUP_RECORDS_VERB,
 };
 use wire_mesh_invite::{issue_device_certificate, Via, DEFAULT_CERTIFICATE_LIFETIME};
+use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity, SystemClock};
+use wire_mesh_kernel::domain::RevocationView;
+use wire_mesh_kernel::ports::{Clock, Identity, KeyValueStorage, ListenGuard, Transport};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageParams};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb};
+use wire_mesh_kernel::wire::value::CborValue;
 use wire_mesh_relay::{dial, tls_identity};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageParams};
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
-use wire_mesh_wire::value::CborValue;
+use wire_mesh_tokio::adapters::TlsTransport;
+use wire_mesh_tokio::domain::session::{IncomingManageRequest, ManageRequestHandler};
+use wire_mesh_tokio::domain::{HandlerRegistry, Session};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Longer than any test takes on a busy machine. Nothing waits for it to pass.

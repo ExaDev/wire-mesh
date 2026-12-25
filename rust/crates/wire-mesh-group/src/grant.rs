@@ -1,13 +1,13 @@
 //! What a group grants to another group or to a member of none, and how whoever bears it passes it on (`conformance/spec/grants.md`).
 
 use sha2::{Digest, Sha256};
-use wire_mesh_core::domain::cose::sign_cose_sign1;
-use wire_mesh_core::domain::{widening, Limits, Widening};
-use wire_mesh_core::ports::{Clock, CoreError, Identity};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1, TokenClaims};
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
-use wire_mesh_wire::{decode_exact, to_vec};
+use wire_mesh_kernel::domain::cose::sign_cose_sign1;
+use wire_mesh_kernel::domain::{widening, Limits, Widening};
+use wire_mesh_kernel::ports::{Clock, CoreError, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1, TokenClaims};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::{decode_exact, to_vec};
 
 use crate::record::{bytes, malformed, map, Fields, GrantHash, GroupId, RecordError};
 

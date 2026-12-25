@@ -318,12 +318,13 @@ enum Proposal {
 mod tests {
     use std::time::Duration;
 
+    use crate::adapters::TlsIdentity;
     use ed25519_dalek::SigningKey;
     use fabric_schema::otel::W3cTraceContext;
     use fabric_traits::{MeshTransport, QosClass, TransportEvent};
-    use wire_mesh_core::adapters::{SystemClock, TlsIdentity};
-    use wire_mesh_core::ports::Clock;
     use wire_mesh_domains::DOMAIN_CORE_DATA;
+    use wire_mesh_kernel::adapters::SystemClock;
+    use wire_mesh_kernel::ports::Clock;
 
     use super::*;
     use crate::stream_token::sign_stream_token;

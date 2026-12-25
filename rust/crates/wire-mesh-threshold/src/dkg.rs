@@ -178,7 +178,7 @@ pub fn confirm_matches(
 mod tests {
     use super::*;
     use crate::identifiers::identifier_for_device;
-    use wire_mesh_wire::identity::DeviceId;
+    use wire_mesh_kernel::wire::identity::DeviceId;
 
     /// A full 3-participant, T=2 fresh DKG round trip -- every participant
     /// ends up agreeing on the same group verifying key and the same

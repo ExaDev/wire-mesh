@@ -26,21 +26,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use wire_mesh_core::adapters::SystemClock;
-use wire_mesh_core::domain::mint::mint_revocation_entry;
-use wire_mesh_core::domain::path_trace::{build_path_trace_command, path_trace_scope};
-use wire_mesh_core::domain::{
-    bytes_from_hex, bytes_to_hex, device_id_from_hex, device_id_to_hex, HandlerRegistry,
-    RevocationStore, SessionEvent,
+use wire_mesh_kernel::adapters::SystemClock;
+use wire_mesh_kernel::domain::mint::mint_revocation_entry;
+use wire_mesh_kernel::domain::path_trace::{build_path_trace_command, path_trace_scope};
+use wire_mesh_kernel::domain::{
+    bytes_from_hex, bytes_to_hex, device_id_from_hex, device_id_to_hex, RevocationStore,
 };
-use wire_mesh_core::ports::{Clock, Identity};
+use wire_mesh_kernel::ports::{Clock, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::ManageOutcome;
+use wire_mesh_kernel::wire::tokens::CoseSign1;
 use wire_mesh_relay::{
     join_relay, mint_relay_grant, mint_relay_ticket, relay_of, EndReason, JoinRelay, Membership,
     RefusedToken, Relay, RelayEvent, RelayOptions, RelaySettings,
 };
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::ManageOutcome;
-use wire_mesh_wire::tokens::CoseSign1;
+use wire_mesh_tokio::domain::{HandlerRegistry, SessionEvent};
 
 use crate::home::Home;
 

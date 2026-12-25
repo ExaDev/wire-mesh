@@ -7,11 +7,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity, SystemClock};
-use wire_mesh_core::domain::mint::mint_revocation_entry;
-use wire_mesh_core::domain::peer_advert::sign_peer_advert;
-use wire_mesh_core::domain::RevocationView;
-use wire_mesh_core::ports::{Clock, CoreError, Identity};
 use wire_mesh_group::{
     Action, AdminClaims, Claims, EntryClaims, Freshness, GroupStore, Record, Signer, Terms,
 };
@@ -20,9 +15,14 @@ use wire_mesh_introduce::{
     MAX_DEVICES_PER_MEMBER, MAX_HELD, MAX_VOUCHES_PER_VOUCHER,
 };
 use wire_mesh_invite::issue_device_certificate;
-use wire_mesh_wire::identity::{DeviceId, IdentityKey};
-use wire_mesh_wire::transport::PeerAdvert;
-use wire_mesh_wire::value::CanonicalMap;
+use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity, SystemClock};
+use wire_mesh_kernel::domain::mint::mint_revocation_entry;
+use wire_mesh_kernel::domain::peer_advert::sign_peer_advert;
+use wire_mesh_kernel::domain::RevocationView;
+use wire_mesh_kernel::ports::{Clock, CoreError, Identity};
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_kernel::wire::transport::PeerAdvert;
+use wire_mesh_kernel::wire::value::CanonicalMap;
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 

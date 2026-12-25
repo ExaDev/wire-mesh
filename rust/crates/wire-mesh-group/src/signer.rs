@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use wire_mesh_core::domain::device_id_to_hex;
-use wire_mesh_core::ports::{CoreError, Identity};
-use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_kernel::domain::device_id_to_hex;
+use wire_mesh_kernel::ports::{CoreError, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
 
 use crate::freshness::{
     heads_bytes, heads_from, Completion, Freshness, FreshnessError, Service, SignerRefusal,

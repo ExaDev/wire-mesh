@@ -14,14 +14,14 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use wire_mesh_core::domain::cose::sign_cose_sign1;
-use wire_mesh_core::domain::{
+use wire_mesh_kernel::domain::cose::sign_cose_sign1;
+use wire_mesh_kernel::domain::{
     verify_capability_token, RevocationView, TokenRejection, TokenVerdict,
 };
-use wire_mesh_core::ports::{Clock, CoreError, Identity};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1, TokenClaims};
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::ports::{Clock, CoreError, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1, TokenClaims};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
 
 /// The header that carries the signature, in lower case.
 pub const REQUEST_HEADER: &str = "wire-mesh-request";
@@ -97,7 +97,7 @@ pub async fn sign_request(
         requests_capability: None,
         extra,
     };
-    let token = sign_cose_sign1(caller, &wire_mesh_wire::to_vec(&claims)).await?;
+    let token = sign_cose_sign1(caller, &wire_mesh_kernel::wire::to_vec(&claims)).await?;
     Ok(URL_SAFE_NO_PAD.encode(token.encode_to_vec()))
 }
 
@@ -277,7 +277,7 @@ impl RequestVerifier {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use wire_mesh_core::adapters::NodeIdentity;
+    use wire_mesh_kernel::adapters::NodeIdentity;
 
     const NOW: u64 = 1_900_000_000_000;
     const PATH: &str = "/v1/things?of=me";
@@ -420,8 +420,8 @@ mod tests {
             );
         }
         // A token the caller signed for another purpose.
-        let token = wire_mesh_core::domain::mint::mint_capability_token(
-            wire_mesh_core::domain::mint::MintCapabilityToken {
+        let token = wire_mesh_kernel::domain::mint::mint_capability_token(
+            wire_mesh_kernel::domain::mint::MintCapabilityToken {
                 identity: &caller,
                 clock: &At(AtomicU64::new(NOW)),
                 token_id: vec![1; TOKEN_ID_LENGTH],

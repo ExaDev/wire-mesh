@@ -4,6 +4,7 @@ use std::collections::btree_map::{BTreeMap, Entry};
 use std::pin::pin;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 
+use crate::adapters::AuthenticatedStream;
 use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::identity::HostId;
 use fabric_traits::{FabricError, FabricResult};
@@ -11,9 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use wire_mesh_core::adapters::AuthenticatedStream;
 use wire_mesh_kernel::frame::{FramePayload, RelaySubFrame};
-use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_kernel::wire::identity::DeviceId;
 
 use crate::connection::Outbox;
 use crate::lane::Lane;
@@ -345,7 +345,7 @@ impl TokioMeshTransport {
 
 #[cfg(test)]
 mod tests {
-    use wire_mesh_core::adapters::{TlsIdentity, TlsTransport};
+    use crate::adapters::{TlsIdentity, TlsTransport};
 
     use super::*;
 

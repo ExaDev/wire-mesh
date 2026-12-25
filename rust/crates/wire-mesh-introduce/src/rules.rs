@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU8;
 
 use wire_mesh_group::GroupId;
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::transport::PeerAdvert;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::transport::PeerAdvert;
 
 /// What a host set for those one introducer vouches for. `P` is one thing the host may let a peer do.
 #[derive(Debug, Clone, PartialEq, Eq)]

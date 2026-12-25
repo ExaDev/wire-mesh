@@ -1,4 +1,4 @@
-//! Checks the `secure_channel` section of `secure-channel.v1.json` against `wire_mesh_core::domain::secure_channel`.
+//! Checks the `secure_channel` section of `secure-channel.v1.json` against `wire_mesh_kernel::domain::secure_channel`.
 //!
 //! Every field of the section is read, and a field this module does not read fails the run: each object is parsed through [`Obj`], which refuses to finish while keys remain. What is recomputed from the fixed inputs and compared:
 //!
@@ -11,17 +11,17 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use wire_mesh_core::adapters::NodeIdentity;
-use wire_mesh_core::domain::secure_channel::{
+use wire_mesh_kernel::adapters::NodeIdentity;
+use wire_mesh_kernel::domain::secure_channel::{
     begin_handshake_with, channel_hkdf_info, channel_salt, data_associated_data, data_iv,
     derive_direction_keys, establish_channel, hello_signing_input, is_sealable, verify_hello,
     EstablishError, HelloRefusal, OpenError, PendingHandshake, SecureChannel, VerifiedHello,
     VerifyHelloError, LABEL_HIGH_TO_LOW, LABEL_LOW_TO_HIGH,
 };
-use wire_mesh_core::ports::Identity;
-use wire_mesh_wire::identity::{DeviceId, IdentityKey};
-use wire_mesh_wire::secure_channel::{SecureHelloFrame, EPHEMERAL_KEY_SIZE, NONCE_SIZE};
-use wire_mesh_wire::{decode_frame, encode_frame, Frame};
+use wire_mesh_kernel::ports::Identity;
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_kernel::wire::secure_channel::{SecureHelloFrame, EPHEMERAL_KEY_SIZE, NONCE_SIZE};
+use wire_mesh_kernel::wire::{decode_frame, encode_frame, Frame};
 
 use super::obj::{Check, Obj};
 use super::report_first_divergence;

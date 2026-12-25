@@ -3,13 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
-use wire_mesh_core::domain::bytes_to_hex;
-use wire_mesh_core::domain::identity_key::{ed25519_public_key, es256_public_key};
-use wire_mesh_core::domain::mint::MAX_EXACT_INTEGER;
-use wire_mesh_core::ports::{CoreError, Identity};
-use wire_mesh_wire::identity::{DeviceId, IdentityKey};
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
-use wire_mesh_wire::{decode_exact, to_vec};
+use wire_mesh_kernel::domain::bytes_to_hex;
+use wire_mesh_kernel::domain::identity_key::{ed25519_public_key, es256_public_key};
+use wire_mesh_kernel::domain::mint::MAX_EXACT_INTEGER;
+use wire_mesh_kernel::ports::{CoreError, Identity};
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::{decode_exact, to_vec};
 
 /// The longest encoding of a record that is read.
 pub const MAX_RECORD_BYTES: usize = 64 * 1024;

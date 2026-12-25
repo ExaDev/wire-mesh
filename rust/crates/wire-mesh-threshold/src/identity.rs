@@ -1,26 +1,25 @@
 //! A group's `IdentityPort`/`Identity`-equivalent, from wire-mesh#29's own
 //! design: "`IdentityPort` is already exactly the right shape... a
 //! `createThresholdIdentity` factory returns an object satisfying the
-//! UNMODIFIED interface." `wire_mesh_core::ports::Identity::sign` is
+//! UNMODIFIED interface." `wire_mesh_kernel::ports::Identity::sign` is
 //! `async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, CoreError>` --
 //! opaque bytes in, opaque bytes out, no assumption about how or where the
 //! private half lives. A threshold `sign` needs real network round trips
 //! to other participants, which this crate cannot itself perform (it has
-//! no transport dependency, by the same layering `wire-mesh-wire` and
-//! `wire-mesh-core` already keep) -- so [`ThresholdIdentity`] takes a
+//! no transport dependency, like `wire-mesh-kernel`), so [`ThresholdIdentity`] takes a
 //! [`ThresholdCoordinator`] the caller supplies, satisfying this crate's
 //! own "domain logic depends only on contracts" rule exactly the way
-//! `wire-mesh-core`'s own ports do.
+//! the ports of `wire-mesh-kernel` do.
 
 use frost_ed25519::keys::PublicKeyPackage;
 use frost_ed25519::round1::SigningCommitments;
 use frost_ed25519::Identifier;
-use wire_mesh_core::adapters::node_identity::{
+use wire_mesh_kernel::adapters::node_identity::{
     derive_device_id_from_public_key, verify_with_identity_key,
 };
-use wire_mesh_core::ports::identity::Identity;
-use wire_mesh_core::ports::CoreError;
-use wire_mesh_wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_kernel::ports::identity::Identity;
+use wire_mesh_kernel::ports::CoreError;
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
 
 use crate::subject::ThresholdSubject;
 

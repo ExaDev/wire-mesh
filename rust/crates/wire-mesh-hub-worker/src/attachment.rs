@@ -4,11 +4,11 @@
 //!
 //! A version of the Worker reads what another wrote. An object that has hibernated keeps its sockets through a deployment and wakes on the new version, and neither client is told, so a state that could not be read would leave a pairing broken with both ends still connected. The layout is therefore a contract with every version that has run, the TypeScript one included: an object with the connection's `device`, its `adverts` as they are on the wire, its `pairedDevices`, and the `mostRecentDevice` when there is one. The `challenge` it was sent and the `provenDevices` it has answered for are left out when there are none, and a version that does not know them passes over them. A connection that has announced no device has neither `device`, `adverts` nor `pairedDevices`, which a version that does not know a challenge cannot read, so it closes the socket. A version that does not know a stored state's number finds no state it can read and closes the socket, so its client connects again.
 
-use wire_mesh_core::domain::RelayConnectionState;
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::minicbor::{Decode, Decoder, Encode};
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
-use wire_mesh_wire::{decode_exact, to_vec};
+use wire_mesh_kernel::domain::RelayConnectionState;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::minicbor::{Decode, Decoder, Encode};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::{decode_exact, to_vec};
 
 use crate::state_store::StateId;
 
@@ -134,10 +134,10 @@ pub fn stored_from_value(value: &CborValue) -> Option<StateId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wire_mesh_core::adapters::NodeIdentity;
-    use wire_mesh_core::domain::sign_peer_advert;
-    use wire_mesh_core::ports::Identity;
-    use wire_mesh_wire::transport::PeerAdvert;
+    use wire_mesh_kernel::adapters::NodeIdentity;
+    use wire_mesh_kernel::domain::sign_peer_advert;
+    use wire_mesh_kernel::ports::Identity;
+    use wire_mesh_kernel::wire::transport::PeerAdvert;
 
     fn text(value: &str) -> CborValue {
         CborValue::Text(value.to_owned())

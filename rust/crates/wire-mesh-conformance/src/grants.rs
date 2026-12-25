@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::Value;
-use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity};
-use wire_mesh_core::domain::RevocationView;
-use wire_mesh_core::ports::Clock;
 use wire_mesh_group::{
     Credential, Federation, Freshness, GroupId, GroupStore, RecordHash, Right, Rules, Source,
 };
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
+use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity};
+use wire_mesh_kernel::domain::RevocationView;
+use wire_mesh_kernel::ports::Clock;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb};
 
 use super::freshness::Offered;
 use super::groups::{check_record_claims, same, Wires};

@@ -9,14 +9,16 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use futures_core::Stream;
-use wire_mesh_core::domain::{
+use wire_mesh_kernel::domain::{
     AdvertRefusalReason, DeviceProofOptions, DeviceProofRejection, HubConnection, HubMailbox,
     ProofRefusalReason, RelayConnectionRestore, RelayConnectionState, RelayHub, RelayHubOptions,
     Unrecorded,
 };
-use wire_mesh_core::ports::{Clock, Connection, CoreError, SourceTag};
-use wire_mesh_wire::value::CborValue;
-use wire_mesh_wire::{decode_exact, decode_message, encode_frame, to_vec, Frame, MessageFault};
+use wire_mesh_kernel::ports::{Clock, Connection, CoreError, SourceTag};
+use wire_mesh_kernel::wire::value::CborValue;
+use wire_mesh_kernel::wire::{
+    decode_exact, decode_message, encode_frame, to_vec, Frame, MessageFault,
+};
 
 use crate::advert_policy::public_hub_advert_policy;
 use crate::attachment::{state_from_value, state_to_value, stored_from_value, stored_to_value};

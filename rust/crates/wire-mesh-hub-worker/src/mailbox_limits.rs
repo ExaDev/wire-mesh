@@ -1,6 +1,6 @@
 //! How much the hub's mailbox holds. One SQLite-backed Durable Object is given 10 GB (<https://developers.cloudflare.com/durable-objects/platform/limits/>) and stored data is billed by size, so the worst case is kept to a small part of that.
 
-use wire_mesh_core::domain::{MailboxLimits, ProvenLimits};
+use wire_mesh_kernel::domain::{MailboxLimits, ProvenLimits};
 
 const KIB: usize = 1024;
 

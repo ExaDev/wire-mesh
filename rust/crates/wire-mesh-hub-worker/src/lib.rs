@@ -1,6 +1,6 @@
-//! The hosted relay hub: [`wire_mesh_core`]'s `RelayHub` and `HubMailbox` run as a Cloudflare Worker with one Durable Object.
+//! The hosted relay hub: [`wire_mesh_kernel`]'s `RelayHub` and `HubMailbox` run as a Cloudflare Worker with one Durable Object.
 //!
-//! The protocol's logic is all core's. What is here is what the runtime makes necessary: sockets that outlive the object serving them ([`hibernating_hub`], [`attachment`], [`js_value`], [`state_store`]), the object's storage as core's storage port ([`durable_storage`]), what a hub open to strangers carries and holds ([`advert_policy`], [`mailbox_limits`]), and the Worker itself ([`entry`]).
+//! The protocol's logic is all in that crate. What is here is what the runtime makes necessary: sockets that outlive the object serving them ([`hibernating_hub`], [`attachment`], [`js_value`], [`state_store`]), the object's storage as core's storage port ([`durable_storage`]), what a hub open to strangers carries and holds ([`advert_policy`], [`mailbox_limits`]), and the Worker itself ([`entry`]).
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 

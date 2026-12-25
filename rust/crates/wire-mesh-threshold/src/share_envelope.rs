@@ -13,13 +13,13 @@
 //! issuer is needed to verify the envelope, only the envelope itself.
 
 use minicbor::{Decode, Decoder, Encode, Encoder};
-use wire_mesh_core::domain::cose::sig_structure;
-use wire_mesh_core::ports::identity::Identity;
-use wire_mesh_core::ports::CoreError;
-use wire_mesh_wire::error::DecodeError;
-use wire_mesh_wire::identity::{DeviceId, IdentityKey};
-use wire_mesh_wire::strict;
-use wire_mesh_wire::tokens::{CoseSign1, CoseTokenHeaders};
+use wire_mesh_kernel::domain::cose::sig_structure;
+use wire_mesh_kernel::ports::identity::Identity;
+use wire_mesh_kernel::ports::CoreError;
+use wire_mesh_kernel::wire::error::DecodeError;
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_kernel::wire::strict;
+use wire_mesh_kernel::wire::tokens::{CoseSign1, CoseTokenHeaders};
 
 /// `threshold-share-claims = { "session-id": session-id, group: device-id,
 /// share: bstr, issuer: device-id, "issuer-key": identity-key }`.
@@ -243,7 +243,7 @@ pub async fn verify_share_envelope(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wire_mesh_core::adapters::node_identity::NodeIdentity;
+    use wire_mesh_kernel::adapters::node_identity::NodeIdentity;
 
     #[tokio::test]
     async fn mint_then_verify_round_trips_and_the_claims_match() {

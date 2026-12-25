@@ -1,6 +1,6 @@
 //! Real, end-to-end proof that wire-mesh#177's DKG/reshare network
 //! orchestration (`wire_mesh_threshold::keygen_network`) is actually usable
-//! over `wire_mesh_core::domain::session::Session` -- not a loopback sender
+//! over `wire_mesh_tokio::domain::session::Session` -- not a loopback sender
 //! (`keygen_network`'s own `#[cfg(test)]` unit tests already cover that),
 //! but over real TCP connections, exactly the discipline
 //! `tests/session_runtime_network.rs` already established for threshold
@@ -36,12 +36,14 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use frost_ed25519::keys::KeyPackage;
-use wire_mesh_core::adapters::node_identity::NodeIdentity;
-use wire_mesh_core::adapters::TcpTransport;
-use wire_mesh_core::domain::session::{
-    HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
+use wire_mesh_kernel::adapters::node_identity::NodeIdentity;
+use wire_mesh_kernel::ports::{Connection, CoreError, Identity, OnConnection, Transport};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{
+    ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams,
 };
-use wire_mesh_core::ports::{Connection, CoreError, Identity, OnConnection, Transport};
+use wire_mesh_kernel::wire::tokens::CapabilityScope;
+use wire_mesh_kernel::wire::value::CanonicalMap;
 use wire_mesh_threshold::identity::ThresholdCoordinator;
 use wire_mesh_threshold::keygen_network::{
     compute_reshare_contribution, handle_keygen_confirm, handle_keygen_round1,
@@ -56,12 +58,10 @@ use wire_mesh_threshold::network::{
 use wire_mesh_threshold::nonce_store::InMemoryNonceStore;
 use wire_mesh_threshold::signing::{aggregate, build_signing_package};
 use wire_mesh_threshold::subject::{to_be_signed, ThresholdSubject};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{
-    ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams,
+use wire_mesh_tokio::adapters::TcpTransport;
+use wire_mesh_tokio::domain::session::{
+    HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
 };
-use wire_mesh_wire::tokens::CapabilityScope;
-use wire_mesh_wire::value::CanonicalMap;
 
 fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
@@ -76,7 +76,7 @@ fn manage_ok(fields: Vec<(&str, Vec<u8>)>) -> ManageOutcome {
         extra
             .insert(
                 key.to_owned(),
-                wire_mesh_wire::value::CborValue::Bytes(value),
+                wire_mesh_kernel::wire::value::CborValue::Bytes(value),
             )
             .expect("unique key");
     }
@@ -97,11 +97,7 @@ fn threshold_group_scope() -> CapabilityScope {
     }
 }
 
-/// Binds a fresh TCP loopback pair -- one side accepted via
-/// `Transport::listen`, the other dialled via `Transport::connect` -- so
-/// every connection this test uses exercises real TCP, never a hand-rolled
-/// test double. Mirrors `wire-mesh-core`'s own `session.rs` test helper of
-/// the same name (private to that module, so reproduced here).
+/// A fresh TCP loopback pair, one side accepted with `Transport::listen` and the other dialled with `Transport::connect`, so every connection this test uses is real TCP.
 async fn tcp_pair(transport: &TcpTransport) -> (Box<dyn Connection>, Box<dyn Connection>) {
     let (accepted_tx, mut accepted_rx) =
         tokio::sync::mpsc::unbounded_channel::<Box<dyn Connection>>();
@@ -135,7 +131,7 @@ impl ManageRequestSender for DeviceSender {
         target: DeviceId,
         command: ManageCommand,
         scope: CapabilityScope,
-        token: Option<wire_mesh_wire::tokens::CoseSign1>,
+        token: Option<wire_mesh_kernel::wire::tokens::CoseSign1>,
     ) -> Result<ManageOutcome, CoreError> {
         let session = self
             .sessions
@@ -677,9 +673,10 @@ async fn fresh_dkg_then_reshare_to_a_different_committee_then_sign_over_real_tcp
     // held any share before the reshare, so this is exactly "two devices
     // that never held a share together before the reshare" producing a
     // signature the ORIGINAL group key accepts. -------------------------
-    let group_device_id = wire_mesh_core::adapters::node_identity::derive_device_id_from_public_key(
-        &original_group_key,
-    );
+    let group_device_id =
+        wire_mesh_kernel::adapters::node_identity::derive_device_id_from_public_key(
+            &original_group_key,
+        );
 
     let (conn_ab3_dial, conn_ab3_accept) = tcp_pair(&transport).await;
     let (sign_session_a_to_b, _events) = Session::accept(conn_ab3_dial, [], HandlerRegistry::new())

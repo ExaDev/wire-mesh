@@ -8,19 +8,20 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use wire_mesh_core::adapters::{MonotonicClock, NodeIdentity, SystemClock, TcpTransport};
-use wire_mesh_core::domain::relay_channels::{RelayChannels, RelayOptions};
-use wire_mesh_core::domain::relay_client::{HubLink, RelayClient};
-use wire_mesh_core::domain::session::{
-    GossipConfig, HandlerRegistry, Session, SessionEvent, SessionOptions, HANDSHAKE_TIMEOUT,
-};
-use wire_mesh_core::ports::{Connection, Identity, Transport};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{
+use wire_mesh_kernel::adapters::{MonotonicClock, NodeIdentity, SystemClock};
+use wire_mesh_kernel::domain::relay_channels::{RelayChannels, RelayOptions};
+use wire_mesh_kernel::domain::relay_client::{HubLink, RelayClient};
+use wire_mesh_kernel::ports::{Connection, Identity, Transport};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{
     ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams,
 };
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
+use wire_mesh_tokio::adapters::TcpTransport;
+use wire_mesh_tokio::domain::session::{
+    GossipConfig, HandlerRegistry, Session, SessionEvent, SessionOptions, HANDSHAKE_TIMEOUT,
+};
 
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 pub type Outcome<T> = Result<T, Failure>;

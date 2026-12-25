@@ -3,17 +3,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use wire_mesh_core::domain::tokens::MAX_CHAIN_DEPTH;
-use wire_mesh_core::domain::{
-    verify_link, widening, Limits, RevocationCheck, TokenRejection, Widening,
-};
-use wire_mesh_core::ports::{Clock, Identity};
 #[cfg(feature = "invitations")]
 use wire_mesh_invite::{verify_device_certificate, CredentialRefusal};
-use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_kernel::domain::tokens::MAX_CHAIN_DEPTH;
+use wire_mesh_kernel::domain::{
+    verify_link, widening, Limits, RevocationCheck, TokenRejection, Widening,
+};
+use wire_mesh_kernel::ports::{Clock, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
 #[cfg(feature = "invitations")]
-use wire_mesh_wire::tokens::CoseSign1;
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
+use wire_mesh_kernel::wire::tokens::CoseSign1;
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb};
 
 use crate::freshness::{Freshness, Standing};
 use crate::gate::GateRefusal;

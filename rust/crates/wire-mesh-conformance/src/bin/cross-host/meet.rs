@@ -4,20 +4,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
-use wire_mesh_core::adapters::{
-    HolePunchConfig, HolePuncher, NodeIdentity, SystemClock, TcpTransport, WsTransport,
-};
-use wire_mesh_core::domain::direct_paths::{DirectOptions, PeerPolicy};
-use wire_mesh_core::domain::path_trace::{build_path_trace_command, path_trace_scope};
-use wire_mesh_core::domain::session::{
+use wire_mesh_kernel::adapters::{NodeIdentity, SystemClock};
+use wire_mesh_kernel::domain::path_trace::{build_path_trace_command, path_trace_scope};
+use wire_mesh_kernel::domain::{device_id_from_hex, device_id_to_hex};
+use wire_mesh_kernel::ports::{Identity, Transport};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{ManageOutcome, ManageParams};
+use wire_mesh_kernel::wire::value::CborValue;
+use wire_mesh_kernel::wire::{decode_frame, Frame};
+use wire_mesh_tokio::adapters::{HolePunchConfig, HolePuncher, TcpTransport, WsTransport};
+use wire_mesh_tokio::domain::direct_paths::{DirectOptions, PeerPolicy};
+use wire_mesh_tokio::domain::session::{
     HandlerRegistry, IncomingManageRequest, ManageRequestHandler, SessionEvent,
 };
-use wire_mesh_core::domain::{device_id_from_hex, device_id_to_hex};
-use wire_mesh_core::ports::{Identity, Transport};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageOutcome, ManageParams};
-use wire_mesh_wire::value::CborValue;
-use wire_mesh_wire::{decode_frame, Frame};
 
 use crate::hub::{Seen, Tapped};
 use crate::support::{
@@ -199,8 +198,8 @@ pub async fn meet(hub: &str, stun: &str, device: &str) -> Outcome<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wire_mesh_wire::encode_frame;
-    use wire_mesh_wire::transport::{GossipFrame, PingFrame, RelayDataFrame};
+    use wire_mesh_kernel::wire::encode_frame;
+    use wire_mesh_kernel::wire::transport::{GossipFrame, PingFrame, RelayDataFrame};
 
     #[test]
     fn only_what_the_hub_relays_counts_and_not_what_others_make_it_send() {

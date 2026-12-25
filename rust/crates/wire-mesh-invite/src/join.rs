@@ -3,14 +3,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use wire_mesh_core::adapters::NodeIdentity;
-use wire_mesh_core::domain::mint::MintError;
-use wire_mesh_core::domain::{HandlerRegistry, RevocationCheck, RevocationView, Session};
-use wire_mesh_core::ports::{Clock, CoreError, Identity};
+use wire_mesh_kernel::adapters::NodeIdentity;
+use wire_mesh_kernel::domain::mint::MintError;
+use wire_mesh_kernel::domain::{RevocationCheck, RevocationView};
+use wire_mesh_kernel::ports::{Clock, CoreError, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::ManageOutcome;
+use wire_mesh_kernel::wire::tokens::CoseSign1;
 use wire_mesh_relay::{dial, hand_on_relay_ticket, join_relay, JoinRelay};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::ManageOutcome;
-use wire_mesh_wire::tokens::CoseSign1;
+use wire_mesh_tokio::domain::{HandlerRegistry, Session};
 
 use crate::certificate::{issue_device_certificate, verify_device_certificate};
 use crate::command::{scope, Ask, Credentials};

@@ -3,17 +3,17 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use wire_mesh_core::adapters::NodeIdentity;
-use wire_mesh_core::domain::gossip_directory::{AdvertOutcome, GossipDirectory};
-use wire_mesh_core::domain::gossip_extensions::validate_gossip_extensions;
-use wire_mesh_core::domain::peer_advert::{verify_peer_advert, PeerAdvertVerdict};
-use wire_mesh_core::domain::room_path::bytes_to_hex;
-use wire_mesh_core::domain::self_advert::{
+use wire_mesh_kernel::adapters::NodeIdentity;
+use wire_mesh_kernel::domain::gossip_directory::{AdvertOutcome, GossipDirectory};
+use wire_mesh_kernel::domain::gossip_extensions::validate_gossip_extensions;
+use wire_mesh_kernel::domain::peer_advert::{verify_peer_advert, PeerAdvertVerdict};
+use wire_mesh_kernel::domain::room_path::bytes_to_hex;
+use wire_mesh_kernel::domain::self_advert::{
     build_self_advert, compute_topology_peers, TopologyInputs,
 };
-use wire_mesh_core::ports::Identity;
-use wire_mesh_wire::value::CborValue;
-use wire_mesh_wire::{decode_frame, Frame};
+use wire_mesh_kernel::ports::Identity;
+use wire_mesh_kernel::wire::value::CborValue;
+use wire_mesh_kernel::wire::{decode_frame, Frame};
 
 use super::obj::{Check, Obj};
 

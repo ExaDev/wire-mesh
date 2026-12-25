@@ -7,26 +7,28 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity, SystemClock, TlsTransport};
-use wire_mesh_core::domain::cose::sign_cose_sign1;
-use wire_mesh_core::domain::{
-    bytes_to_hex, HandlerRegistry, RevocationStore, RevocationView, Session, TokenRejection,
-};
-use wire_mesh_core::ports::{Clock, Identity, KeyValueStorage, ListenGuard, Transport};
 use wire_mesh_invite::{
     issue_device_certificate, join, renew, verify_device_certificate, verify_peer_grant, BookError,
     BookEvent, BookOptions, CredentialRefusal, Credentials, HeldRelay, Invitation, InvitationBook,
     InvitationHandler, InvitationState, Join, JoinError, Joined, NoGroups, Outcome, Purpose,
     Refusal, Removals, Route, Via, DEFAULT_CERTIFICATE_LIFETIME, INVITATION_VERB,
 };
+use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity, SystemClock};
+use wire_mesh_kernel::domain::cose::sign_cose_sign1;
+use wire_mesh_kernel::domain::{bytes_to_hex, RevocationStore, RevocationView, TokenRejection};
+use wire_mesh_kernel::ports::{Clock, Identity, KeyValueStorage, ListenGuard, Transport};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{
+    ManageCommand, ManageOutcome, ManageParams, RevocationEntry,
+};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
 use wire_mesh_relay::{
     dial, join_relay, mint_relay_grant, tls_identity, JoinRelay, Membership, RefusedToken, Relay,
     RelayOptions, RelaySettings,
 };
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageCommand, ManageOutcome, ManageParams, RevocationEntry};
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
+use wire_mesh_tokio::adapters::TlsTransport;
+use wire_mesh_tokio::domain::{HandlerRegistry, Session};
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 const DAY: Duration = DEFAULT_CERTIFICATE_LIFETIME;
@@ -495,7 +497,7 @@ fn secret_of(invitation: &Invitation) -> Vec<u8> {
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(invitation.to_text().as_bytes())
         .expect("base64");
-    let CborValue::Map(map) = wire_mesh_wire::decode_exact(&bytes).expect("cbor") else {
+    let CborValue::Map(map) = wire_mesh_kernel::wire::decode_exact(&bytes).expect("cbor") else {
         panic!("not a map");
     };
     match map.get(&CborValue::Text("secret".to_owned())) {
@@ -537,7 +539,7 @@ async fn a_device_without_a_valid_certificate_is_refused_and_leaves_the_invitati
     // The guest's own member says the device is no longer theirs.
     let withdrawn = Clean::new();
     let revoked = withdrawn.certificate().await;
-    let entry = wire_mesh_core::domain::mint::mint_revocation_entry(
+    let entry = wire_mesh_kernel::domain::mint::mint_revocation_entry(
         &*withdrawn.member,
         wire_mesh_invite::device_certificate_id(withdrawn.member.device_id(), &withdrawn.id()),
         SystemClock.now_unix_ms(),

@@ -3,13 +3,15 @@
 use std::collections::HashMap;
 
 use serde_json::{json, Value};
-use wire_mesh_core::domain::room_path::{
+use wire_mesh_kernel::domain::room_path::{
     bytes_from_hex, bytes_to_hex, dm_room_path, owner_named_room_path, parse_room_path,
     slug_room_name, ParsedRoomPath, RoomPathError,
 };
-use wire_mesh_wire::management::{ManageOutcome, ManageParams};
-use wire_mesh_wire::room_params::{CapabilityGrantOk, RoomJoinOk, RoomMember, RoomMembersOk};
-use wire_mesh_wire::{decode_frame, minicbor, Extra, Frame};
+use wire_mesh_kernel::wire::management::{ManageOutcome, ManageParams};
+use wire_mesh_kernel::wire::room_params::{
+    CapabilityGrantOk, RoomJoinOk, RoomMember, RoomMembersOk,
+};
+use wire_mesh_kernel::wire::{decode_frame, minicbor, Extra, Frame};
 
 use super::obj::{Check, Obj};
 
@@ -112,7 +114,7 @@ fn project_params(params: &ManageParams) -> Option<(&'static str, Value)> {
 /// The typed outcome of `shape` read from a decoded `manage-ok`, projected as the file records it.
 fn project_outcome(
     shape: &str,
-    ok: &wire_mesh_wire::management::ManageOk,
+    ok: &wire_mesh_kernel::wire::management::ManageOk,
 ) -> Result<Value, String> {
     match shape {
         "room-join-ok" => {
@@ -202,7 +204,7 @@ fn normalise(value: &Value) -> Value {
 
 fn reencode(shape: &str, wire: &[u8]) -> Check {
     let frame = decode_frame(wire).map_err(|e| e.to_string())?;
-    let encoded = wire_mesh_wire::encode_frame(&frame);
+    let encoded = wire_mesh_kernel::wire::encode_frame(&frame);
     super::report_first_divergence(wire, &encoded)?;
     // The typed value alone re-encodes to its own bytes: the type owns its encoding, not only the frame around it.
     match frame {

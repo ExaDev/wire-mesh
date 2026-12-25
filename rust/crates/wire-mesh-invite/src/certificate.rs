@@ -3,11 +3,11 @@
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use wire_mesh_core::domain::mint::{mint_capability_token, MintCapabilityToken, MintError};
-use wire_mesh_core::domain::RevocationCheck;
-use wire_mesh_core::ports::{Clock, Identity};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_kernel::domain::mint::{mint_capability_token, MintCapabilityToken, MintError};
+use wire_mesh_kernel::domain::RevocationCheck;
+use wire_mesh_kernel::ports::{Clock, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 
 use crate::credential::{verify_direct, CredentialRefusal};
 

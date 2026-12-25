@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use wire_mesh_core::domain::{
+use wire_mesh_kernel::domain::{
     is_supersedable_term, ClaimRefusal, CoordinatorClaim, CoordinatorElection, EvaluationOutcome,
 };
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::transport::CoordinatorFrame;
-use wire_mesh_wire::{decode_frame, Frame};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::transport::CoordinatorFrame;
+use wire_mesh_kernel::wire::{decode_frame, Frame};
 
 use super::obj::{Check, Obj};
 
