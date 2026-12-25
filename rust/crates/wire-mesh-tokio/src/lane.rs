@@ -1,4 +1,4 @@
-//! A connection this host dialled. A task of its own reads it from the moment it opens, so a close by the peer is seen when it happens and no answer is left unread for a later request to take.
+//! A connection this host opens streams on. A task reads it from the moment it opens, so a close by the peer is seen when it happens and no answer is left unread for a later request to take.
 
 use std::collections::BTreeMap;
 use std::pin::pin;
@@ -11,7 +11,7 @@ use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::AbortHandle;
 use tokio::time::{timeout, timeout_at, Instant};
 use wire_mesh_core::adapters::AuthenticatedStream;
-use wire_mesh_kernel::frame::{FramePayload, Greeting};
+use wire_mesh_kernel::frame::{FramePayload, Greeting, RelaySubFrame};
 
 use crate::connection::Shared;
 use crate::{read_kernel_frame, write_kernel_frame, Inbox};
@@ -38,6 +38,39 @@ fn end(shared: &StdMutex<State>, reason: String) {
     let mut state = state(shared);
     state.ended.get_or_insert(reason);
     state.pings.clear();
+}
+
+/// Where the task that reads a connection leaves what callers wait for. Dropping it ends the connection.
+#[derive(Debug)]
+pub(crate) struct Reading {
+    state: Arc<StdMutex<State>>,
+    announced: watch::Sender<Option<Greeting>>,
+}
+
+impl Reading {
+    /// Notes what the peer announced in its `HELLO`.
+    pub(crate) fn greeted(&self, greeting: Greeting) {
+        self.announced.send_replace(Some(greeting));
+    }
+
+    /// Notes that the peer answered the `PING` with `nonce`.
+    pub(crate) fn answered(&self, nonce: u64) {
+        if let Some(waiting) = state(&self.state).pings.remove(&nonce) {
+            // The caller may have given up waiting.
+            let _ = waiting.send(());
+        }
+    }
+
+    /// Notes why the connection ended. The first reason stands.
+    pub(crate) fn end(&self, reason: String) {
+        end(&self.state, reason);
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.end("the connection is no longer read".to_owned());
+    }
 }
 
 /// Reads the `HELLO` that `peer` must send before anything else. Fails too when it does not accept the encryption the connection runs on.
@@ -82,7 +115,8 @@ pub(crate) struct Lane {
     /// Held while a frame is written, so two callers' frames do not interleave.
     writing: AsyncMutex<()>,
     state: Arc<StdMutex<State>>,
-    reader: AbortHandle,
+    /// The task that reads the connection, when it is the lane's own.
+    reader: Option<AbortHandle>,
     /// What the peer announced, once it has. The reader drops the other half when the connection ends.
     greeting: watch::Receiver<Option<Greeting>>,
     /// How long [`Lane::settle`] lets the peer send nothing.
@@ -92,7 +126,9 @@ pub(crate) struct Lane {
 impl Drop for Lane {
     fn drop(&mut self) {
         // The reader holds the connection too, which closes only once both have let go.
-        self.reader.abort();
+        if let Some(reader) = &self.reader {
+            reader.abort();
+        }
     }
 }
 
@@ -104,26 +140,15 @@ impl Lane {
         inbox: Inbox,
         silence: Duration,
     ) -> Self {
-        let connection = Shared::new(connection);
-        let shared = Arc::new(StdMutex::new(State::default()));
-        let mut inbound = connection.clone();
-        let reading = Arc::clone(&shared);
-        let (announced, announcement) = watch::channel(None);
+        let (mut lane, mut inbound, reading) = Self::read_elsewhere(connection, silence);
         let reader = tokio::spawn(async move {
             match greeting(&mut inbound, peer).await {
-                Ok(greeting) => {
-                    announced.send_replace(Some(greeting));
-                }
-                Err(error) => return end(&reading, error.to_string()),
+                Ok(greeting) => reading.greeted(greeting),
+                Err(error) => return reading.end(error.to_string()),
             }
             let reason = loop {
                 match read_kernel_frame(&mut inbound).await {
-                    Ok(FramePayload::Pong { nonce, .. }) => {
-                        if let Some(waiting) = state(&reading).pings.remove(&nonce) {
-                            // The caller may have given up waiting.
-                            let _ = waiting.send(());
-                        }
-                    }
+                    Ok(FramePayload::Pong { nonce, .. }) => reading.answered(nonce),
                     Ok(
                         frame @ (FramePayload::StreamData { .. }
                         | FramePayload::StreamCredit { .. }
@@ -133,21 +158,54 @@ impl Lane {
                             break refusal.to_string();
                         }
                     }
+                    Ok(FramePayload::Relay(RelaySubFrame::Inbound {
+                        from_peer,
+                        circuit_id,
+                        ciphertext,
+                    })) => {
+                        let from = HostId(from_peer);
+                        inbox
+                            .circuits
+                            .take(peer, from, circuit_id, ciphertext)
+                            .await;
+                    }
                     Ok(FramePayload::Close { reason, .. }) => break reason,
                     Ok(_) => {}
                     Err(error) => break error.to_string(),
                 }
             };
-            end(&reading, reason);
-        })
-        .abort_handle();
-        Self {
-            connection,
+            reading.end(reason);
+        });
+        lane.reader = Some(reader.abort_handle());
+        lane
+    }
+
+    /// Takes over `connection`, which the caller reads. It must say through the [`Reading`] what callers of the lane wait for.
+    pub(crate) fn read_elsewhere(
+        connection: AuthenticatedStream,
+        silence: Duration,
+    ) -> (Self, Shared, Reading) {
+        let connection = Shared::new(connection);
+        let state = Arc::new(StdMutex::new(State::default()));
+        let (announced, greeting) = watch::channel(None);
+        let lane = Self {
+            connection: connection.clone(),
             writing: AsyncMutex::new(()),
-            state: shared,
-            reader,
-            greeting: announcement,
+            state: Arc::clone(&state),
+            reader: None,
+            greeting,
             silence,
+        };
+        (lane, connection, Reading { state, announced })
+    }
+
+    /// Returns once the peer has stopped answering. It is asked each time that long has passed.
+    pub(crate) async fn until_silent(&self) {
+        loop {
+            tokio::time::sleep(self.silence).await;
+            if self.settle().await.is_err() {
+                return;
+            }
         }
     }
 

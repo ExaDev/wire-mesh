@@ -8,9 +8,11 @@
 //! - Limits on what a peer can make this host hold and how long it can make it wait
 //! - Wire-level 1-RTT `0x0A STREAM_RESUME` reconnection after simulated NAT drops
 //! - Physical-underlay-only `PSK_*` transport guard refusing `"wg-*"` interfaces
-//! - UDP hole-punch candidate exchange & loopback echo probing + HRW blind relay fallback
+//! - UDP hole-punch candidate exchange & loopback echo probing
+//! - Circuits through a relay, on which two peers run the same TLS connection as over TCP
 //! - Implementation of `fabric_traits::MeshTransport`
 
+mod circuit;
 pub mod cluster_rpc;
 mod connection;
 mod events;
@@ -26,6 +28,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
+use circuit::Circuits;
 use connection::{suite_of, Outbox, Shared};
 use events::Events;
 use fabric_schema::cose::CoseSign1Envelope;
@@ -34,7 +37,7 @@ use fabric_schema::otel::W3cTraceContext;
 use fabric_traits::{
     FabricError, FabricResult, MeshTransport, QosClass, StreamHandle, TransportEvent,
 };
-use lane::Lane;
+use lane::{Lane, Reading};
 use patience::{read_body, write_frame, Limits, Probation, STRANGER_FRAME_LEN};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -48,8 +51,7 @@ use wire_mesh_core::ports::{Clock, CoreError};
 use wire_mesh_domains::DomainMux;
 use wire_mesh_kernel::cose::{CapabilityVerifier, CoseSign1, PublicKey, VerificationParams};
 use wire_mesh_kernel::frame::{
-    BinaryFrameHeader, FramePayload, GossipSubFrame, Greeting, Opcode, RelaySubFrame,
-    FRAME_HEADER_LEN,
+    BinaryFrameHeader, FramePayload, GossipSubFrame, Greeting, Opcode, FRAME_HEADER_LEN,
 };
 use wire_mesh_kernel::state::{
     compute_resume_mac, KernelAction, KernelEvent, MeshKernel, RELAY_AUDIENCE,
@@ -176,6 +178,7 @@ struct Inbox {
     kernel: Arc<StdMutex<MeshKernel>>,
     streams: Streams,
     events: Arc<Events>,
+    circuits: Arc<Circuits>,
 }
 
 impl Inbox {
@@ -283,6 +286,7 @@ pub struct TokioMeshTransport {
     connections: Arc<StdMutex<Connections>>,
     streams: Streams,
     events: Arc<Events>,
+    circuits: Arc<Circuits>,
     inbound_psk_oob: OobPskQueue,
     udp_socket: Arc<AsyncMutex<Option<Arc<UdpSocket>>>>,
     notify: Arc<Notify>,
@@ -312,6 +316,7 @@ impl TokioMeshTransport {
             connections: Arc::default(),
             streams: Arc::new(StdMutex::new(BTreeMap::new())),
             events: Arc::default(),
+            circuits: Arc::default(),
             inbound_psk_oob: Arc::new(StdMutex::new(VecDeque::new())),
             udp_socket: Arc::new(AsyncMutex::new(None)),
             notify: Arc::new(Notify::new()),
@@ -363,9 +368,10 @@ impl TokioMeshTransport {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether this host has a reason to keep a connection from `peer`: it was told of the peer, or has a stream with it or a circuit for it.
+    /// Whether this host has a reason to keep a connection from `peer`: it was told of the peer or asked for a circuit to it, or has a stream with it or a circuit for it.
     fn knows(&self, peer: HostId) -> bool {
         self.peers().contains_key(&peer)
+            || self.circuits.seeks(peer)
             || self.kernel().is_ok_and(|k| {
                 k.is_trusted(&peer.0)
                     || k.has_stream_with(&peer.0)
@@ -494,7 +500,7 @@ impl TokioMeshTransport {
         let connection = self.connection_started(peer_id, outbox.clone())?;
         let mut known = false;
         let served = tokio::select! {
-            served = self.serve_peer(&mut stream, &outbox, peer_id, &mut known) => Some(served),
+            served = self.serve_peer(&mut stream, &outbox, peer_id, &mut known, None) => Some(served),
             // The peer stopped taking frames, or has gone.
             _ = &mut writer => Some(Ok(())),
             () = connection.ended.notified() => None,
@@ -529,13 +535,14 @@ impl TokioMeshTransport {
         served
     }
 
-    /// Handles frames from `from_id` until the connection ends, or until one is refused, which is the error. A peer this host does not [know](Self::knows) is refused large frames, and refused altogether once its time is up. Sets `known` if it knew the peer at any point.
+    /// Handles frames from `from_id` until the connection ends, or until one is refused, which is the error. A peer this host does not [know](Self::knows) is refused large frames, and refused altogether once its time is up. Sets `known` if it knew the peer at any point. Leaves in `callers` what those who share the connection wait for.
     async fn serve_peer(
         &self,
         socket: &mut Shared,
         outbox: &Outbox,
         from_id: HostId,
         known: &mut bool,
+        callers: Option<&Reading>,
     ) -> FabricResult<()> {
         // The peer needs this before it opens a stream, so it does not wait for the peer's own.
         outbox.send(self.hello()).await?;
@@ -563,6 +570,7 @@ impl TokioMeshTransport {
                 Err(refusal) => return Err(refusal),
             };
             greeted = true;
+            let mut announced = None;
             if let FramePayload::Hello {
                 version,
                 cipher_suites,
@@ -574,6 +582,17 @@ impl TokioMeshTransport {
                     Greeting::from_peer(*version, cipher_suites.clone(), *capabilities_bits)
                         .map_err(|error| FabricError::Denied(error.to_string()))?;
                 socket.check_cipher(&greeting)?;
+                announced = Some(greeting);
+            }
+            if let Some(callers) = callers {
+                match &frame {
+                    FramePayload::Pong { nonce, .. } => callers.answered(*nonce),
+                    FramePayload::Close { reason, .. } => {
+                        callers.end(reason.clone());
+                        return Ok(());
+                    }
+                    _ => {}
+                }
             }
 
             if let FramePayload::Gossip(GossipSubFrame::Advert { signed_advert_cbor }) = &frame {
@@ -733,6 +752,10 @@ impl TokioMeshTransport {
                     _ => {}
                 }
             }
+            // Only now is it known to be the peer's own.
+            if let (Some(callers), Some(greeting)) = (callers, announced) {
+                callers.greeted(greeting);
+            }
             self.notify.notify_waiters();
         }
     }
@@ -808,12 +831,20 @@ impl TokioMeshTransport {
         self.peers().insert(peer_id, PeerLanes::new(addr));
     }
 
-    /// The connection to `peer_id` for `lane`, dialled now if there is none or the last one has ended. Only callers wanting the same lane wait for the dial.
+    /// The connection to `peer_id` for `lane`. While a relay carries one, that is the connection for every lane, since a peer asks for a circuit when there is no direct path.
     async fn get_or_connect_lane(
         &self,
         peer_id: HostId,
         lane: TrafficLane,
     ) -> FabricResult<Arc<Lane>> {
+        match self.circuits.lane_to(peer_id) {
+            Some(relayed) => Ok(relayed),
+            None => self.direct_lane(peer_id, lane).await,
+        }
+    }
+
+    /// The connection to `peer_id`'s own address for `lane`, dialled now if there is none or the last one has ended. Only callers wanting the same lane wait for the dial.
+    async fn direct_lane(&self, peer_id: HostId, lane: TrafficLane) -> FabricResult<Arc<Lane>> {
         let (addr, slot) = self
             .peers()
             .get(&peer_id)
@@ -855,6 +886,7 @@ impl TokioMeshTransport {
             kernel: Arc::clone(&self.kernel),
             streams: Arc::clone(&self.streams),
             events: Arc::clone(&self.events),
+            circuits: Arc::clone(&self.circuits),
         };
         let arc = Arc::new(Lane::new(connection, peer_id, inbox, self.limits.silence));
         *slot = Some(Arc::clone(&arc));
@@ -1217,32 +1249,18 @@ impl MeshTransport for TokioMeshTransport {
         Ok(self.events.take())
     }
 
+    /// Moves everything for `peer` to a circuit through `relay`, and returns once the connection over it is open. Takes one [token](Self::add_relay_token) for the relay, and the peer has to [attend](Self::attend_relay) it.
     async fn promote_emergency_relay(&self, peer: HostId, relay: HostId) -> FabricResult<()> {
-        let region = {
-            let k = self.kernel()?;
-            k.relay_hub
-                .registered_relays
-                .get(&relay.0)
-                .cloned()
-                .ok_or_else(|| {
-                    FabricError::Denied(
-                        "emergency relay absent or excluded by residency_allow".into(),
-                    )
-                })?
-        };
-
-        if let Ok(sock) = self
-            .get_or_connect_lane(peer, TrafficLane::Lane0Control)
-            .await
-        {
-            let frame = FramePayload::Relay(RelaySubFrame::Connect {
-                target_peer: relay.0,
-                region,
-                cap_cose1_cbor: vec![0xA0],
-            });
-            let _ = sock.write(&frame).await;
-        }
-
+        let region = self
+            .kernel()?
+            .relay_hub
+            .registered_relays
+            .get(&relay.0)
+            .cloned()
+            .ok_or_else(|| {
+                FabricError::Denied("emergency relay absent or excluded by residency_allow".into())
+            })?;
+        self.connect_through(relay, peer, region).await?;
         self.events.relay_promoted(peer, relay);
         Ok(())
     }

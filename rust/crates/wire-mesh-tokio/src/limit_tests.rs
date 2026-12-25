@@ -19,7 +19,9 @@ use wire_mesh_domains::DOMAIN_CORE_DATA;
 use wire_mesh_kernel::frame::{
     BinaryFrameHeader, FramePayload, GossipSubFrame, Opcode, RelaySubFrame, MAX_FRAME_BODY_LEN,
 };
-use wire_mesh_kernel::state::{MAX_STREAMS_FROM_PEER, MAX_STREAMS_PER_PEER, STREAM_BUFFER_BYTES};
+use wire_mesh_kernel::state::{
+    KernelEvent, MAX_STREAMS_FROM_PEER, MAX_STREAMS_PER_PEER, RELAY_AUDIENCE, STREAM_BUFFER_BYTES,
+};
 use wire_mesh_wire::identity::DeviceId;
 
 use crate::cluster_rpc::{read_rpc_frame, ClusterRpcNode, ClusterRpcOp, MAX_RPC_FRAME_LEN};
@@ -668,4 +670,43 @@ async fn a_call_to_a_peer_that_does_not_answer_ends_and_delays_no_quorum() {
     let call = writer.call_peer(silent, ClusterRpcOp::PeerPing, Vec::new());
     let ended = tokio::time::timeout(PATIENCE, call).await;
     assert!(ended.expect("the call never ended").is_err());
+}
+
+#[tokio::test]
+async fn a_circuit_the_relay_has_dropped_is_given_up() {
+    let (relay, address) = serving().await;
+    let id = relay.local_host_id();
+    let (asking, waiting) = (transport(), transport());
+    let peer = waiting.local_host_id();
+    for end in [&asking, &waiting] {
+        end.register_peer_addr(id, address).await;
+    }
+    relay.trust_peer(peer).unwrap();
+    waiting.attend_relay(id).await.unwrap();
+    asking.register_relay_offer(id, REGION.to_owned()).unwrap();
+    let expires = SystemClock.now_unix_ms() + 3_600_000;
+    let subject = asking.local_host_id();
+    let token = sign_stream_token(ISSUER, &issuer_key(), subject, RELAY_AUDIENCE, expires).unwrap();
+    asking.add_relay_token(id, &token).unwrap();
+    asking.promote_emergency_relay(peer, id).await.unwrap();
+    assert!(asking.circuits.lane_to(peer).is_some());
+
+    // What the relay does when the peer's connection ends, which it tells nobody.
+    relay
+        .kernel()
+        .unwrap()
+        .handle_event(KernelEvent::PeerDisconnected { peer: peer.0 });
+    let noticed = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let events = asking.poll_events().await.unwrap();
+            if events.iter().any(
+                |event| matches!(event, TransportEvent::PeerDisconnected { peer_id, .. } if *peer_id == peer),
+            ) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    noticed.await.expect("the circuit was kept");
+    assert!(asking.circuits.lane_to(peer).is_none());
 }

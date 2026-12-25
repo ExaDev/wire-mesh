@@ -2,7 +2,7 @@
 //! - Real TCP listener + 3-lane stream open & opaque `fabric/*` multiplexing
 //! - NAT-drop + 1-RTT keyed `0x0A STREAM_RESUME` replay over freshly reconnected TCP socket
 //! - Physical-underlay-only `PSK_*` guard refusing `wg-*` interfaces
-//! - UDP hole-punch loopback probe + `residency_allow` blind relay promotion
+//! - UDP hole-punch loopback probe + `residency_allow` on relay offers
 
 use std::net::SocketAddr;
 
@@ -157,7 +157,7 @@ async fn real_tcp_3lane_open_opaque_domain_and_nat_drop_stream_resume() {
 }
 
 #[tokio::test]
-async fn udp_hole_punch_and_residency_relay_promotion() {
+async fn udp_hole_punch_and_residency_allow() {
     let a = transport("uk-lon");
     let b = transport("uk-lon");
 
@@ -179,14 +179,11 @@ async fn udp_hole_punch_and_residency_relay_promotion() {
         a.register_relay_offer(HostId([9u8; 32]), "us-east".into()),
         Err(FabricError::Denied(_))
     ));
+    assert!(matches!(
+        a.promote_emergency_relay(HostId([2u8; 32]), HostId([9u8; 32]))
+            .await,
+        Err(FabricError::Denied(_))
+    ));
     a.register_relay_offer(HostId([8u8; 32]), "uk-lon".into())
         .unwrap();
-    a.promote_emergency_relay(HostId([2u8; 32]), HostId([8u8; 32]))
-        .await
-        .unwrap();
-    let evs = a.poll_events().await.unwrap();
-    assert!(evs.iter().any(|e| matches!(
-        e,
-        TransportEvent::RelayPromoted { relay_id, .. } if *relay_id == HostId([8u8; 32])
-    )));
 }
