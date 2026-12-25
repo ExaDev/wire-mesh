@@ -32,10 +32,20 @@ fn vector(file: &serde_json::Value, name: &str) -> Vec<u8> {
     unhex(file[name].as_str().unwrap_or_else(|| panic!("no {name}")))
 }
 
+/// The platform this runs on, as Cargo names it.
+fn host() -> String {
+    let output = Command::new("rustc").arg("-vV").output().unwrap();
+    let version = String::from_utf8(output.stdout).unwrap();
+    let host = version.lines().find_map(|line| line.strip_prefix("host: "));
+    host.unwrap().to_owned()
+}
+
 /// The golden envelopes of the fabric revision Cargo builds this against. Cargo checks a Git dependency out whole, so its repository's other files are beside its crates.
 fn fabric_vectors() -> serde_json::Value {
     let output = Command::new(env!("CARGO"))
         .args(["metadata", "--format-version=1", "--locked", "--offline"])
+        // A build downloads only what its own platform needs.
+        .args(["--filter-platform", &host()])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .unwrap();
