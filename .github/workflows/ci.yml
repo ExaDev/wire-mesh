@@ -102,6 +102,12 @@ jobs:
         with:
           workspaces: rust
 
+      # The macOS runner has no Go, which checks the Go SDK.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: stable
+          cache: false
+
       - name: Build
         working-directory: rust
         run: cargo build --locked --all-targets
