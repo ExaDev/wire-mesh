@@ -202,16 +202,6 @@ pub(crate) fn peer_provider() -> Arc<CryptoProvider> {
     provider_with(&PeerAead::ALL)
 }
 
-/// What a peer connection over QUIC may negotiate. QUIC protects its first packets with AES-128-GCM under keys anyone can derive (RFC 9001, section 5.2), so rustls requires that suite to be offered as well. It comes last, so two peers settle on one of the others.
-#[cfg(feature = "hole-punching")]
-fn quic_provider() -> Arc<CryptoProvider> {
-    let mut provider = CryptoProvider::clone(&peer_provider());
-    provider
-        .cipher_suites
-        .push(aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256);
-    Arc::new(provider)
-}
-
 /// What a connection to a server on the public web may negotiate, which has a certificate from an authority and is no peer.
 #[cfg(feature = "websocket")]
 pub(crate) fn web_provider() -> Arc<CryptoProvider> {
@@ -256,12 +246,52 @@ impl TlsTransport {
         self
     }
 
-    /// Makes configurations for QUIC.
-    #[cfg(feature = "hole-punching")]
+    /// Makes configurations for QUIC. It protects its first packets with AES-128-GCM under keys anyone can derive (RFC 9001, section 5.2), so rustls requires that suite to be offered as well. It comes last, so two peers settle on one of the others.
+    #[cfg(feature = "quic")]
     #[must_use]
     pub(crate) fn over_quic(mut self) -> Self {
-        self.provider = quic_provider();
+        let mut provider = CryptoProvider::clone(&self.provider);
+        provider
+            .cipher_suites
+            .push(aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256);
+        self.provider = Arc::new(provider);
         self
+    }
+
+    /// The device this proves it is.
+    #[cfg(all(test, feature = "quic"))]
+    pub(crate) fn device_id(&self) -> Result<DeviceId, CoreError> {
+        self.identity.device_id()
+    }
+
+    /// The configuration of a client that presents no certificate.
+    #[cfg(all(test, feature = "quic"))]
+    pub(crate) fn anonymous_client_config(&self) -> ClientConfig {
+        let verifier = Arc::new(PinningServerVerifier {
+            expected_peer: None,
+            provider: Arc::clone(&self.provider),
+        });
+        ClientConfig::builder_with_provider(Arc::clone(&self.provider))
+            .with_protocol_versions(PEER_VERSIONS)
+            .expect("versions")
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth()
+    }
+
+    /// A peer whose TLS offers only key exchanges a quantum computer could undo.
+    #[cfg(test)]
+    pub(crate) fn classical() -> Self {
+        let mut transport = Self::new(TlsIdentity::generate_p256());
+        transport.provider = Arc::new(CryptoProvider {
+            kx_groups: vec![
+                aws_lc_rs::kx_group::X25519,
+                aws_lc_rs::kx_group::SECP256R1,
+                aws_lc_rs::kx_group::SECP384R1,
+            ],
+            ..aws_lc_rs::default_provider()
+        });
+        transport
     }
 
     pub(crate) fn client_config(
@@ -702,7 +732,7 @@ impl ClientCertVerifier for PeerAuthClientVerifier {
     }
 }
 
-fn derive_peer_device_id(cert_der: &[u8]) -> Result<DeviceId, CoreError> {
+pub(crate) fn derive_peer_device_id(cert_der: &[u8]) -> Result<DeviceId, CoreError> {
     let raw_pubkey = extract_spki_public_key_bytes(cert_der)?;
     Ok(derive_device_id_from_public_key(&raw_pubkey))
 }
@@ -1176,20 +1206,6 @@ mod tests {
         );
     }
 
-    /// A peer whose TLS offers only key exchanges a quantum computer could undo.
-    fn classical() -> TlsTransport {
-        let mut transport = TlsTransport::new(TlsIdentity::generate_p256());
-        transport.provider = Arc::new(CryptoProvider {
-            kx_groups: vec![
-                aws_lc_rs::kx_group::X25519,
-                aws_lc_rs::kx_group::SECP256R1,
-                aws_lc_rs::kx_group::SECP384R1,
-            ],
-            ..aws_lc_rs::default_provider()
-        });
-        transport
-    }
-
     /// Both ends of an attempt by `client` to connect to `server`.
     async fn handshake(
         client: &TlsTransport,
@@ -1212,7 +1228,12 @@ mod tests {
     async fn a_peer_with_only_classical_key_exchange_is_refused_at_either_end() {
         let hybrid = || TlsTransport::new(TlsIdentity::generate_p256());
         // Two classical peers do reach each other, so a refusal below is for the key exchange.
-        assert!(handshake(&classical(), &classical()).await.0.is_ok());
+        assert!(
+            handshake(&TlsTransport::classical(), &TlsTransport::classical())
+                .await
+                .0
+                .is_ok()
+        );
 
         let (connected, accepted) = handshake(&hybrid(), &hybrid()).await;
         for end in [connected.expect("connect"), accepted.expect("accept")] {
@@ -1222,8 +1243,14 @@ mod tests {
                 rustls::NamedGroup::X25519MLKEM768
             );
         }
-        assert!(handshake(&classical(), &hybrid()).await.1.is_err());
-        assert!(handshake(&hybrid(), &classical()).await.0.is_err());
+        assert!(handshake(&TlsTransport::classical(), &hybrid())
+            .await
+            .1
+            .is_err());
+        assert!(handshake(&hybrid(), &TlsTransport::classical())
+            .await
+            .0
+            .is_err());
     }
 
     #[tokio::test]

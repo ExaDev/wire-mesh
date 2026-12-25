@@ -13,8 +13,10 @@ publish = false
 websocket = ["dep:webpki-roots"]
 # UDP multicast discovery of peers on the local network segment.
 lan-discovery = ["dep:socket2"]
+# The QUIC transport.
+quic = ["dep:quinn"]
 # Direct UDP paths between peers behind NATs: STUN, address probes and QUIC over the socket they opened.
-hole-punching = ["dep:hkdf", "dep:quinn", "dep:socket2"]
+hole-punching = ["quic", "dep:hkdf", "dep:socket2"]
 
 [dependencies]
 wire-mesh-kernel = { path = "../wire-mesh-kernel", features = ["cbor"] }
