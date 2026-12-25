@@ -119,11 +119,11 @@ jobs:
 
       - name: Build
         working-directory: rust
-        run: cargo build --locked --all-targets
+        run: cargo build --locked --all-targets --all-features
 
       - name: Test
         working-directory: rust
-        run: cargo test --locked --no-fail-fast -- --test-threads=2
+        run: cargo test --locked --all-features --no-fail-fast -- --test-threads=2
 
       - name: Generate the SDKs and use each against the golden vectors
         working-directory: rust
