@@ -15,12 +15,14 @@ use p256::ecdsa::{DerSignature, SigningKey as P256SigningKey};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::crypto::{
+    aws_lc_rs, verify_tls12_signature, verify_tls13_signature, CryptoProvider, SupportedKxGroup,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
     ClientConfig, DigitallySignedStruct, DistinguishedName, Error as RustlsError, ServerConfig,
-    SignatureScheme, SupportedProtocolVersion,
+    SignatureScheme, SupportedCipherSuite, SupportedProtocolVersion,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -164,10 +166,56 @@ pub struct TlsTransport {
     accept_handshake_timeout: std::time::Duration,
 }
 
-/// Returns the `ring` crypto provider without pulling in C/CMake post-quantum dependencies.
-#[allow(deprecated)]
-pub(crate) fn ring_crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+/// The one key exchange a peer connection uses. A peer that offers no post-quantum hybrid is refused, whichever end it is.
+const PEER_KEY_EXCHANGE: &dyn SupportedKxGroup = aws_lc_rs::kx_group::X25519MLKEM768;
+
+/// The TLS 1.3 authenticated encryption a peer connection may run on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerAead {
+    ChaCha20Poly1305,
+    Aes256Gcm,
+}
+
+impl PeerAead {
+    /// Every one, the most preferred first.
+    pub const ALL: [Self; 2] = [Self::Aes256Gcm, Self::ChaCha20Poly1305];
+
+    fn suite(self) -> SupportedCipherSuite {
+        match self {
+            Self::ChaCha20Poly1305 => aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            Self::Aes256Gcm => aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        }
+    }
+}
+
+/// What two peers may negotiate, offering `aeads`.
+fn provider_with(aeads: &[PeerAead]) -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        cipher_suites: aeads.iter().map(|aead| aead.suite()).collect(),
+        kx_groups: vec![PEER_KEY_EXCHANGE],
+        ..aws_lc_rs::default_provider()
+    })
+}
+
+/// What a peer connection may negotiate.
+pub(crate) fn peer_provider() -> Arc<CryptoProvider> {
+    provider_with(&PeerAead::ALL)
+}
+
+/// What a peer connection over QUIC may negotiate. QUIC protects its first packets with AES-128-GCM under keys anyone can derive (RFC 9001, section 5.2), so rustls requires that suite to be offered as well. It comes last, so two peers settle on one of the others.
+#[cfg(feature = "hole-punching")]
+fn quic_provider() -> Arc<CryptoProvider> {
+    let mut provider = CryptoProvider::clone(&peer_provider());
+    provider
+        .cipher_suites
+        .push(aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256);
+    Arc::new(provider)
+}
+
+/// What a connection to a server on the public web may negotiate, which has a certificate from an authority and is no peer.
+#[cfg(feature = "websocket")]
+pub(crate) fn web_provider() -> Arc<CryptoProvider> {
+    Arc::new(aws_lc_rs::default_provider())
 }
 
 impl TlsTransport {
@@ -181,7 +229,7 @@ impl TlsTransport {
             identity,
             require_client_cert: false,
             expected_server_peer: None,
-            provider: ring_crypto_provider(),
+            provider: peer_provider(),
             accept_handshake_timeout: ACCEPT_HANDSHAKE_TIMEOUT,
         }
     }
@@ -198,6 +246,21 @@ impl TlsTransport {
     #[must_use]
     pub fn with_expected_server_peer(mut self, peer: Option<DeviceId>) -> Self {
         self.expected_server_peer = peer;
+        self
+    }
+
+    /// Offers and accepts only `aeads` for authenticated streams.
+    #[must_use]
+    pub fn with_aeads(mut self, aeads: &[PeerAead]) -> Self {
+        self.provider = provider_with(aeads);
+        self
+    }
+
+    /// Makes configurations for QUIC.
+    #[cfg(feature = "hole-punching")]
+    #[must_use]
+    pub(crate) fn over_quic(mut self) -> Self {
+        self.provider = quic_provider();
         self
     }
 
@@ -250,25 +313,32 @@ impl TlsTransport {
         address: SocketAddr,
         expected: DeviceId,
     ) -> Result<AuthenticatedStream, CoreError> {
-        let config = self.client_config(Some(expected), AUTHENTICATED_VERSIONS)?;
         let socket = TcpStream::connect(address)
             .await
             .map_err(|e| CoreError::Transport(format!("connect to {address} failed: {e}")))?;
         let _ = socket.set_nodelay(true);
+        self.connect_over(socket, expected).await
+    }
+
+    /// [`Self::connect_authenticated`] over any `stream` of bytes to `expected`, such as one that a relay carries.
+    pub async fn connect_over(
+        &self,
+        stream: impl ByteStream + 'static,
+        expected: DeviceId,
+    ) -> Result<AuthenticatedStream, CoreError> {
+        let config = self.client_config(Some(expected), PEER_VERSIONS)?;
         let name = ServerName::try_from("wire-mesh.invalid")
             .map_err(|e| CoreError::Transport(format!("invalid TLS server name: {e}")))?;
         let stream = TlsConnector::from(Arc::new(config))
-            .connect(name, socket)
+            .connect(name, Box::new(stream) as Box<dyn ByteStream>)
             .await
-            .map_err(|e| {
-                CoreError::Transport(format!("TLS handshake with {address} failed: {e}"))
-            })?;
+            .map_err(|e| CoreError::Transport(format!("TLS handshake failed: {e}")))?;
         AuthenticatedStream::new(stream.into())
     }
 
     /// The accepting side of [`TlsTransport::connect_authenticated`]. It always requires a client certificate, whatever [`TlsTransport::require_client_cert`] was given.
     pub fn authenticated_acceptor(&self) -> Result<AuthenticatedAcceptor, CoreError> {
-        let config = self.server_config(true, AUTHENTICATED_VERSIONS)?;
+        let config = self.server_config(true, PEER_VERSIONS)?;
         Ok(AuthenticatedAcceptor {
             acceptor: TlsAcceptor::from(Arc::new(config)),
             handshake_timeout: self.accept_handshake_timeout,
@@ -276,8 +346,8 @@ impl TlsTransport {
     }
 }
 
-/// The versions [`AuthenticatedStream`] uses. A key exported from TLS 1.2 is bound to its connection only with an extension the peer may leave out.
-pub(crate) const AUTHENTICATED_VERSIONS: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
+/// The versions a peer connection uses. The post-quantum key exchange exists only in TLS 1.3, and a key exported from TLS 1.2 is bound to its connection only with an extension the peer may leave out.
+pub(crate) const PEER_VERSIONS: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
 
 /// Accepts connections from peers that prove an identity.
 #[derive(Clone)]
@@ -287,10 +357,14 @@ pub struct AuthenticatedAcceptor {
 }
 
 impl AuthenticatedAcceptor {
-    /// Completes the handshake on an accepted socket. Fails when the peer proves no identity, or does not finish in the time an accepted connection is given.
-    pub async fn accept(&self, socket: TcpStream) -> Result<AuthenticatedStream, CoreError> {
-        let _ = socket.set_nodelay(true);
-        let handshake = self.acceptor.accept(socket);
+    /// Completes the handshake on an accepted stream of bytes. Fails when the peer proves no identity, or does not finish in the time an accepted connection is given.
+    pub async fn accept(
+        &self,
+        stream: impl ByteStream + 'static,
+    ) -> Result<AuthenticatedStream, CoreError> {
+        let handshake = self
+            .acceptor
+            .accept(Box::new(stream) as Box<dyn ByteStream>);
         let stream = tokio::time::timeout(self.handshake_timeout, handshake)
             .await
             .map_err(|_| CoreError::Transport("TLS handshake timed out".to_owned()))?
@@ -299,15 +373,21 @@ impl AuthenticatedAcceptor {
     }
 }
 
+/// A stream of bytes that a peer connection can run over.
+pub trait ByteStream: AsyncRead + AsyncWrite + std::fmt::Debug + Send + Unpin {}
+
+impl<S: AsyncRead + AsyncWrite + std::fmt::Debug + Send + Unpin> ByteStream for S {}
+
 /// An encrypted byte stream between two peers that have each proved the key behind their device-id.
 #[derive(Debug)]
 pub struct AuthenticatedStream {
-    stream: TlsStream<TcpStream>,
+    stream: TlsStream<Box<dyn ByteStream>>,
     peer: DeviceId,
+    aead: PeerAead,
 }
 
 impl AuthenticatedStream {
-    fn new(stream: TlsStream<TcpStream>) -> Result<Self, CoreError> {
+    fn new(stream: TlsStream<Box<dyn ByteStream>>) -> Result<Self, CoreError> {
         let peer = stream
             .get_ref()
             .1
@@ -315,13 +395,24 @@ impl AuthenticatedStream {
             .and_then(|certs| certs.first())
             .map(|cert| derive_peer_device_id(cert.as_ref()))
             .ok_or_else(|| CoreError::Crypto("the peer presented no certificate".to_owned()))??;
-        Ok(Self { stream, peer })
+        let negotiated = stream.get_ref().1.negotiated_cipher_suite();
+        let aead = PeerAead::ALL
+            .into_iter()
+            .find(|aead| negotiated == Some(aead.suite()))
+            .ok_or_else(|| CoreError::Crypto("no known cipher was negotiated".to_owned()))?;
+        Ok(Self { stream, peer, aead })
     }
 
     /// The device-id the peer proved in the handshake.
     #[must_use]
     pub fn peer_device_id(&self) -> DeviceId {
         self.peer
+    }
+
+    /// The authenticated encryption the handshake settled on.
+    #[must_use]
+    pub fn aead(&self) -> PeerAead {
+        self.aead
     }
 
     /// A key only the two ends of this connection can derive (RFC 8446, section 7.5). Both get the same one for the same `label` and `context`, and another connection gives another key.
@@ -376,8 +467,7 @@ impl AsyncWrite for AuthenticatedStream {
 impl Transport for TlsTransport {
     async fn connect(&self, address: &str) -> Result<Box<dyn Connection>, CoreError> {
         let addr = parse_host_port(address, "tls://")?;
-        let config =
-            Arc::new(self.client_config(self.expected_server_peer, rustls::DEFAULT_VERSIONS)?);
+        let config = Arc::new(self.client_config(self.expected_server_peer, PEER_VERSIONS)?);
         let connector = TlsConnector::from(config);
         let stream = TcpStream::connect(addr)
             .await
@@ -408,8 +498,7 @@ impl Transport for TlsTransport {
         on_connection: OnConnection,
     ) -> Result<Box<dyn ListenGuard>, CoreError> {
         let addr = parse_host_port(address, "tls://")?;
-        let config =
-            Arc::new(self.server_config(self.require_client_cert, rustls::DEFAULT_VERSIONS)?);
+        let config = Arc::new(self.server_config(self.require_client_cert, PEER_VERSIONS)?);
         let acceptor = TlsAcceptor::from(config);
         let listener = TcpListener::bind(addr)
             .await
@@ -1060,7 +1149,7 @@ mod tests {
         assert!(connected.is_err(), "another key answered for the device-id");
 
         let anonymous = ClientConfig::builder_with_provider(Arc::clone(&client.provider))
-            .with_protocol_versions(AUTHENTICATED_VERSIONS)
+            .with_protocol_versions(PEER_VERSIONS)
             .expect("versions")
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(PinningServerVerifier {
@@ -1085,6 +1174,71 @@ mod tests {
             accepted.is_err(),
             "a client without a certificate was accepted"
         );
+    }
+
+    /// A peer whose TLS offers only key exchanges a quantum computer could undo.
+    fn classical() -> TlsTransport {
+        let mut transport = TlsTransport::new(TlsIdentity::generate_p256());
+        transport.provider = Arc::new(CryptoProvider {
+            kx_groups: vec![
+                aws_lc_rs::kx_group::X25519,
+                aws_lc_rs::kx_group::SECP256R1,
+                aws_lc_rs::kx_group::SECP384R1,
+            ],
+            ..aws_lc_rs::default_provider()
+        });
+        transport
+    }
+
+    /// Both ends of an attempt by `client` to connect to `server`.
+    async fn handshake(
+        client: &TlsTransport,
+        server: &TlsTransport,
+    ) -> (
+        Result<AuthenticatedStream, CoreError>,
+        Result<AuthenticatedStream, CoreError>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let acceptor = server.authenticated_acceptor().expect("acceptor");
+        let server_id = server.identity.device_id().expect("server id");
+        tokio::join!(client.connect_authenticated(address, server_id), async {
+            let (socket, _) = listener.accept().await.expect("accept");
+            acceptor.accept(socket).await
+        })
+    }
+
+    #[tokio::test]
+    async fn a_peer_with_only_classical_key_exchange_is_refused_at_either_end() {
+        let hybrid = || TlsTransport::new(TlsIdentity::generate_p256());
+        // Two classical peers do reach each other, so a refusal below is for the key exchange.
+        assert!(handshake(&classical(), &classical()).await.0.is_ok());
+
+        let (connected, accepted) = handshake(&hybrid(), &hybrid()).await;
+        for end in [connected.expect("connect"), accepted.expect("accept")] {
+            let group = end.stream.get_ref().1.negotiated_key_exchange_group();
+            assert_eq!(
+                group.expect("a key exchange").name(),
+                rustls::NamedGroup::X25519MLKEM768
+            );
+        }
+        assert!(handshake(&classical(), &hybrid()).await.1.is_err());
+        assert!(handshake(&hybrid(), &classical()).await.0.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_authenticated_stream_runs_only_on_an_aead_both_ends_offer() {
+        let offering =
+            |aeads: &[PeerAead]| TlsTransport::new(TlsIdentity::generate_p256()).with_aeads(aeads);
+        for aead in PeerAead::ALL {
+            let (connected, accepted) =
+                handshake(&offering(&[aead]), &offering(&PeerAead::ALL)).await;
+            assert_eq!(connected.expect("connect").aead(), aead);
+            assert_eq!(accepted.expect("accept").aead(), aead);
+        }
+        let [one, other] = PeerAead::ALL;
+        let (connected, accepted) = handshake(&offering(&[one]), &offering(&[other])).await;
+        assert!(connected.is_err() && accepted.is_err());
     }
 
     #[tokio::test]

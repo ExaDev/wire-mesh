@@ -25,7 +25,7 @@ use wire_mesh_wire::Frame;
 
 use crate::adapters::framing::FramedConnection;
 use crate::adapters::stun::{binding_request, mapped_address, TransactionId};
-use crate::adapters::tls_transport::{TlsIdentity, TlsTransport, AUTHENTICATED_VERSIONS};
+use crate::adapters::tls_transport::{TlsIdentity, TlsTransport, PEER_VERSIONS};
 use crate::domain::direct_paths::MAX_CANDIDATES;
 use crate::ports::{Connection, CoreError, PathAttempt, PathFinder, PunchTerms};
 
@@ -462,7 +462,7 @@ impl Punch {
             .ok_or_else(used_up)?
             .into_std()
             .map_err(|e| transport_error("the UDP socket could not be handed over", e))?;
-        let tls = TlsTransport::new(TlsIdentity::generate_p256());
+        let tls = TlsTransport::new(TlsIdentity::generate_p256()).over_quic();
         let transport = Arc::new(quic_transport()?);
         let endpoint = |server| {
             Endpoint::new(
@@ -475,7 +475,7 @@ impl Punch {
         };
         match reached {
             Reached::Connect(address) => {
-                let mut config = tls.client_config(None, AUTHENTICATED_VERSIONS)?;
+                let mut config = tls.client_config(None, PEER_VERSIONS)?;
                 config.alpn_protocols = vec![ALPN.to_vec()];
                 let config = QuicClientConfig::try_from(config)
                     .map_err(|e| CoreError::Crypto(e.to_string()))?;
@@ -493,7 +493,7 @@ impl Punch {
                 prove(connection, send, receive, tagger).await
             }
             Reached::Accept(heard) => {
-                let mut config = tls.server_config(false, AUTHENTICATED_VERSIONS)?;
+                let mut config = tls.server_config(false, PEER_VERSIONS)?;
                 config.alpn_protocols = vec![ALPN.to_vec()];
                 let config = QuicServerConfig::try_from(config)
                     .map_err(|e| CoreError::Crypto(e.to_string()))?;

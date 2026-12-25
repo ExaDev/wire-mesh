@@ -27,7 +27,9 @@ use crate::ports::{Connection, CoreError, ListenGuard, OnConnection, SourceTag, 
 #[cfg(feature = "tls")]
 use crate::adapters::node_identity::derive_device_id_from_public_key;
 #[cfg(feature = "tls")]
-use crate::adapters::tls_transport::{extract_spki_public_key_bytes, TlsIdentity};
+use crate::adapters::tls_transport::{
+    extract_spki_public_key_bytes, peer_provider, web_provider, TlsIdentity, PEER_VERSIONS,
+};
 
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -341,9 +343,13 @@ async fn connect_tls_for_ws(
         }
     }
 
-    let provider = crate::adapters::tls_transport::ring_crypto_provider();
+    let (provider, versions) = if expected_peer.is_some() {
+        (peer_provider(), PEER_VERSIONS)
+    } else {
+        (web_provider(), rustls::DEFAULT_VERSIONS)
+    };
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .map_err(|e| CoreError::Crypto(format!("wss tls config failed: {e}")))?;
     let config = if expected_peer.is_some() || danger_accept_invalid_certs {
         builder
@@ -391,9 +397,8 @@ fn build_ws_tls_acceptor(identity: &TlsIdentity) -> Result<tokio_rustls::TlsAcce
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use rustls::ServerConfig;
 
-    let provider = crate::adapters::tls_transport::ring_crypto_provider();
-    let config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+    let config = ServerConfig::builder_with_provider(peer_provider())
+        .with_protocol_versions(PEER_VERSIONS)
         .map_err(|e| CoreError::Crypto(format!("wss server config failed: {e}")))?
         .with_no_client_auth()
         .with_single_cert(
