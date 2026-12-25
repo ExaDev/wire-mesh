@@ -78,10 +78,6 @@ pub const ALLOWLIST: &[AllowRule] = &[
         reason: "task recipes that need network namespaces, apart from the root ones because a change to those redeploys the hosted hub",
     },
     AllowRule {
-        pattern: "rust/crates/wire-mesh-crosshost/justfile",
-        reason: "the simulated-NAT recipe, apart from the root ones because a change to those redeploys the hosted hub",
-    },
-    AllowRule {
         pattern: ".tool-versions",
         reason: "tool versions",
     },

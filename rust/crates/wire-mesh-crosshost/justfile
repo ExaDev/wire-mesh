@@ -1,5 +1,0 @@
-# Kept out of the root justfile, a change to which redeploys the hosted hub.
-
-# Open direct paths between peers behind simulated NATs, in network namespaces. Linux with nftables, as a user who can sudo.
-nat:
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --manifest-path ../../Cargo.toml --test nat -- --ignored --nocapture

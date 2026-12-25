@@ -1,17 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/wire-mesh",
     "crates/wire-mesh-wire",
     "crates/wire-mesh-core",
     "crates/wire-mesh-conformance",
     "crates/wire-mesh-threshold",
-    "crates/wire-mesh-threshold-wasm",
     "crates/wire-mesh-kernel",
     "crates/wire-mesh-bindings",
     "crates/wire-mesh-domains",
     "crates/wire-mesh-tokio",
-    "crates/wire-mesh-crosshost",
     "crates/wire-mesh-relay",
     "crates/wire-mesh-invite",
     "crates/wire-mesh-forward",

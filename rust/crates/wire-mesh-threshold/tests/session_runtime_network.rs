@@ -5,16 +5,8 @@
 //! TCP connections carrying real `manage-request`/`manage-response`
 //! frames through `wire_mesh_core::domain::session::Session`.
 //!
-//! `wire-mesh-core` is a normal ([dependencies]) dependency of this crate
-//! with its "net" feature off, so `wire-mesh-threshold-wasm`'s
-//! wasm32-unknown-unknown build never pulls in tokio's networking stack
-//! (see this crate's own Cargo.toml comment). This test file is built
-//! only for `cargo test`, which unifies this crate's own
-//! `[dev-dependencies]` (declaring `wire-mesh-core` with its default,
-//! "net"-on, features) into the test binary's dependency graph -- a
-//! unification that never reaches the wasm crate, since it depends on
-//! `wire-mesh-threshold` as an ordinary dependency and never builds this
-//! crate's own tests.
+//! The session runtime needs a networking stack, so it is a development
+//! dependency only: the crate itself also builds for `wasm32-unknown-unknown`.
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;

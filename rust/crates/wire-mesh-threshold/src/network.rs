@@ -8,10 +8,8 @@
 //! `ManageParams::Threshold*` variant (`wire-mesh-wire::threshold`, this
 //! issue's own Rust wire codec).
 //!
-//! This crate has no transport dependency of its own (see this crate's own
-//! `Cargo.toml` comment on why `wire-mesh-core`'s `net` feature stays off,
-//! required for `wire-mesh-threshold-wasm`'s `wasm32-unknown-unknown` build
-//! to succeed at all) -- [`ManageRequestSender`] is the transport-agnostic
+//! This crate has no transport dependency of its own, so that it builds for
+//! `wasm32-unknown-unknown` too: [`ManageRequestSender`] is the transport-agnostic
 //! contract a real binary's own TCP/relay-routed session implements,
 //! mirroring how `mesh-session.ts`'s `sendManageRequest`/
 //! `incomingManageRequests` play the identical role on the TypeScript side
