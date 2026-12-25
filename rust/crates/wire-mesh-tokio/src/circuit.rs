@@ -18,13 +18,16 @@ use wire_mesh_kernel::wire::identity::DeviceId;
 use crate::connection::Outbox;
 use crate::lane::Lane;
 use crate::patience::{STALL_LIMIT, STRANGER_FRAME_LEN};
-use crate::{core_error, Seen, TokioMeshTransport, TrafficLane, CLOSE_REFUSED};
+use crate::{core_error, Seen, TokioMeshTransport, TrafficLane, Way, CLOSE_REFUSED};
 
 /// How much of a circuit waits at this end in each direction, for TLS to read or for the relay to take.
 const CIRCUIT_BUFFER: usize = STRANGER_FRAME_LEN;
 
 /// The most bytes sent on a circuit in one frame: one whole TLS record (RFC 8446, section 5.2).
 const CIRCUIT_FRAME: usize = 5 + 16 * 1024 + 256;
+
+/// What a host sends empty data on to say that it takes circuits on the connection. A relay passes on nothing for a circuit it does not have.
+const NO_CIRCUIT: [u8; 16] = [0; 16];
 
 /// What a relay passed on from the peer at the other end of a circuit. An empty one announces the circuit.
 #[derive(Debug)]
@@ -155,7 +158,14 @@ impl TokioMeshTransport {
 
     /// Connects to `relay` and accepts the circuits it announces, so that a peer which cannot reach this host directly can through it. The relay must have been [registered](Self::register_peer_addr), and keeps the connection only if it trusts this host or a circuit uses it. Like a listener, this keeps the transport alive.
     pub async fn attend_relay(&self, relay: HostId) -> FabricResult<()> {
-        self.relay_lane(relay).await.map(drop)
+        let lane = self.relay_lane(relay).await?;
+        // This connection may be the only thing the relay ever hears from this host, and it could not tell it from one that measures the address.
+        lane.write(&FramePayload::Relay(RelaySubFrame::Data {
+            circuit_id: NO_CIRCUIT,
+            ciphertext: Vec::new(),
+        }))
+        .await?;
+        lane.settle().await
     }
 
     /// The connection circuits through `relay` are sent on.
@@ -317,7 +327,7 @@ impl TokioMeshTransport {
         let listed = Listed::new(&self.circuits, relay, peer, &lane);
         let mut seen = Seen::default();
         let served = tokio::select! {
-            served = self.serve_peer(&mut connection, &outbox, peer, &mut seen, Some(&reading)) => served,
+            served = self.serve_peer(&mut connection, &outbox, peer, &mut seen, Way::Circuit(&reading)) => served,
             // The relay says nothing when the peer goes, so only the peer's silence shows it.
             () = lane.until_silent() => Ok(()),
         };
