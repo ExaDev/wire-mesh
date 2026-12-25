@@ -889,12 +889,15 @@ impl ClusterRpcNode {
         origin: Origin,
     ) -> FabricResult<(ClusterRpcOp, Vec<u8>)> {
         let vk = self.lookup_verifying_key(&env.sender_host_id)?;
-        if let Origin::Peer(proved) = origin {
-            if proved != device_id_of(&vk) {
-                return Err(FabricError::Denied(
-                    "the connection did not authenticate the request's sender".into(),
-                ));
-            }
+        let is_sender = match origin {
+            Origin::Peer(proved) => proved == device_id_of(&vk),
+            #[cfg(unix)]
+            Origin::LocalSocket => true,
+        };
+        if !is_sender {
+            return Err(FabricError::Denied(
+                "the connection did not authenticate the request's sender".into(),
+            ));
         }
         verify_envelope(&env, &vk)?;
 
