@@ -27,9 +27,8 @@ use wire_mesh_kernel::ports::{
 };
 
 use crate::adapters::tls_transport::{
-    extract_spki_public_key_bytes, peer_provider, web_provider, TlsIdentity, PEER_VERSIONS,
+    peer_provider, PinningServerVerifier, TlsIdentity, PEER_VERSIONS,
 };
-use wire_mesh_kernel::adapters::node_identity::derive_device_id_from_public_key;
 
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -45,6 +44,8 @@ const CLOSE_PROTOCOL_ERROR: u16 = 1002;
 const CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
 
 /// Transport adapter carrying one CBOR `Frame` per binary WebSocket message.
+///
+/// `wss://` is TLS 1.3 with the `X25519MLKEM768` key exchange and no other, for a dial and a listener alike. Such a connection names the device at its far end only on a dial that [`Self::with_expected_server_peer`] pinned: the certificate of any other server says which host it is, or nothing, and a listener asks its clients for none.
 #[derive(Clone, Default)]
 pub struct WsTransport {
     tls_identity: Option<TlsIdentity>,
@@ -73,7 +74,7 @@ impl WsTransport {
         self
     }
 
-    /// Controls whether unpinned outbound `wss://` connections skip certificate verification (default `false`; explicit opt-in for testing only).
+    /// Controls whether unpinned outbound `wss://` connections accept a certificate from no authority, as long as the server proves its key and a device may have that key (default `false`; explicit opt-in for testing only).
     #[must_use]
     pub fn danger_accept_invalid_certs(mut self, accept: bool) -> Self {
         self.danger_accept_invalid_certs = accept;
@@ -141,7 +142,7 @@ impl Transport for WsTransport {
         })?;
 
         if parsed.is_tls {
-            let (tls_stream, peer_device_id) = connect_tls_for_ws(
+            let tls_stream = connect_tls_for_ws(
                 tcp,
                 &parsed.host_header,
                 self.expected_server_peer,
@@ -151,7 +152,8 @@ impl Transport for WsTransport {
             let (mut reader, mut writer) = tokio::io::split(tls_stream);
             client_handshake(&mut reader, &mut writer, &parsed.host_header, &parsed.path).await?;
             return Ok(Box::new(
-                WsConnection::from_split(reader, writer, true, peer_device_id).dialled(address),
+                WsConnection::from_split(reader, writer, true, self.expected_server_peer)
+                    .dialled(address),
             ));
         }
 
@@ -250,92 +252,26 @@ impl Drop for WsListenGuard {
     }
 }
 
+/// Runs TLS over `tcp` as the client. With `expected_peer` it completes only when the server is that device.
 async fn connect_tls_for_ws(
     tcp: TcpStream,
     host_header: &str,
     expected_peer: Option<DeviceId>,
     danger_accept_invalid_certs: bool,
-) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, Option<DeviceId>), CoreError> {
-    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
-    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-    use rustls::{
-        ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
-    };
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, CoreError> {
+    use rustls::pki_types::ServerName;
+    use rustls::{ClientConfig, RootCertStore};
     use tokio_rustls::TlsConnector;
 
-    #[derive(Debug)]
-    struct WsTlsVerifier {
-        expected: Option<DeviceId>,
-        provider: Arc<CryptoProvider>,
-    }
-    impl ServerCertVerifier for WsTlsVerifier {
-        fn verify_server_cert(
-            &self,
-            end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _server_name: &ServerName<'_>,
-            _ocsp_response: &[u8],
-            _now: UnixTime,
-        ) -> Result<ServerCertVerified, RustlsError> {
-            let raw = extract_spki_public_key_bytes(end_entity.as_ref())
-                .map_err(|e| RustlsError::General(e.to_string()))?;
-            let id = derive_device_id_from_public_key(&raw);
-            if let Some(expected) = self.expected {
-                if id != expected {
-                    return Err(RustlsError::General(
-                        "wss server certificate does not match expected device-id".to_owned(),
-                    ));
-                }
-            }
-            Ok(ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, RustlsError> {
-            verify_tls12_signature(
-                message,
-                cert,
-                dss,
-                &self.provider.signature_verification_algorithms,
-            )
-        }
-        fn verify_tls13_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, RustlsError> {
-            verify_tls13_signature(
-                message,
-                cert,
-                dss,
-                &self.provider.signature_verification_algorithms,
-            )
-        }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            self.provider
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
-    }
-
-    let (provider, versions) = if expected_peer.is_some() {
-        (peer_provider(), PEER_VERSIONS)
-    } else {
-        (web_provider(), rustls::DEFAULT_VERSIONS)
-    };
+    let provider = peer_provider();
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_protocol_versions(versions)
+        .with_protocol_versions(PEER_VERSIONS)
         .map_err(|e| CoreError::Crypto(format!("wss tls config failed: {e}")))?;
     let config = if expected_peer.is_some() || danger_accept_invalid_certs {
         builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(WsTlsVerifier {
-                expected: expected_peer,
+            .with_custom_certificate_verifier(Arc::new(PinningServerVerifier {
+                expected_peer,
                 provider,
             }))
             .with_no_client_auth()
@@ -358,25 +294,17 @@ async fn connect_tls_for_ws(
         ServerName::try_from(host_only.to_owned())
     }
     .map_err(|e| CoreError::Transport(format!("invalid server name: {e}")))?;
-    let tls_stream = TlsConnector::from(Arc::new(config))
+    TlsConnector::from(Arc::new(config))
         .connect(server_name, tcp)
         .await
-        .map_err(|e| CoreError::Transport(format!("wss TLS handshake failed: {e}")))?;
-    let peer_device_id = tls_stream
-        .get_ref()
-        .1
-        .peer_certificates()
-        .and_then(|certs| certs.first())
-        .and_then(|cert| extract_spki_public_key_bytes(cert.as_ref()).ok())
-        .map(|raw| derive_device_id_from_public_key(&raw));
-    Ok((tls_stream, peer_device_id))
+        .map_err(|e| CoreError::Transport(format!("wss TLS handshake failed: {e}")))
 }
 
 fn build_ws_tls_acceptor(identity: &TlsIdentity) -> Result<tokio_rustls::TlsAcceptor, CoreError> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use rustls::ServerConfig;
 
-    let config = ServerConfig::builder_with_provider(peer_provider())
+    let mut config = ServerConfig::builder_with_provider(peer_provider())
         .with_protocol_versions(PEER_VERSIONS)
         .map_err(|e| CoreError::Crypto(format!("wss server config failed: {e}")))?
         .with_no_client_auth()
@@ -385,6 +313,9 @@ fn build_ws_tls_acceptor(identity: &TlsIdentity) -> Result<tokio_rustls::TlsAcce
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_pkcs8_der.clone())),
         )
         .map_err(|e| CoreError::Crypto(format!("invalid wss TLS identity: {e}")))?;
+    // No connection rests on the keys of the one before it, as on the other transports.
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }
 
@@ -963,7 +894,11 @@ fn encode_base64(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::tls_transport::{small_order_server, ClientAuth, TlsTransport};
     use crate::domain::{HandlerRegistry, Session, SessionEvent};
+    use rustls::pki_types::ServerName;
+    use tokio::task::JoinHandle;
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
     use tokio_stream::StreamExt;
     use wire_mesh_kernel::wire::transport::{PingFrame, PongFrame};
 
@@ -1165,9 +1100,7 @@ mod tests {
 
     #[tokio::test]
     async fn wss_transport_allows_self_signed_cert_with_danger_accept_invalid_certs() {
-        let server_id = TlsIdentity::generate_p256();
-        let expected_server = server_id.device_id().expect("server id");
-        let server = WsTransport::new().with_tls_identity(server_id);
+        let server = WsTransport::new().with_tls_identity(TlsIdentity::generate_p256());
         let client = WsTransport::new().danger_accept_invalid_certs(true);
 
         let (tx, mut rx) = mpsc::unbounded_channel::<Box<dyn Connection>>();
@@ -1185,7 +1118,8 @@ mod tests {
             .connect(&format!("wss://{}", guard.address()))
             .await
             .expect("connect");
-        assert_eq!(client_conn.peer_device_id(), Some(expected_server));
+        // Whoever answers chooses that certificate, so it says nothing about who that is.
+        assert_eq!(client_conn.peer_device_id(), None);
         let mut server_conn = rx.recv().await.expect("accepted");
         let mut server_frames = server_conn.receive().expect("receive");
 
@@ -1194,6 +1128,134 @@ mod tests {
             .await
             .expect("send");
         assert_eq!(server_frames.next().await, Some(Frame::Ping(PingFrame)));
+    }
+
+    /// Serves one `wss://` connection with `config`. Returns the address to dial and how the TLS handshake ended.
+    async fn serve_once(config: rustls::ServerConfig) -> (String, JoinHandle<std::io::Result<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = format!("wss://{}", listener.local_addr().expect("address"));
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let serving = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let (mut reader, mut writer) = tokio::io::split(acceptor.accept(socket).await?);
+            server_handshake(&mut reader, &mut writer)
+                .await
+                .expect("WebSocket handshake");
+            Ok(())
+        });
+        (address, serving)
+    }
+
+    fn agreed_on_no_key_exchange(handshake: &std::io::Result<()>) -> bool {
+        let Err(error) = handshake else { return false };
+        let error = error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<rustls::Error>());
+        error
+            == Some(&rustls::Error::PeerIncompatible(
+                rustls::PeerIncompatible::NoKxGroupsInCommon,
+            ))
+    }
+
+    #[tokio::test]
+    async fn no_wss_dial_reaches_a_server_with_only_classical_key_exchange() {
+        for (server, classical) in [
+            (TlsTransport::new(TlsIdentity::generate_p256()), false),
+            (TlsTransport::classical(), true),
+        ] {
+            let device = server.device_id().expect("device");
+            for (dial, trusts_the_certificate) in [
+                // It sees the certificate, and refuses it, only once the two agree on a key exchange.
+                (WsTransport::new(), false),
+                (WsTransport::new().danger_accept_invalid_certs(true), true),
+                (
+                    WsTransport::new().with_expected_server_peer(Some(device)),
+                    true,
+                ),
+            ] {
+                let config = server
+                    .server_config(ClientAuth::Optional, PEER_VERSIONS)
+                    .expect("server");
+                let (address, serving) = serve_once(config).await;
+                let connected = dial.connect(&address).await.is_ok();
+                let handshake = serving.await.expect("server");
+                assert_eq!(
+                    agreed_on_no_key_exchange(&handshake),
+                    classical,
+                    "{handshake:?}"
+                );
+                assert_eq!(connected, trusts_the_certificate && !classical);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wss_listener_refuses_a_client_with_only_classical_key_exchange() {
+        let guard = WsTransport::new()
+            .with_tls_identity(TlsIdentity::generate_p256())
+            .listen("127.0.0.1:0", Arc::new(|_| {}))
+            .await
+            .expect("listen");
+        for (client, refused) in [
+            (TlsTransport::new(TlsIdentity::generate_p256()), false),
+            (TlsTransport::classical(), true),
+        ] {
+            let config = client.client_config(None, PEER_VERSIONS).expect("client");
+            let socket = TcpStream::connect(guard.address()).await.expect("dial");
+            let connected = TlsConnector::from(Arc::new(config))
+                .connect(
+                    ServerName::try_from("wire-mesh.invalid").expect("name"),
+                    socket,
+                )
+                .await;
+            assert_eq!(connected.is_err(), refused);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wss_dial_refuses_a_key_that_anyone_can_sign_with() {
+        for pinned in [true, false] {
+            let (config, device) = small_order_server();
+            let (address, _serving) = serve_once(config).await;
+            let dial = if pinned {
+                WsTransport::new().with_expected_server_peer(Some(device))
+            } else {
+                WsTransport::new().danger_accept_invalid_certs(true)
+            };
+            let Err(refused) = dial.connect(&address).await else {
+                panic!("connected with pinned: {pinned}");
+            };
+            let refused = refused.to_string();
+            assert!(refused.contains("small-order"), "{refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_connection_to_a_wss_listener_resumes_an_earlier_one() {
+        let guard = WsTransport::new()
+            .with_tls_identity(TlsIdentity::generate_p256())
+            .listen("127.0.0.1:0", Arc::new(|_| {}))
+            .await
+            .expect("listen");
+        let mut config = TlsTransport::new(TlsIdentity::generate_p256())
+            .client_config(None, PEER_VERSIONS)
+            .expect("client");
+        config.resumption = rustls::client::Resumption::in_memory_sessions(8);
+        let connector = TlsConnector::from(Arc::new(config));
+        for _ in 0..2 {
+            let socket = TcpStream::connect(guard.address()).await.expect("dial");
+            let name = ServerName::try_from("wire-mesh.invalid").expect("name");
+            let stream = connector.connect(name, socket).await.expect("connect");
+            assert_eq!(
+                stream.get_ref().1.handshake_kind(),
+                Some(rustls::HandshakeKind::Full)
+            );
+            // Reading the answer also takes in any ticket, which a server sends ahead of its first data.
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            client_handshake(&mut reader, &mut writer, "wire-mesh.invalid", "/")
+                .await
+                .expect("WebSocket handshake");
+        }
     }
 
     #[tokio::test]
