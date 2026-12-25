@@ -9,31 +9,25 @@ use ed25519_dalek::SigningKey;
 use fabric_schema::identity::HostId;
 use fabric_traits::{MeshTransport, TransportEvent};
 use frost_ed25519::keys::KeyPackage;
-use wire_mesh_core::adapters::tls_transport::TlsIdentity;
-use wire_mesh_core::adapters::{
-    MemoryStorage, NodeIdentity, SystemClock, TcpTransport, TlsTransport,
-};
-use wire_mesh_core::domain::bulk::{
-    bulk_ack_seq_key, transfer_id_from_slice, verify_stored_transfer_digest, BulkConnection,
-    BulkOfferDecision, BulkOfferHandler, BulkReceiver, SessionBulkLink, BULK_WRITE_CAPABILITY,
-};
-use wire_mesh_core::domain::data_sync::{
-    handle_data_entries, handle_data_have, handle_data_request, head_seq_for, read_entries,
-    DataEntriesOutcome,
-};
-use wire_mesh_core::domain::mint::{mint_capability_token, MintCapabilityToken};
-use wire_mesh_core::domain::revocation::{RevocationStore, RevocationView};
-use wire_mesh_core::domain::session::{
-    BulkFrame, DataFrame, HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
-    SessionEvent,
-};
-use wire_mesh_core::domain::stream::{ByteStream, StreamError, StreamEvent, StreamExit};
-use wire_mesh_core::domain::tokens::{verdict_authorises, verify_capability_token, TokenVerdict};
-use wire_mesh_core::ports::{Clock, Connection, CoreError, Identity, KeyValueStorage, Transport};
 use wire_mesh_group::{
     Credential, Exchange, ExchangeHandler, Federation, Freshness, Gate, GateRefusal, Group,
     GroupId, GroupStore, Record, Right, Rules, Signer, Source, GROUP_RECORDS_VERB,
 };
+use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity, SystemClock};
+use wire_mesh_kernel::domain::data_sync::{
+    handle_data_entries, handle_data_have, handle_data_request, head_seq_for, read_entries,
+    DataEntriesOutcome,
+};
+use wire_mesh_kernel::domain::mint::{mint_capability_token, MintCapabilityToken};
+use wire_mesh_kernel::domain::revocation::{RevocationStore, RevocationView};
+use wire_mesh_kernel::domain::tokens::{verdict_authorises, verify_capability_token, TokenVerdict};
+use wire_mesh_kernel::ports::{Clock, Connection, CoreError, Identity, KeyValueStorage, Transport};
+use wire_mesh_kernel::wire::data::DataRequestFrame;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{ManageCommand, ManageOutcome, ManageParams};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_kernel::wire::value::CborValue;
+use wire_mesh_kernel::wire::Frame;
 use wire_mesh_threshold::keygen_network::{
     handle_keygen_confirm, handle_keygen_round1, handle_keygen_round2, run_fresh_threshold_dkg,
     KeygenRoundCollectors, RunFreshThresholdDkg,
@@ -43,14 +37,19 @@ use wire_mesh_threshold::network::{
     THRESHOLD_KEYGEN_VERB, THRESHOLD_SIGN_VERB,
 };
 use wire_mesh_threshold::nonce_store::InMemoryNonceStore;
+use wire_mesh_tokio::adapters::tls_transport::TlsIdentity;
+use wire_mesh_tokio::adapters::{TcpTransport, TlsTransport};
+use wire_mesh_tokio::domain::bulk::{
+    bulk_ack_seq_key, transfer_id_from_slice, verify_stored_transfer_digest, BulkConnection,
+    BulkOfferDecision, BulkOfferHandler, BulkReceiver, SessionBulkLink, BULK_WRITE_CAPABILITY,
+};
+use wire_mesh_tokio::domain::session::{
+    BulkFrame, DataFrame, HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
+    SessionEvent,
+};
+use wire_mesh_tokio::domain::stream::{ByteStream, StreamError, StreamEvent, StreamExit};
 use wire_mesh_tokio::stream_token::sign_stream_token;
 use wire_mesh_tokio::TokioMeshTransport;
-use wire_mesh_wire::data::DataRequestFrame;
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageCommand, ManageOutcome, ManageParams};
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
-use wire_mesh_wire::value::CborValue;
-use wire_mesh_wire::Frame;
 
 use crate::support::{
     device_from, direct_session, eventually, join_hub, node_scope, ok, refused, sha256, shifted,
@@ -589,7 +588,7 @@ impl Driver {
                 let token = mint_capability_token(MintCapabilityToken {
                     identity: node.identity.as_ref(),
                     clock: &SystemClock,
-                    token_id: wire_mesh_core::domain::bulk::random_transfer_id().to_vec(),
+                    token_id: wire_mesh_tokio::domain::bulk::random_transfer_id().to_vec(),
                     bearer: peer.ok_or("the caller is not authenticated")?,
                     capability: CapabilityVerb(GRANTED_VERB.to_owned()),
                     scope: CapabilityScope {

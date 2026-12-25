@@ -1,24 +1,27 @@
 # rust/
 
-The Rust implementation of wire-mesh. Its core crate mirrors the generated/ports/adapters/domain split of the TypeScript core, whose source is kept at [`wire-mesh@3.6.37`](https://github.com/ExaDev/wire-mesh/tree/wire-mesh%403.6.37/ts) and which is what comments here mean by "the TypeScript core".
+The Rust implementation of wire-mesh. `wire-mesh-kernel` and `wire-mesh-tokio` between them mirror the generated/ports/adapters/domain split of the TypeScript core, whose source is kept at [`wire-mesh@3.6.37`](https://github.com/ExaDev/wire-mesh/tree/wire-mesh%403.6.37/ts) and which is what comments here mean by "the TypeScript core".
 
 ```
 crates/
-  wire-mesh-wire/              The CDDL model + CDE codec. One hand-written module per CDDL rule family
-                               (identity, handshake, tokens, transport, management, streaming, exec,
-                               data, discovery, frame, bulk, room, secure-channel, threshold, webrtc)
-                               plus the CborValue/CanonicalMap DOM for every `any` and open-map
-                               position. No async, crypto or serde dependencies.
-  wire-mesh-core/              Ports (Transport, KeyValueStorage, Identity, Clock), full domain parity
-                               (handshake negotiation, capability-token minting/verification/predicates,
-                               RevocationView and persistent RevocationStore, capability.request and
-                               capability.grant, RelayHub with AdvertExtensionPolicy and HubMailbox,
-                               RelayClient and end-to-end secure channel, core/bulk resumable transfers,
-                               core/data sync, coordinator election, peer-advert and GossipDirectory,
-                               rooms/paths/rekeying, erasure coding and shard manifests, Session runtime
-                               with reconnect), and adapters (MemoryStorage, atomic durable FsStorage,
-                               Tokio TCP, mutual-TLS TlsTransport, WebSocket WsTransport, UDP multicast
-                               LanDiscovery, UDP hole punching with a STUN responder, clocks, Ed25519/ES256 NodeIdentity).
+  wire-mesh-kernel/            The logic of both protocols, with no socket, file or runtime.
+                               Always there, and no_std: the fixed-binary format of hosts (frames, COSE
+                               envelopes, a state machine), pinned by conformance/kernel-vectors.json.
+                               With the "cbor" feature, the CBOR protocol of devices, rooms and hubs:
+                               wire (the CDDL model and CDE codec, one hand-written module per CDDL rule
+                               family), ports (Transport, KeyValueStorage, Identity, Clock), domain
+                               (handshake negotiation, capability tokens, revocation, RelayHub and
+                               HubMailbox, RelayClient and the end-to-end secure channel, core/data sync,
+                               coordinator election, gossip, rooms, erasure coding) and the adapters that
+                               need no I/O (MemoryStorage, clocks, Ed25519/ES256 NodeIdentity).
+                               The two are not interoperable.
+  wire-mesh-tokio/             Both protocols on Tokio: TokioMeshTransport, which carries the kernel format
+                               over mutual TLS, with cluster RPC; and for the CBOR protocol the Session
+                               runtime with reconnect, streams, core/bulk resumable transfers,
+                               capability.request and capability.grant, and the adapters that do I/O
+                               (atomic durable FsStorage, TCP, mutual-TLS TlsTransport, WebSocket
+                               WsTransport, UDP multicast LanDiscovery, UDP hole punching with a STUN
+                               responder).
   wire-mesh-threshold/         FROST(Ed25519, SHA-512) threshold signing (RFC 9591) among a
                                person's own devices, wrapping the audited frost-ed25519 and
                                frost-core crates: distributed key generation, proactive resharing,
@@ -28,11 +31,7 @@ crates/
                                conformance/spec and the frozen vectors in conformance/*.v1.json, and the
                                cross-host binary, which runs every module between separate machines and
                                reports which work (see Checking across machines).
-  wire-mesh-kernel/            A separate, fixed-binary wire format: frames, COSE envelopes and a
-                               state machine with no I/O, pinned by conformance/kernel-vectors.json.
-                               Not interoperable with the CBOR protocol above.
   wire-mesh-domains/           Domain multiplexing for kernel streams.
-  wire-mesh-tokio/             The kernel format over mutual TLS on Tokio TCP, with cluster RPC.
   wire-mesh-relay/             A relay any peer can switch on, serving only the devices it granted and those they
                                gave a ticket, as a library and a program (see A relay of your own).
   wire-mesh-invite/            Private invitations redeemed once, peer grants between members, and device
@@ -87,7 +86,7 @@ A hub also listens on the next port and a node on the next two. They answer anyo
 
 ## Direct paths
 
-A session over a relay hub can move what it exchanges with a peer onto a direct path, so the relay carries only what arranges it. Build `wire-mesh-core` with `hole-punching` and give the session `SessionOptions::direct_paths`: a `HolePuncher`, a policy that names the peers that may know this node's addresses, and a clock. An attempt starts when the session sends to such a peer, `SessionEvent::DirectPathOpened` says that it succeeded, and nothing about sending changes. Between routers that give every destination another port, or where UDP is blocked, no path opens and the relay carries on. If a path ends, waiting requests and streams with the peer fail as they do when a connection ends, and new ones go through the relay. A bulk transfer waits for its ack timeout unless the application tells its sender the connection ended, and can then be resumed.
+A session over a relay hub can move what it exchanges with a peer onto a direct path, so the relay carries only what arranges it. Build `wire-mesh-tokio` with `hole-punching` and give the session `SessionOptions::direct_paths`: a `HolePuncher`, a policy that names the peers that may know this node's addresses, and a clock. An attempt starts when the session sends to such a peer, `SessionEvent::DirectPathOpened` says that it succeeded, and nothing about sending changes. Between routers that give every destination another port, or where UDP is blocked, no path opens and the relay carries on. If a path ends, waiting requests and streams with the peer fail as they do when a connection ends, and new ones go through the relay. A bulk transfer waits for its ack timeout unless the application tells its sender the connection ended, and can then be resumed.
 
 A node behind a NAT learns its outside address from a STUN server, and none is asked unless it is configured. A relay of your own answers STUN on the UDP port of its own number, as `cross-host hub` does, so a member outside the relay's own network can name the relay itself. To a member on the same network as the relay it shows only the address it has there, so such a member needs a STUN server beyond its router to meet anyone elsewhere. `StunResponder` is the part that answers.
 
@@ -219,7 +218,7 @@ The `Deploy hub` workflow (`.github/workflows/deploy-hub.yml`) does this when th
 
 ## Publishing
 
-`wire-mesh-wire`, `wire-mesh-core` and `wire-mesh-threshold` are published to crates.io, in that order, and every other workspace crate is private with `publish = false`. All publishable crates share `[workspace.package].version` and declare matching sibling path+version constraints so multi-crate packaging and `cargo-deny` (`wildcards = "deny"`) succeed cleanly.
+`wire-mesh-kernel` and `wire-mesh-threshold` are published to crates.io, in that order, and every other workspace crate is private with `publish = false`. All publishable crates share `[workspace.package].version` and declare matching sibling path+version constraints so multi-crate packaging and `cargo-deny` (`wildcards = "deny"`) succeed cleanly.
 
 CI verifies packaging on every run in the `crates` job of `.github/workflows/ci.yml` using `cargo metadata --locked --no-deps --format-version 1` and `jq` (checking that all publishable crates share `[workspace.package].version` and matching sibling path dependency constraints, and ordering them topologically), followed by `cargo package --locked --list` and `cargo publish --locked --dry-run`. Actual uploads run in `publish-crates` on `refs/tags/v*` pushes and manual `workflow_dispatch` runs using OIDC trusted publishing (`rust-lang/crates-io-auth-action`), querying `https://index.crates.io` with `curl` and `jq` so only versions not yet on crates.io are published in dependency order with `cargo publish --locked`. Because crates.io trusted publishing configures crates that already exist (or pending publishers), perform a one-time initial crates.io registration and first publish with an API token (or register a pending publisher) and configure each crate's trusted publisher for `ExaDev/wire-mesh` and `ci.yml` before `publish-crates` can upload releases automatically.
 
@@ -227,13 +226,13 @@ CI verifies packaging on every run in the `crates` job of `.github/workflows/ci.
 
 ## Known upstream quirk (flagged, worked around)
 
-The frozen `tokens.v1.json` protected headers encode the RFC 9052 `alg`/`kid` labels as *text* keys `"1"`/`"4"` (bytes `0x61 0x31`/`0x61 0x34`), not the CDDL's integer labels 1/4 (`0x01`/`0x04`) — a JS-object-key quirk from the vector generator. The wire crate accepts both forms on decode (`HeaderLabel::Int` vs `HeaderLabel::Text`), but only the integer form is canonical for *emitted* tokens: `CoseTokenHeaders`'s typed `alg`/`kid` fields populate from integer labels and re-emit as integer labels, while a text form decodes into `extra` verbatim so byte-exact round-tripping still holds. The vector generator should eventually be fixed to emit true integer labels and re-frozen; worth doing before more implementations hard-code the quirk.
+The frozen `tokens.v1.json` protected headers encode the RFC 9052 `alg`/`kid` labels as *text* keys `"1"`/`"4"` (bytes `0x61 0x31`/`0x61 0x34`), not the CDDL's integer labels 1/4 (`0x01`/`0x04`) — a JS-object-key quirk from the vector generator. The codec accepts both forms on decode (`HeaderLabel::Int` vs `HeaderLabel::Text`), but only the integer form is canonical for *emitted* tokens: `CoseTokenHeaders`'s typed `alg`/`kid` fields populate from integer labels and re-emit as integer labels, while a text form decodes into `extra` verbatim so byte-exact round-tripping still holds. The vector generator should eventually be fixed to emit true integer labels and re-frozen; worth doing before more implementations hard-code the quirk.
 
 ## Scope and deferrals
 
-`wire-mesh-core` now has full protocol and adapter parity with the TypeScript core across transport adapters (Tokio `TcpTransport`, mutual-TLS `TlsTransport`, which speaks only TLS 1.3 with the `X25519MLKEM768` key exchange, with pure-Rust P-256 X.509/PKCS#8 identities and `DeviceId` pinning, `WsTransport` for RFC 6455 `ws://` and `wss://`, and feature-gated UDP IPv4 multicast `LanDiscovery`), storage (in-memory `MemoryStorage` and atomic durable `FsStorage` with temp-file staging, `sync_all`, rename and parent directory sync), handshake negotiation (version min plus order-independent domain intersection, retired `core/federation` rejected distinctly), capability tokens (COSE_Sign1 per RFC 9052 `Sig_structure`, self-certifying `sha256(device-id)` check, minting with narrowing/expiry-clamping, `predicates` evaluation, `RevocationView` and `KeyValueStorage`-backed `RevocationStore` persistence, plus `capability.request` and `capability.grant` primitives), gossiped peer-advert verification and `GossipDirectory`, `RelayHub` (with `AdvertExtensionPolicy` filtering, `HubMailbox` store-and-forward, uplink chaining and connection state export/restore), `RelayClient` and end-to-end `secure_channel`, `core/bulk` resumable SHA-256-verified transfers (`BulkSender`/`BulkReceiver`/`SliceBulkSource`/`FileBulkSource`/`StoredTransferSource`/`SessionBulkLink`), `core/data` sync, `CoordinatorElection` (term and lowest-device-id tiebreak), rooms (`room_path`, `room_token_verification`, `room` notices, `group_key` rekeying), erasure coding and shard manifests byte-identical with TypeScript, threshold signing (`wire-mesh-threshold`), and the `Session` runtime (`HandlerRegistry`, semaphore-bounded manage dispatch, `path.trace`, `topology.get`, `version.get`, `ReconnectPolicy` and `dial_with_reconnect`). What remains schema-only or deferred:
+`wire-mesh-kernel` and `wire-mesh-tokio` have full protocol and adapter parity with the TypeScript core across transport adapters (Tokio `TcpTransport`, mutual-TLS `TlsTransport`, which speaks only TLS 1.3 with the `X25519MLKEM768` key exchange, with pure-Rust P-256 X.509/PKCS#8 identities and `DeviceId` pinning, `WsTransport` for RFC 6455 `ws://` and `wss://`, and feature-gated UDP IPv4 multicast `LanDiscovery`), storage (in-memory `MemoryStorage` and atomic durable `FsStorage` with temp-file staging, `sync_all`, rename and parent directory sync), handshake negotiation (version min plus order-independent domain intersection, retired `core/federation` rejected distinctly), capability tokens (COSE_Sign1 per RFC 9052 `Sig_structure`, self-certifying `sha256(device-id)` check, minting with narrowing/expiry-clamping, `predicates` evaluation, `RevocationView` and `KeyValueStorage`-backed `RevocationStore` persistence, plus `capability.request` and `capability.grant` primitives), gossiped peer-advert verification and `GossipDirectory`, `RelayHub` (with `AdvertExtensionPolicy` filtering, `HubMailbox` store-and-forward, uplink chaining and connection state export/restore), `RelayClient` and end-to-end `secure_channel`, `core/bulk` resumable SHA-256-verified transfers (`BulkSender`/`BulkReceiver`/`SliceBulkSource`/`FileBulkSource`/`StoredTransferSource`/`SessionBulkLink`), `core/data` sync, `CoordinatorElection` (term and lowest-device-id tiebreak), rooms (`room_path`, `room_token_verification`, `room` notices, `group_key` rekeying), erasure coding and shard manifests byte-identical with TypeScript, threshold signing (`wire-mesh-threshold`), and the `Session` runtime (`HandlerRegistry`, semaphore-bounded manage dispatch, `path.trace`, `topology.get`, `version.get`, `ReconnectPolicy` and `dial_with_reconnect`). What remains schema-only or deferred:
 
-- **Exec engine**: `core/exec` (process spawning and PTY handling) decodes, encodes and validates in `wire-mesh-wire`, with no runtime engine. The streams its stdio would travel on have one: `Session::open_stream` asks for a stream and `IncomingManageRequest::streams` serves one.
+- **Exec engine**: `core/exec` (process spawning and PTY handling) decodes, encodes and validates in `wire-mesh-kernel`, with no runtime engine. The streams its stdio would travel on have one: `Session::open_stream` asks for a stream and `IncomingManageRequest::streams` serves one.
 - **DNS handle fetching**: `handle-record` verification and wire shapes exist (`HandleClaims`, `HandleRecord`), while live HTTPS fetching of `/.well-known/wire-mesh/<local-part>` remains unimplemented.
 - **NAT traversal of the kernel transport**: `TokioMeshTransport` can exchange UDP candidate probes and nothing uses what they find. Its lanes are TCP, directly or through a relay, so only sessions have punched paths.
 - **CDDL-to-Rust drift mitigation**: there is no CDDL-to-Rust generator (`cddl.js` emits TypeScript/Zod only), so beyond the frozen vectors, drift is caught by the per-family unit tests derived from the CDDL text (key order, regex tiers over the registry's examples, arity, and unknown-key rejection). `conformance-check` matches the same vectors against the grammar in `conformance/spec`, so a rule changed on one side only fails it.

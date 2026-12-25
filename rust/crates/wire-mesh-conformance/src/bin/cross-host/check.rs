@@ -13,33 +13,29 @@ use fabric_schema::identity::HostId;
 use fabric_schema::otel::W3cTraceContext;
 use fabric_traits::{MeshTransport, QosClass, TransportEvent};
 use tokio::task::JoinHandle;
-use wire_mesh_core::adapters::tls_transport::TlsIdentity;
-use wire_mesh_core::adapters::{
-    AuthenticatedStream, MemoryStorage, NodeIdentity, SystemClock, TcpTransport, TlsTransport,
-};
-use wire_mesh_core::domain::bulk::{
-    compute_source_digest, random_transfer_id, BulkConnection, BulkLink, BulkOpenOptions,
-    BulkSendOutcome, BulkSendStatus, BulkSender, BulkSenderOptions, BulkSource,
-    RelayedManageSender, SessionBulkLink, SliceBulkSource, TransferId, BULK_READ_CAPABILITY,
-};
-use wire_mesh_core::domain::cose::sign_cose_sign1;
-use wire_mesh_core::domain::data_sync::{append_own_entry, handle_data_request, read_entries};
-use wire_mesh_core::domain::mint::{
-    mint_capability_token, mint_revocation_entry, MintCapabilityToken,
-};
-use wire_mesh_core::domain::peer_advert::sign_peer_advert;
-use wire_mesh_core::domain::session::{
-    BulkFrame, DataFrame, HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
-    SessionEvent,
-};
-use wire_mesh_core::domain::stream::{ByteStream, StreamError, StreamEvent, StreamExit};
-use wire_mesh_core::ports::{Clock, CoreError, Identity, Transport};
 use wire_mesh_group::{
     records_right, Action, Admin, AdminClaims, Claims, Completion, Credential, EntryClaims,
     GroupGrant, GroupId, PassOn, Record, Right, Terms,
 };
 use wire_mesh_invite::Via;
+use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity, SystemClock};
+use wire_mesh_kernel::domain::cose::sign_cose_sign1;
+use wire_mesh_kernel::domain::data_sync::{append_own_entry, handle_data_request, read_entries};
+use wire_mesh_kernel::domain::mint::{
+    mint_capability_token, mint_revocation_entry, MintCapabilityToken,
+};
+use wire_mesh_kernel::domain::peer_advert::sign_peer_advert;
 use wire_mesh_kernel::frame::FramePayload;
+use wire_mesh_kernel::ports::{Clock, CoreError, Identity, Transport};
+use wire_mesh_kernel::wire::data::DataEntriesFrame;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{ManageOutcome, ManageRequestFrame};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1, TokenClaims};
+use wire_mesh_kernel::wire::transport::{
+    GossipFrame, PeerAdvert, RelayConnectFrame, RelayDataFrame,
+};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::{encode_frame, Frame};
 use wire_mesh_threshold::identifiers::identifier_for_device;
 use wire_mesh_threshold::identity::ThresholdCoordinator;
 use wire_mesh_threshold::keygen_network::{
@@ -48,14 +44,19 @@ use wire_mesh_threshold::keygen_network::{
 use wire_mesh_threshold::network::{NetworkThresholdCoordinator, THRESHOLD_KEYGEN_VERB};
 use wire_mesh_threshold::signing::{aggregate, build_signing_package};
 use wire_mesh_threshold::subject::{to_be_signed, ThresholdSubject};
+use wire_mesh_tokio::adapters::tls_transport::TlsIdentity;
+use wire_mesh_tokio::adapters::{AuthenticatedStream, TcpTransport, TlsTransport};
+use wire_mesh_tokio::domain::bulk::{
+    compute_source_digest, random_transfer_id, BulkConnection, BulkLink, BulkOpenOptions,
+    BulkSendOutcome, BulkSendStatus, BulkSender, BulkSenderOptions, BulkSource,
+    RelayedManageSender, SessionBulkLink, SliceBulkSource, TransferId, BULK_READ_CAPABILITY,
+};
+use wire_mesh_tokio::domain::session::{
+    BulkFrame, DataFrame, HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
+    SessionEvent,
+};
+use wire_mesh_tokio::domain::stream::{ByteStream, StreamError, StreamEvent, StreamExit};
 use wire_mesh_tokio::{read_kernel_frame, write_kernel_frame, TokioMeshTransport, TrafficLane};
-use wire_mesh_wire::data::DataEntriesFrame;
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageOutcome, ManageRequestFrame};
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1, TokenClaims};
-use wire_mesh_wire::transport::{GossipFrame, PeerAdvert, RelayConnectFrame, RelayDataFrame};
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
-use wire_mesh_wire::{encode_frame, Frame};
 
 use crate::hub::AUDIT_OFFSET;
 use crate::node::{

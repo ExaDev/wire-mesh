@@ -11,7 +11,7 @@
 //!
 //! `mesh-session.ts`'s `MeshSession` is one object that can address any
 //! peer and yields one shared incoming stream tagged with `fromDevice`;
-//! `wire_mesh_core::domain::session::Session` (wire-mesh#173) is instead
+//! `wire_mesh_tokio::domain::session::Session` (wire-mesh#173) is instead
 //! scoped to exactly one already-established connection, with its
 //! `HandlerRegistry` fixed at `Session::accept` time. A device running a
 //! DKG/reshare ceremony among N peers therefore holds N separate `Session`s
@@ -57,16 +57,16 @@ use frost_ed25519::keys::{
     KeyPackage, PublicKeyPackage, SecretShare, VerifiableSecretSharingCommitment,
 };
 use frost_ed25519::Identifier;
-use wire_mesh_core::ports::CoreError;
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{
+use wire_mesh_kernel::ports::CoreError;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{
     ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams,
 };
-use wire_mesh_wire::threshold::{
+use wire_mesh_kernel::wire::threshold::{
     ThresholdKeygenConfirm, ThresholdKeygenRound1, ThresholdKeygenRound2,
 };
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
-use wire_mesh_wire::value::CanonicalMap;
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_kernel::wire::value::CanonicalMap;
 
 use crate::dkg::{self, DkgError};
 use crate::identifiers::{identifier_for_device, IdentifierError};

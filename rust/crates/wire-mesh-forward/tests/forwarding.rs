@@ -8,23 +8,25 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity, SystemClock, TlsTransport};
-use wire_mesh_core::domain::mint::{mint_capability_token, MintCapabilityToken};
-use wire_mesh_core::domain::session::OpenStreamError;
-use wire_mesh_core::domain::stream::ByteStream;
-use wire_mesh_core::domain::{HandlerRegistry, RevocationView, Session};
-use wire_mesh_core::ports::{Clock, Identity, ListenGuard, Transport};
 use wire_mesh_forward::{
     mint_forward_grant, open_forward, ForwardHost, ForwardLimits, ForwardOpener, ForwardRefusal,
     ForwardRequest, ForwardTarget, ForwardVia, GrantedTcp, LocalForward, Service,
     ServiceConnection, FORWARD_CONNECT_CAPABILITY, SERVICE_SCOPE_KIND,
 };
+use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity, SystemClock};
+use wire_mesh_kernel::domain::mint::{mint_capability_token, MintCapabilityToken};
+use wire_mesh_kernel::domain::RevocationView;
+use wire_mesh_kernel::ports::{Clock, Identity, ListenGuard, Transport};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 use wire_mesh_relay::{
     dial, join_relay, mint_relay_grant, tls_identity, JoinRelay, Membership, Relay, RelayOptions,
     RelaySettings,
 };
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_tokio::adapters::TlsTransport;
+use wire_mesh_tokio::domain::session::OpenStreamError;
+use wire_mesh_tokio::domain::stream::ByteStream;
+use wire_mesh_tokio::domain::{HandlerRegistry, Session};
 
 /// Longer than any step here takes, so a step that never happens fails instead of hanging.
 const STEP: Duration = Duration::from_secs(20);

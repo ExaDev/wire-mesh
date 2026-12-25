@@ -6,14 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity, SystemClock, TlsTransport};
-use wire_mesh_core::domain::mint::{
-    mint_capability_token, mint_revocation_entry, MintCapabilityToken,
-};
-use wire_mesh_core::domain::{
-    HandlerRegistry, RevocationStore, RevocationView, Session, TokenRejection,
-};
-use wire_mesh_core::ports::{Clock, Identity, KeyValueStorage, Transport};
 use wire_mesh_group::{
     read_membership_request, verify_group_grant, Action, Admin, AdminClaims, AdminError, Claims,
     Freshness, Gate, GateRefusal, GroupStore, KeptGroups, MembershipRequest, Record,
@@ -24,9 +16,17 @@ use wire_mesh_invite::{
     Invitation, InvitationBook, InvitationHandler, Join, NoGroups, Purpose, Removals,
     DEFAULT_CERTIFICATE_LIFETIME, INVITATION_VERB,
 };
+use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity, SystemClock};
+use wire_mesh_kernel::domain::mint::{
+    mint_capability_token, mint_revocation_entry, MintCapabilityToken,
+};
+use wire_mesh_kernel::domain::{RevocationStore, RevocationView, TokenRejection};
+use wire_mesh_kernel::ports::{Clock, Identity, KeyValueStorage, Transport};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 use wire_mesh_relay::tls_identity;
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_tokio::adapters::TlsTransport;
+use wire_mesh_tokio::domain::{HandlerRegistry, Session};
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 

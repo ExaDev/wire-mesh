@@ -6,31 +6,32 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use wire_mesh_core::adapters::{
-    HolePunchConfig, HolePuncher, MemoryStorage, NodeIdentity, SystemClock, TlsIdentity,
-    TlsTransport,
-};
-use wire_mesh_core::domain::cose::sign_cose_sign1;
-use wire_mesh_core::domain::direct_paths::DirectOptions;
-use wire_mesh_core::domain::mint::{
+use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity, SystemClock};
+use wire_mesh_kernel::domain::cose::sign_cose_sign1;
+use wire_mesh_kernel::domain::mint::{
     mint_capability_token, mint_revocation_entry, MintCapabilityToken, MintError, MintRefusal,
 };
-use wire_mesh_core::domain::path_trace::{build_path_trace_command, path_trace_scope};
-use wire_mesh_core::domain::{sign_peer_advert, HandlerRegistry, RevocationStore, SessionEvent};
-use wire_mesh_core::ports::{Clock, Connection, Identity, KeyValueStorage, Transport};
+use wire_mesh_kernel::domain::path_trace::{build_path_trace_command, path_trace_scope};
+use wire_mesh_kernel::domain::{sign_peer_advert, RevocationStore};
+use wire_mesh_kernel::ports::{Clock, Connection, Identity, KeyValueStorage, Transport};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{
+    ManageCommand, ManageOutcome, ManageParams, ManageRequestFrame,
+};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1, TokenClaims};
+use wire_mesh_kernel::wire::transport::{
+    GossipFrame, PeerAdvert, PingFrame, RelayConnectFrame, RelayDataFrame,
+};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::Frame;
 use wire_mesh_relay::{
     hand_on_relay_ticket, join_relay, mint_relay_grant, mint_relay_ticket, AdmissionRefusal,
     EndReason, JoinError, JoinRelay, Membership, RefusedToken, Relay, RelayEvent, RelayOptions,
     RelaySettings, RELAY_USE_CAPABILITY, RELAY_USE_VERB,
 };
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageCommand, ManageOutcome, ManageParams, ManageRequestFrame};
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1, TokenClaims};
-use wire_mesh_wire::transport::{
-    GossipFrame, PeerAdvert, PingFrame, RelayConnectFrame, RelayDataFrame,
-};
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
-use wire_mesh_wire::Frame;
+use wire_mesh_tokio::adapters::{HolePunchConfig, HolePuncher, TlsIdentity, TlsTransport};
+use wire_mesh_tokio::domain::direct_paths::DirectOptions;
+use wire_mesh_tokio::domain::{HandlerRegistry, SessionEvent};
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
 

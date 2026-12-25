@@ -1,6 +1,6 @@
 [package]
 name = "wire-mesh-hub-worker"
-description = "The hosted relay hub as a Cloudflare Worker: wire-mesh-core's RelayHub and HubMailbox over the hibernating WebSockets and storage of one Durable Object"
+description = "The hosted relay hub as a Cloudflare Worker: wire-mesh-kernel's RelayHub and HubMailbox over the hibernating WebSockets and storage of one Durable Object"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,8 +13,7 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-wire-mesh-wire = { path = "../wire-mesh-wire" }
-wire-mesh-core = { path = "../wire-mesh-core", default-features = false }
+wire-mesh-kernel = { path = "../wire-mesh-kernel", features = ["cbor"] }
 async-trait = { workspace = true }
 futures-core = { workspace = true }
 serde = { workspace = true }

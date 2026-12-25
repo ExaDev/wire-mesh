@@ -13,8 +13,8 @@ name = "hub-deploy"
 path = "src/main.rs"
 
 [dependencies]
-wire-mesh-wire = { path = "../wire-mesh-wire" }
-wire-mesh-core = { path = "../wire-mesh-core", features = ["websocket"] }
+wire-mesh-kernel = { path = "../wire-mesh-kernel", features = ["cbor"] }
+wire-mesh-tokio = { path = "../wire-mesh-tokio", features = ["websocket"] }
 clap = { workspace = true }
 futures-core = { workspace = true }
 serde = { workspace = true }

@@ -16,14 +16,15 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpListener;
-use wire_mesh_core::adapters::{AuthenticatedStream, SystemClock, TlsIdentity, TlsTransport};
-use wire_mesh_core::ports::Clock;
 use wire_mesh_domains::DOMAIN_CORE_DATA;
+use wire_mesh_kernel::adapters::SystemClock;
 use wire_mesh_kernel::frame::{FramePayload, RelaySubFrame};
+use wire_mesh_kernel::ports::Clock;
 use wire_mesh_kernel::state::RELAY_AUDIENCE;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_tokio::adapters::{AuthenticatedStream, TlsIdentity, TlsTransport};
 use wire_mesh_tokio::stream_token::sign_stream_token;
 use wire_mesh_tokio::{read_kernel_frame, write_kernel_frame, TokioMeshTransport};
-use wire_mesh_wire::identity::DeviceId;
 
 const REGION: &str = "uk-lon";
 const ISSUER: HostId = HostId([0x77; 32]);

@@ -6,22 +6,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity};
-use wire_mesh_core::domain::mint::{
-    mint_capability_token, mint_revocation_entry, MintCapabilityToken,
-};
-use wire_mesh_core::domain::{
-    verify_capability_token, RevocationView, TokenRejection, TokenVerdict, Widening,
-};
-use wire_mesh_core::ports::{Clock, Identity};
 use wire_mesh_group::{
     Admin, AdminClaims, AdminError, Claims, Completion, Credential, Federation, Freshness,
     GateRefusal, GrantError, GrantHash, GrantRefusal, GroupGrant, GroupId, GroupStore, PassOn,
     Record, Refusal, Right, Rules, Signer, SignerRecord, Source, StoreError, Terms,
     MAX_CREDENTIAL_BYTES,
 };
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity};
+use wire_mesh_kernel::domain::mint::{
+    mint_capability_token, mint_revocation_entry, MintCapabilityToken,
+};
+use wire_mesh_kernel::domain::{
+    verify_capability_token, RevocationView, TokenRejection, TokenVerdict, Widening,
+};
+use wire_mesh_kernel::ports::{Clock, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 
 const START: u64 = 1_700_000_000_000;
 const HOUR: u64 = 60 * 60 * 1000;
@@ -472,7 +472,7 @@ async fn forged(by: &Key, parent: &Credential, options: PassOn) -> CoseSign1 {
     .decode_claims()
     .expect("claims");
     claims.parent = Some(parent.encode());
-    wire_mesh_core::domain::cose::sign_cose_sign1(&**by, &claims.encode_to_vec())
+    wire_mesh_kernel::domain::cose::sign_cose_sign1(&**by, &claims.encode_to_vec())
         .await
         .expect("sign")
 }

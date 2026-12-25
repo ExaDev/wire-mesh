@@ -9,13 +9,11 @@ publish = false
 repository.workspace = true
 
 [dependencies]
-wire-mesh-wire = { path = "../wire-mesh-wire" }
-wire-mesh-core = { path = "../wire-mesh-core", features = ["conformance", "hole-punching", "websocket"] }
+wire-mesh-kernel = { path = "../wire-mesh-kernel", features = ["conformance"] }
+wire-mesh-tokio = { path = "../wire-mesh-tokio", features = ["hole-punching", "websocket"] }
 wire-mesh-group = { path = "../wire-mesh-group" }
 wire-mesh-invite = { path = "../wire-mesh-invite" }
-wire-mesh-kernel = { path = "../wire-mesh-kernel" }
 wire-mesh-threshold = { path = "../wire-mesh-threshold" }
-wire-mesh-tokio = { path = "../wire-mesh-tokio" }
 # The types of the kernel transport's own interface, at the revision wire-mesh-tokio uses.
 fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "09f13feb2fb9af232fe91f07fca7da5b01dea185" }
 fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "09f13feb2fb9af232fe91f07fca7da5b01dea185" }

@@ -2633,41 +2633,11 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tokio",
- "wire-mesh-core",
  "wire-mesh-group",
  "wire-mesh-invite",
  "wire-mesh-kernel",
  "wire-mesh-threshold",
  "wire-mesh-tokio",
- "wire-mesh-wire",
-]
-
-[[package]]
-name = "wire-mesh-core"
-version = "0.1.0"
-dependencies = [
- "aes",
- "aes-gcm",
- "async-trait",
- "ed25519-dalek",
- "futures-core",
- "getrandom 0.2.17",
- "getrandom 0.4.3",
- "hkdf",
- "libc",
- "minicbor",
- "p256",
- "quinn",
- "rand 0.8.8",
- "rustls",
- "sha2 0.11.3",
- "socket2",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "webpki-roots",
- "wire-mesh-wire",
- "zeroize",
 ]
 
 [[package]]
@@ -2685,9 +2655,9 @@ dependencies = [
  "rand 0.8.8",
  "serde_json",
  "tokio",
- "wire-mesh-core",
+ "wire-mesh-kernel",
  "wire-mesh-relay",
- "wire-mesh-wire",
+ "wire-mesh-tokio",
 ]
 
 [[package]]
@@ -2698,10 +2668,10 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tokio",
- "wire-mesh-core",
  "wire-mesh-invite",
+ "wire-mesh-kernel",
  "wire-mesh-relay",
- "wire-mesh-wire",
+ "wire-mesh-tokio",
 ]
 
 [[package]]
@@ -2712,8 +2682,7 @@ dependencies = [
  "rand 0.8.8",
  "sha2 0.11.3",
  "tokio",
- "wire-mesh-core",
- "wire-mesh-wire",
+ "wire-mesh-kernel",
 ]
 
 [[package]]
@@ -2725,8 +2694,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "wire-mesh-core",
- "wire-mesh-wire",
+ "wire-mesh-kernel",
+ "wire-mesh-tokio",
 ]
 
 [[package]]
@@ -2739,8 +2708,7 @@ dependencies = [
  "serde_bytes",
  "tokio",
  "wasm-bindgen",
- "wire-mesh-core",
- "wire-mesh-wire",
+ "wire-mesh-kernel",
  "worker",
 ]
 
@@ -2750,10 +2718,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "tokio",
- "wire-mesh-core",
  "wire-mesh-group",
  "wire-mesh-invite",
- "wire-mesh-wire",
+ "wire-mesh-kernel",
 ]
 
 [[package]]
@@ -2767,9 +2734,9 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tokio",
- "wire-mesh-core",
+ "wire-mesh-kernel",
  "wire-mesh-relay",
- "wire-mesh-wire",
+ "wire-mesh-tokio",
  "zeroize",
 ]
 
@@ -2777,13 +2744,25 @@ dependencies = [
 name = "wire-mesh-kernel"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "aes-gcm",
+ "async-trait",
  "blake3",
  "ed25519-dalek",
+ "futures-core",
+ "getrandom 0.2.17",
+ "getrandom 0.4.3",
+ "hkdf",
  "minicbor",
  "p256",
+ "rand 0.8.8",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "thiserror 2.0.20",
+ "tokio",
+ "tokio-stream",
+ "zeroize",
 ]
 
 [[package]]
@@ -2797,8 +2776,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "wire-mesh-core",
- "wire-mesh-wire",
+ "wire-mesh-kernel",
+ "wire-mesh-tokio",
  "zeroize",
 ]
 
@@ -2814,8 +2793,8 @@ dependencies = [
  "rand 0.8.8",
  "sha2 0.11.3",
  "tokio",
- "wire-mesh-core",
- "wire-mesh-wire",
+ "wire-mesh-kernel",
+ "wire-mesh-tokio",
 ]
 
 [[package]]
@@ -2827,26 +2806,26 @@ dependencies = [
  "ed25519-dalek",
  "fabric-schema",
  "fabric-traits",
+ "futures-core",
+ "hkdf",
+ "libc",
  "minicbor",
  "p256",
+ "quinn",
  "rand 0.8.8",
  "rustix",
  "rustls",
  "serde_json",
+ "sha2 0.11.3",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-rustls",
- "wire-mesh-core",
+ "tokio-stream",
+ "webpki-roots",
  "wire-mesh-domains",
  "wire-mesh-kernel",
- "wire-mesh-wire",
-]
-
-[[package]]
-name = "wire-mesh-wire"
-version = "0.1.0"
-dependencies = [
- "minicbor",
+ "zeroize",
 ]
 
 [[package]]

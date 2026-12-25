@@ -5,23 +5,23 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use wire_mesh_core::domain::path_trace::{
+use wire_mesh_kernel::domain::path_trace::{
     build_path_trace_command, build_path_trace_response, path_trace_scope, trace_path,
     ManageRequestSender, PathTraceError, TracePath,
 };
-use wire_mesh_core::domain::topology::{
+use wire_mesh_kernel::domain::topology::{
     assemble_topology_graph, read_topology_peers, send_topology_get, DirectoryEntry, TopologyEdge,
     TopologyGetError,
 };
-use wire_mesh_core::ports::{Clock, CoreError};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::introspection::{
+use wire_mesh_kernel::ports::{Clock, CoreError};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::introspection::{
     PathTrace, PathTraceOk, TopologyGet, TopologyGetOk, TopologyPeers,
 };
-use wire_mesh_wire::management::{ManageCommand, ManageOutcome, ManageParams};
-use wire_mesh_wire::tokens::{CapabilityScope, CoseSign1};
-use wire_mesh_wire::transport::PeerAdvert;
-use wire_mesh_wire::{decode_frame, Frame};
+use wire_mesh_kernel::wire::management::{ManageCommand, ManageOutcome, ManageParams};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CoseSign1};
+use wire_mesh_kernel::wire::transport::PeerAdvert;
+use wire_mesh_kernel::wire::{decode_frame, Frame};
 
 use super::obj::{Check, Obj};
 
@@ -73,10 +73,10 @@ fn peers_json(peers: &TopologyPeers) -> Value {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    wire_mesh_core::domain::room_path::bytes_to_hex(bytes)
+    wire_mesh_kernel::domain::room_path::bytes_to_hex(bytes)
 }
 
-fn extra_keys(extra: &wire_mesh_wire::Extra) -> Vec<String> {
+fn extra_keys(extra: &wire_mesh_kernel::wire::Extra) -> Vec<String> {
     let mut keys: Vec<String> = extra.iter().map(|(key, _)| key.clone()).collect();
     keys.sort();
     keys

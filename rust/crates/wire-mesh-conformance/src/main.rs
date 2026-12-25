@@ -40,13 +40,13 @@ use std::path::PathBuf;
 use std::collections::{BTreeSet, HashMap};
 
 use specification::Specification;
-use wire_mesh_core::adapters::NodeIdentity;
-use wire_mesh_core::domain::{verify_peer_advert, PeerAdvertVerdict};
 use wire_mesh_group::Record;
-use wire_mesh_wire::tokens::{CoseSign1, TokenClaims};
-use wire_mesh_wire::transport::{peer_advert_signing_input, PeerAdvert};
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
-use wire_mesh_wire::{decode_frame, encode_frame, minicbor, DecodeError};
+use wire_mesh_kernel::adapters::NodeIdentity;
+use wire_mesh_kernel::domain::{verify_peer_advert, PeerAdvertVerdict};
+use wire_mesh_kernel::wire::tokens::{CoseSign1, TokenClaims};
+use wire_mesh_kernel::wire::transport::{peer_advert_signing_input, PeerAdvert};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::{decode_frame, encode_frame, minicbor, DecodeError};
 
 mod bulk;
 mod coordinator_election;

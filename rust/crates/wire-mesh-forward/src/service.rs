@@ -1,6 +1,6 @@
 //! What a forward goes to, and how a capability scope names it.
 
-use wire_mesh_wire::tokens::CapabilityScope;
+use wire_mesh_kernel::wire::tokens::CapabilityScope;
 
 /// The scope kind of a service.
 pub const SERVICE_SCOPE_KIND: &str = "service";

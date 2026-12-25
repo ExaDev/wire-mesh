@@ -18,9 +18,9 @@ use frost_ed25519::round1::SigningCommitments;
 use frost_ed25519::round2::SignatureShare;
 use frost_ed25519::{Identifier, Signature, SigningPackage};
 use rand::rngs::OsRng;
-use wire_mesh_core::ports::identity::Identity;
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::tokens::CoseSign1;
+use wire_mesh_kernel::ports::identity::Identity;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::tokens::CoseSign1;
 
 use crate::nonce_store::{NonceStore, NonceStoreError, SessionId};
 use crate::share_envelope::{mint_share_envelope, verify_share_envelope, ShareEnvelopeError};
@@ -252,7 +252,7 @@ mod tests {
     use crate::nonce_store::InMemoryNonceStore;
     use crate::subject::{to_be_signed, ThresholdSubject};
     use std::collections::BTreeMap as Map;
-    use wire_mesh_wire::identity::DeviceId;
+    use wire_mesh_kernel::wire::identity::DeviceId;
 
     /// Runs a fresh 3-participant DKG (T=2) purely as test fixture setup.
     fn dkg_fixture() -> (
@@ -416,7 +416,7 @@ mod tests {
     /// not just available as a standalone primitive.
     #[tokio::test]
     async fn round2_respond_and_unwrap_and_aggregate_round_trip_with_real_personal_keys() {
-        use wire_mesh_core::adapters::node_identity::NodeIdentity;
+        use wire_mesh_kernel::adapters::node_identity::NodeIdentity;
 
         let (ids, key_packages, public_key_package) = dkg_fixture();
         let signers = &ids[0..2];
@@ -503,7 +503,7 @@ mod tests {
     /// perfectly validly signed by its own issuer.
     #[tokio::test]
     async fn an_envelope_for_the_wrong_session_id_is_refused() {
-        use wire_mesh_core::adapters::node_identity::NodeIdentity;
+        use wire_mesh_kernel::adapters::node_identity::NodeIdentity;
 
         let (ids, key_packages, public_key_package) = dkg_fixture();
         let signers = &ids[0..2];

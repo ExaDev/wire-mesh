@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use wire_mesh_core::domain::session::{IncomingManageRequest, ManageRequestHandler};
-use wire_mesh_core::domain::stream::DEFAULT_STREAM_WINDOW;
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageError, ManageOk, ManageOutcome};
-use wire_mesh_wire::tokens::CoseSign1;
-use wire_mesh_wire::value::CborValue;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{ManageError, ManageOk, ManageOutcome};
+use wire_mesh_kernel::wire::tokens::CoseSign1;
+use wire_mesh_kernel::wire::value::CborValue;
+use wire_mesh_tokio::domain::session::{IncomingManageRequest, ManageRequestHandler};
+use wire_mesh_tokio::domain::stream::DEFAULT_STREAM_WINDOW;
 
 use crate::carry::{join, End};
 use crate::request::is_command;

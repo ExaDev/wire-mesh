@@ -3,17 +3,17 @@
 use super::*;
 
 use tokio::sync::Semaphore;
-use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity, SystemClock};
-use wire_mesh_core::domain::{prove_device, sign_peer_advert, ProvenDevices};
-use wire_mesh_core::ports::{Identity, KeyValueStorage};
-use wire_mesh_wire::data::{DataEntriesFrame, DataHaveFrame, DataRequestFrame};
-use wire_mesh_wire::decode_frame;
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::transport::{
+use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity, SystemClock};
+use wire_mesh_kernel::domain::{prove_device, sign_peer_advert, ProvenDevices};
+use wire_mesh_kernel::ports::{Identity, KeyValueStorage};
+use wire_mesh_kernel::wire::data::{DataEntriesFrame, DataHaveFrame, DataRequestFrame};
+use wire_mesh_kernel::wire::decode_frame;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::transport::{
     DeviceChallengeFrame, GossipFrame, PeerAdvert, PingFrame, PongFrame, RelayConnectFrame,
     RelayDataFrame, RelayInboundFrame,
 };
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
 
 use crate::mailbox_limits::{MAILBOX_LIMITS, PROVEN_LIMITS};
 
@@ -74,7 +74,7 @@ impl HubSocket for FakeSocket {
 
     fn keep(&self, state: Option<&CborValue>) -> Result<(), CoreError> {
         let mut wire = self.wire();
-        let size = state.map_or(0, |state| wire_mesh_wire::to_vec(state).len());
+        let size = state.map_or(0, |state| wire_mesh_kernel::wire::to_vec(state).len());
         if wire.refuses_state || size > MAX_ATTACHMENT_BYTES {
             return Err(CoreError::Transport("too large".to_owned()));
         }

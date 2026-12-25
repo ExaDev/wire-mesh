@@ -6,8 +6,8 @@
 
 use std::sync::Arc;
 
-use wire_mesh_core::domain::AdvertExtensionPolicy;
-use wire_mesh_wire::value::CborValue;
+use wire_mesh_kernel::domain::AdvertExtensionPolicy;
+use wire_mesh_kernel::wire::value::CborValue;
 
 /// The presence values the hub carries.
 const PRESENCE_STATUSES: [&str; 4] = ["active", "idle", "busy", "offline"];
@@ -71,11 +71,11 @@ pub fn public_hub_advert_policy() -> AdvertExtensionPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wire_mesh_core::adapters::NodeIdentity;
-    use wire_mesh_core::domain::{check_advert_extensions, AdvertExtensionVerdict};
-    use wire_mesh_core::ports::Identity;
-    use wire_mesh_wire::transport::PeerAdvert;
-    use wire_mesh_wire::value::CanonicalMap;
+    use wire_mesh_kernel::adapters::NodeIdentity;
+    use wire_mesh_kernel::domain::{check_advert_extensions, AdvertExtensionVerdict};
+    use wire_mesh_kernel::ports::Identity;
+    use wire_mesh_kernel::wire::transport::PeerAdvert;
+    use wire_mesh_kernel::wire::value::CanonicalMap;
 
     fn text(value: &str) -> CborValue {
         CborValue::Text(value.to_owned())

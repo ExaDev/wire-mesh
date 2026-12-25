@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
-use wire_mesh_core::domain::stream::ByteStream;
+use wire_mesh_tokio::domain::stream::ByteStream;
 
 use crate::carry::carry;
 

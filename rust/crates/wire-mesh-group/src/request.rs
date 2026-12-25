@@ -3,11 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use wire_mesh_core::domain::RevocationCheck;
-use wire_mesh_core::ports::{Clock, Identity};
 use wire_mesh_invite::{verify_peer_grant, CredentialRefusal, Removals};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::tokens::CoseSign1;
+use wire_mesh_kernel::domain::RevocationCheck;
+use wire_mesh_kernel::ports::{Clock, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::tokens::CoseSign1;
 
 use crate::freshness::{Freshness, Standing};
 use crate::group::Group;

@@ -1,4 +1,4 @@
-//! The relay: core's `RelayHub`, reached only through [`verify_relay_admission`].
+//! The relay: a `RelayHub`, reached only through [`verify_relay_admission`].
 
 use std::collections::HashMap;
 use std::future::poll_fn;
@@ -11,23 +11,24 @@ use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, RwLock};
 use tokio::time::Instant;
-use wire_mesh_core::adapters::{NodeIdentity, StunResponder, TlsTransport};
-use wire_mesh_core::domain::gossip_directory::is_admissible_length;
-use wire_mesh_core::domain::{
+use wire_mesh_kernel::adapters::NodeIdentity;
+use wire_mesh_kernel::domain::gossip_directory::is_admissible_length;
+use wire_mesh_kernel::domain::{
     RelayHub, RelayHubOptions, RevocationCheck, RevocationStore, RevocationUnavailable,
     RevocationView,
 };
-use wire_mesh_core::ports::{
+use wire_mesh_kernel::ports::{
     Clock, Connection, CoreError, Identity, KeyValueStorage, ListenGuard, Stopped, Transport,
 };
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{
     ManageError, ManageOk, ManageOutcome, ManageRequestFrame, ManageResponseFrame, RevocationClaims,
 };
-use wire_mesh_wire::tokens::CoseSign1;
-use wire_mesh_wire::transport::{GossipFrame, PeerAdvert, PingFrame};
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
-use wire_mesh_wire::Frame;
+use wire_mesh_kernel::wire::tokens::CoseSign1;
+use wire_mesh_kernel::wire::transport::{GossipFrame, PeerAdvert, PingFrame};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::Frame;
+use wire_mesh_tokio::adapters::{StunResponder, TlsTransport};
 
 use crate::admission::{
     is_relay_use, relay_refused_command, relay_scope, signers, verify_relay_admission, Admission,
@@ -358,7 +359,7 @@ struct Member<'a> {
     shared: &'a Shared,
     device: DeviceId,
     link: &'a Link,
-    handle: &'a wire_mesh_core::domain::HubConnection,
+    handle: &'a wire_mesh_kernel::domain::HubConnection,
     token: CoseSign1,
     check_at: Instant,
 }

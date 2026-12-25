@@ -1,19 +1,29 @@
-#![no_std]
+//! The logic of wire-mesh, with no socket, file or runtime of its own.
+//!
+//! It holds two protocols:
+//! - The fixed-binary protocol of hosts, always present and `no_std`: the frames ([`frame`]), the `COSE_Sign1` envelopes and what a verifier must check of them ([`cose`]), the state of a host's peers, relays and streams ([`state`]) and Cauchy GF(2^8) erasure coding ([`erasure`]).
+//! - The CBOR protocol of devices, rooms and hubs, with the `cbor` feature, which needs `std`: the frames ([`wire`]), the ports a program supplies ([`ports`]), the domain logic over them ([`domain`]) and the implementations of the ports that need no I/O ([`adapters`]).
+//!
+//! `wire-mesh-tokio` runs both over sockets.
+#![cfg_attr(not(feature = "cbor"), no_std)]
 #![forbid(unsafe_code)]
-//! Pure-Rust sans-I/O `wire-mesh-kernel`:
-//! - 11 fixed-binary opcodes (`0x01`–`0x0B`)
-//! - 4 integer-keyed `minicbor` `COSE_Sign1` security envelopes & 8 verifier obligations
-//! - Bounded `GossipDirectory`, `CoordinatorElection`, `RelayHub` (`residency_allow`), & 1-RTT `STREAM_RESUME`
-//! - Systematic Cauchy GF(2^8) `(k, m)` erasure coding
 
 extern crate alloc;
-#[cfg(test)]
+#[cfg(all(test, not(feature = "cbor")))]
 extern crate std;
 
+#[cfg(feature = "cbor")]
+pub mod adapters;
 pub mod cose;
+#[cfg(feature = "cbor")]
+pub mod domain;
 pub mod erasure;
 pub mod frame;
+#[cfg(feature = "cbor")]
+pub mod ports;
 pub mod state;
+#[cfg(feature = "cbor")]
+pub mod wire;
 
 #[cfg(test)]
 mod tests {

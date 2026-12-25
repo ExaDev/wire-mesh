@@ -6,7 +6,7 @@
 //! on `threshold-keygen-round1`).
 
 use frost_ed25519::Identifier;
-use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_kernel::wire::identity::DeviceId;
 
 /// An error deriving a FROST identifier from a device-id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

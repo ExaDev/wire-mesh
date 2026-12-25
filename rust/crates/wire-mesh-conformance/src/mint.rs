@@ -1,18 +1,18 @@
-//! Checks the `mint` section of `mint.v1.json` against `wire_mesh_core::domain::mint`: every minting case is run and compared byte for byte or by refusal reason, every minted token is verified, every revocation entry is minted byte for byte, and every `can_grant` and `can_grant_via` query gives the stated verdict. A field of the section this module does not read fails the run.
+//! Checks the `mint` section of `mint.v1.json` against `wire_mesh_kernel::domain::mint`: every minting case is run and compared byte for byte or by refusal reason, every minted token is verified, every revocation entry is minted byte for byte, and every `can_grant` and `can_grant_via` query gives the stated verdict. A field of the section this module does not read fails the run.
 
 use std::collections::HashMap;
 
 use serde_json::Value;
-use wire_mesh_core::adapters::NodeIdentity;
-use wire_mesh_core::domain::mint::{
+use wire_mesh_kernel::adapters::NodeIdentity;
+use wire_mesh_kernel::domain::mint::{
     can_grant, can_grant_via, mint_capability_token, mint_revocation_entry, GrantCandidate,
     MintCapabilityToken, MintError, MintRefusal, NarrowingCandidate,
 };
-use wire_mesh_core::domain::revocation::RevocationView;
-use wire_mesh_core::domain::tokens::{verify_capability_token, TokenVerdict};
-use wire_mesh_core::ports::{Clock, Identity};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_kernel::domain::revocation::RevocationView;
+use wire_mesh_kernel::domain::tokens::{verify_capability_token, TokenVerdict};
+use wire_mesh_kernel::ports::{Clock, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 
 use super::mint_notice::{check_notice, notice_case_of, NoticeCase, NoticeExpected};
 use super::obj::{Check, Obj};

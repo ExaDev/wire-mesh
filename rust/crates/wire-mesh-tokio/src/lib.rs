@@ -12,9 +12,11 @@
 //! - Circuits through a relay, on which two peers run the same TLS connection as over TCP
 //! - Implementation of `fabric_traits::MeshTransport`
 
+pub mod adapters;
 mod circuit;
 pub mod cluster_rpc;
 mod connection;
+pub mod domain;
 mod events;
 mod lane;
 #[cfg(test)]
@@ -27,6 +29,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 
+use crate::adapters::listener::{accept_until_fatal, ListenerStatus};
+use crate::adapters::{AuthenticatedAcceptor, PeerAead, TlsIdentity, TlsTransport};
 use async_trait::async_trait;
 use circuit::Circuits;
 use connection::{suite_of, Outbox, Shared};
@@ -42,21 +46,18 @@ use patience::{read_body, write_frame, Limits, Probation, STRANGER_FRAME_LEN};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
-use wire_mesh_core::adapters::listener::{accept_until_fatal, ListenerStatus};
-use wire_mesh_core::adapters::{
-    AuthenticatedAcceptor, PeerAead, SystemClock, TlsIdentity, TlsTransport,
-};
-use wire_mesh_core::ports::Stopped;
-use wire_mesh_core::ports::{Clock, CoreError};
 use wire_mesh_domains::DomainMux;
+use wire_mesh_kernel::adapters::SystemClock;
 use wire_mesh_kernel::cose::{CapabilityVerifier, CoseSign1, PublicKey, VerificationParams};
 use wire_mesh_kernel::frame::{
     BinaryFrameHeader, FramePayload, GossipSubFrame, Greeting, Opcode, FRAME_HEADER_LEN,
 };
+use wire_mesh_kernel::ports::Stopped;
+use wire_mesh_kernel::ports::{Clock, CoreError};
 use wire_mesh_kernel::state::{
     compute_resume_mac, KernelAction, KernelEvent, MeshKernel, RELAY_AUDIENCE,
 };
-use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_kernel::wire::identity::DeviceId;
 
 /// How far ahead of this host's clock a token's start may be, since the two hosts' clocks differ.
 const MAX_CLOCK_SKEW_MS: u64 = 30_000;

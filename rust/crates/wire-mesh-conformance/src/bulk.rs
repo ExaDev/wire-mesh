@@ -5,21 +5,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
-use wire_mesh_core::adapters::MemoryStorage;
-use wire_mesh_core::domain::bulk::{
+use wire_mesh_kernel::adapters::MemoryStorage;
+use wire_mesh_kernel::domain::path_trace::ManageRequestSender;
+use wire_mesh_kernel::domain::room_path::bytes_to_hex;
+use wire_mesh_kernel::ports::{CoreError, KeyValueStorage};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{ManageCommand, ManageOk, ManageOutcome};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CoseSign1};
+use wire_mesh_kernel::wire::{decode_frame, Frame};
+use wire_mesh_tokio::domain::bulk::{
     build_bulk_cancel_command, build_bulk_open_command, build_bulk_resume_command,
     bulk_ack_seq_key, bulk_chunk_key, bulk_opener_key, bulk_window_key, sha256_chunks,
     BulkCompleteCallback, BulkConnection, BulkLink, BulkOfferDecision, BulkOpenOptions,
     BulkOpenParams, BulkReceiveResult, BulkReceiver, BulkSender, BulkSenderOptions, BulkSource,
     SliceBulkSource, StoredTransferSource, TransferId,
 };
-use wire_mesh_core::domain::path_trace::ManageRequestSender;
-use wire_mesh_core::domain::room_path::bytes_to_hex;
-use wire_mesh_core::ports::{CoreError, KeyValueStorage};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageCommand, ManageOk, ManageOutcome};
-use wire_mesh_wire::tokens::{CapabilityScope, CoseSign1};
-use wire_mesh_wire::{decode_frame, Frame};
 
 use super::decode_hex;
 use super::obj::{Check, Obj};

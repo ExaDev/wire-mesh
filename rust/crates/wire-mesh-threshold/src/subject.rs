@@ -6,11 +6,11 @@
 //! reviews and authorises the content -- returning a round-1 commitment IS
 //! that act of authorisation. This module builds exactly the bytes a
 //! participant signs its round-1 commitment over: the RFC 9052 §4.4
-//! `Sig_structure`, reusing `wire_mesh_core::domain::cose::sig_structure`
+//! `Sig_structure`, reusing `wire_mesh_kernel::domain::cose::sig_structure`
 //! rather than a second hand-rolled construction, and NEVER accepting a
 //! pre-assembled to-be-signed blob from a coordinator.
 
-use wire_mesh_core::domain::cose::sig_structure;
+use wire_mesh_kernel::domain::cose::sig_structure;
 
 /// The `kind` discriminator on `threshold-subject` -- an open `tstr` per
 /// `conformance/spec/CONVENTIONS.md`'s own open-tstr-over-closed-enum convention, since

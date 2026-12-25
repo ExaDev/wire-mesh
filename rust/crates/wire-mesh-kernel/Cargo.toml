@@ -1,15 +1,37 @@
 [package]
 name = "wire-mesh-kernel"
-description = "Pure-Rust no_std+alloc sans-I/O micro-kernel for wire-mesh: 11 binary opcodes, COSE_Sign1 envelopes, 8 obligations, gossip/relay/stream state machine, and Cauchy GF(2^8) erasure coding"
+description = "The logic of wire-mesh with no I/O of its own: frames, signed envelopes and capability tokens, the state of peers, relays and streams, and erasure coding"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+readme = "../../README.md"
+keywords = ["wire-mesh", "mesh", "p2p", "capability", "no_std"]
+categories = ["network-programming", "cryptography", "authentication", "encoding", "no-std"]
 
 [features]
 default = []
+# The CBOR protocol of devices, rooms and hubs. It needs std, and it builds for wasm32-unknown-unknown.
+cbor = [
+    "dep:aes",
+    "dep:aes-gcm",
+    "dep:async-trait",
+    "dep:futures-core",
+    "dep:getrandom-0-2",
+    "dep:getrandom-0-4",
+    "dep:hkdf",
+    "dep:rand",
+    "dep:sha2",
+    "dep:tokio",
+    "dep:zeroize",
+    "ed25519-dalek/rand_core",
+    "ed25519-dalek/std",
+    "p256/ecdh",
+    "p256/std",
+]
+# Exposes `domain::secure_channel::begin_handshake_with`, which starts a handshake from a caller-chosen ephemeral key and nonce so conformance vectors can reproduce a handshake byte for byte. A fixed ephemeral key is a key-reuse hazard, so only tests and the conformance binary enable this; the crate's own tests have it through `cfg(test)`.
+conformance = ["cbor"]
 
 [dependencies]
 minicbor.workspace = true
@@ -19,9 +41,27 @@ blake3.workspace = true
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 thiserror.workspace = true
 serde.workspace = true
+async-trait = { workspace = true, optional = true }
+futures-core = { workspace = true, optional = true }
+# Only what needs no runtime. The workspace entry has "net", for which mio has no support on wasm32-unknown-unknown.
+tokio = { version = "1", default-features = false, features = ["sync"], optional = true }
+sha2 = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+hkdf = { workspace = true, optional = true }
+aes-gcm = { workspace = true, optional = true }
+# Only to switch on its `zeroize` feature, for the round keys of every AES-GCM key this crate uses.
+aes = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# wasm32-unknown-unknown has no operating system entropy source, so each getrandom this crate reaches needs its browser backend enabled by a crate in the graph, and enabling them here lets any wasm32 consumer of this crate build without repeating it. rand 0.8 draws from getrandom 0.2 ("js"). p256's ECDSA signing reaches getrandom 0.4 through crypto-bigint (rfc6979), which will not build on this target without "wasm_js"; nothing in the workspace draws randomness from that copy.
+getrandom-0-2 = { package = "getrandom", version = "0.2", default-features = false, features = ["js"], optional = true }
+getrandom-0-4 = { package = "getrandom", version = "0.4", default-features = false, features = ["wasm_js"], optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "time"] }
+tokio-stream = { version = "0.1", default-features = false }
 
 [lints]
 workspace = true

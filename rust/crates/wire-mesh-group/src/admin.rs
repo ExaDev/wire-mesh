@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use wire_mesh_core::ports::{CoreError, Identity};
-use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_kernel::ports::{CoreError, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
 
 use crate::grant::{GrantError, GroupGrant};
 use crate::group::Refusal;

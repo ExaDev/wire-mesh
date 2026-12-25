@@ -6,17 +6,20 @@ use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_core::Stream;
-use wire_mesh_core::adapters::{NodeIdentity, WsTransport};
-use wire_mesh_core::domain::{prove_device, sign_peer_advert};
-use wire_mesh_core::ports::{Connection, Identity, Transport};
-use wire_mesh_wire::data::{DataEntriesFrame, DataHaveFrame, DataRequestFrame, DataResetFrame};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::transport::{
+use wire_mesh_kernel::adapters::NodeIdentity;
+use wire_mesh_kernel::domain::{prove_device, sign_peer_advert};
+use wire_mesh_kernel::ports::{Connection, Identity, Transport};
+use wire_mesh_kernel::wire::data::{
+    DataEntriesFrame, DataHaveFrame, DataRequestFrame, DataResetFrame,
+};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::transport::{
     DeviceChallengeFrame, GossipFrame, PeerAdvert, PingFrame, RelayConnectFrame, RelayDataFrame,
     RelayInboundFrame,
 };
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
-use wire_mesh_wire::Frame;
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::Frame;
+use wire_mesh_tokio::adapters::WsTransport;
 
 /// How long the hub has to answer before a step has failed.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);

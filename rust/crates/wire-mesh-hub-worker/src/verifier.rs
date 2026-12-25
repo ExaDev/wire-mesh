@@ -1,10 +1,10 @@
 //! The identity a hub gives core: one that checks other devices' signatures and has no key of its own. An advert carries the key it is checked against, and a hub signs nothing, so holding a key would only be something to lose.
 
-use wire_mesh_core::adapters::node_identity::{
+use wire_mesh_kernel::adapters::node_identity::{
     derive_device_id_from_public_key, verify_with_identity_key,
 };
-use wire_mesh_core::ports::{CoreError, Identity};
-use wire_mesh_wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_kernel::ports::{CoreError, Identity};
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
 
 /// Verifies signatures and refuses to make any.
 pub struct Verifier {

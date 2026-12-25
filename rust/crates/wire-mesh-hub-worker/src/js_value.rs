@@ -1,6 +1,6 @@
 //! CBOR values as the JavaScript values the TypeScript codec decodes them to, which is the form a socket's attachment is kept in: byte strings are `Uint8Array`s, maps keyed by text are plain objects, other maps are `Map`s, and an integer a JavaScript number cannot hold exactly is a `BigInt`.
 
-use wire_mesh_wire::value::{CanonicalMap, CborValue, MAX_NESTING};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue, MAX_NESTING};
 use worker::js_sys::{Array, Map, Number, Object, Reflect, Uint8Array};
 use worker::wasm_bindgen::{JsCast, JsValue};
 

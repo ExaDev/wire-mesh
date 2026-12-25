@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::identity::HostId;
 use fabric_traits::{FabricError, FabricResult};
-use wire_mesh_core::adapters::SystemClock;
-use wire_mesh_core::ports::Clock;
+use wire_mesh_kernel::adapters::SystemClock;
 use wire_mesh_kernel::cose::{CapabilityToken, CoseSign1, EnvelopeSigner, NodeId};
+use wire_mesh_kernel::ports::Clock;
 
 /// Signs a token that lets `subject`, and nobody else, open one stream in `domain_id` at a host that trusts `issuer` with the public half of `key`. It is valid from now until `expires_at_ms` (Unix milliseconds), in every region, and cannot be delegated. Opening a stream uses it up, so each stream needs its own.
 pub fn sign_stream_token(

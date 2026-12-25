@@ -6,16 +6,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity};
-use wire_mesh_core::domain::RevocationView;
-use wire_mesh_core::ports::{Clock, Identity, KeyValueStorage};
 use wire_mesh_group::{
     Accepted, AcknowledgementClaims, Action, Admin, AdminClaims, AdminError, Claims, Completion,
     EntryClaims, Freshness, FreshnessError, Gate, GateRefusal, GrantHash, GroupStore, Heads,
     Office, Record, RecordError, RecordHash, Refusal, Signer, SignerError, SignerRecord,
     SignerRefusal, Standing, StatementClaims, StopClaims, StoreError, Terms,
 };
-use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity};
+use wire_mesh_kernel::domain::RevocationView;
+use wire_mesh_kernel::ports::{Clock, Identity, KeyValueStorage};
+use wire_mesh_kernel::wire::identity::DeviceId;
 
 const START: u64 = 1_700_000_000_000;
 const HOUR: u64 = 60 * 60 * 1000;

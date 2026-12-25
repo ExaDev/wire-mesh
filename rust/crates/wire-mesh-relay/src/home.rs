@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use wire_mesh_core::adapters::{FsStorage, NodeIdentity};
-use wire_mesh_core::ports::KeyValueStorage;
+use wire_mesh_kernel::adapters::NodeIdentity;
+use wire_mesh_kernel::ports::KeyValueStorage;
 use wire_mesh_relay::RelaySettings;
+use wire_mesh_tokio::adapters::FsStorage;
 use zeroize::Zeroizing;
 
 use crate::Outcome;

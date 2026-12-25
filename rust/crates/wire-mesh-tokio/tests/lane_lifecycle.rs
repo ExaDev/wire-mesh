@@ -9,9 +9,10 @@ use fabric_schema::cose::{CapabilityToken, CoseSign1Envelope};
 use fabric_schema::identity::HostId;
 use fabric_schema::otel::W3cTraceContext;
 use fabric_traits::{MeshTransport, QosClass, StreamHandle, TransportEvent};
-use wire_mesh_core::adapters::{SystemClock, TlsIdentity};
-use wire_mesh_core::ports::Clock;
 use wire_mesh_domains::DOMAIN_CORE_DATA;
+use wire_mesh_kernel::adapters::SystemClock;
+use wire_mesh_kernel::ports::Clock;
+use wire_mesh_tokio::adapters::TlsIdentity;
 use wire_mesh_tokio::stream_token::sign_stream_token;
 use wire_mesh_tokio::{TokioMeshTransport, TrafficLane};
 

@@ -1,13 +1,13 @@
 //! The room-notice cases of `mint.v1.json`: `create_room_notice` given fixed inputs must produce exactly the recorded bytes, and the reader must give the recorded verdict on them.
 
-use wire_mesh_core::adapters::NodeIdentity;
-use wire_mesh_core::domain::mint::MintError;
-use wire_mesh_core::domain::revocation::RevocationView;
-use wire_mesh_core::domain::room::{
+use wire_mesh_kernel::adapters::NodeIdentity;
+use wire_mesh_kernel::domain::mint::MintError;
+use wire_mesh_kernel::domain::revocation::RevocationView;
+use wire_mesh_kernel::domain::room::{
     create_room_notice, verify_room_notice, NewRoomNotice, RoomNoticeRejection, RoomNoticeVerdict,
 };
-use wire_mesh_wire::room::MessageRef;
-use wire_mesh_wire::tokens::CoseSign1;
+use wire_mesh_kernel::wire::room::MessageRef;
+use wire_mesh_kernel::wire::tokens::CoseSign1;
 
 use super::mint::FixedClock;
 use super::obj::{Check, Obj};

@@ -9,8 +9,8 @@ publish = false
 repository.workspace = true
 
 [dependencies]
-wire-mesh-wire = { path = "../wire-mesh-wire" }
-wire-mesh-core = { path = "../wire-mesh-core" }
+wire-mesh-kernel = { path = "../wire-mesh-kernel", features = ["cbor"] }
+wire-mesh-tokio = { path = "../wire-mesh-tokio" }
 wire-mesh-relay = { path = "../wire-mesh-relay" }
 async-trait = { workspace = true }
 base64 = { workspace = true }

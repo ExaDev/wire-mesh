@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use ed25519_dalek::SigningKey;
 use fabric_schema::identity::HostId;
 use fabric_traits::FabricError;
-use wire_mesh_core::adapters::{TlsIdentity, TlsTransport};
+use wire_mesh_tokio::adapters::{TlsIdentity, TlsTransport};
 use wire_mesh_tokio::cluster_rpc::{
     call_unix_socket, read_rpc_frame, sign_envelope, write_rpc_frame, ClusterRpcEnvelope,
     ClusterRpcNode, ClusterRpcOp, WalSyncRequest, WalSyncResponse,

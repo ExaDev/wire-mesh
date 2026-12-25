@@ -4,11 +4,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use tokio::sync::{watch, Mutex, MutexGuard};
-use wire_mesh_core::domain::{device_id_from_hex, device_id_to_hex};
-use wire_mesh_core::ports::{CoreError, Identity, KeyValueStorage};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::value::CborValue;
-use wire_mesh_wire::{decode_exact, to_vec};
+use wire_mesh_kernel::domain::{device_id_from_hex, device_id_to_hex};
+use wire_mesh_kernel::ports::{CoreError, Identity, KeyValueStorage};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::value::CborValue;
+use wire_mesh_kernel::wire::{decode_exact, to_vec};
 
 use crate::group::{Accepted, Group, Refusal};
 use crate::record::{Claims, GroupId, Record, RecordError, RecordHash};

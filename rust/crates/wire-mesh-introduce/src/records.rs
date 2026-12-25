@@ -3,15 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU8;
 
-use wire_mesh_core::domain::gossip_directory::{is_admissible_length, MAX_DIRECTORY_DEVICES};
-use wire_mesh_core::domain::mint::MAX_EXACT_INTEGER;
-use wire_mesh_core::domain::{verify_peer_advert, PeerAdvertVerdict, RevocationCheck};
-use wire_mesh_core::ports::{Clock, Identity};
 use wire_mesh_group::{Freshness, Group, Standing};
 use wire_mesh_invite::{device_certificate_id, verify_device_certificate, CredentialRefusal};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::tokens::CoseSign1;
-use wire_mesh_wire::transport::PeerAdvert;
+use wire_mesh_kernel::domain::gossip_directory::{is_admissible_length, MAX_DIRECTORY_DEVICES};
+use wire_mesh_kernel::domain::mint::MAX_EXACT_INTEGER;
+use wire_mesh_kernel::domain::{verify_peer_advert, PeerAdvertVerdict, RevocationCheck};
+use wire_mesh_kernel::ports::{Clock, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::tokens::CoseSign1;
+use wire_mesh_kernel::wire::transport::PeerAdvert;
 
 use crate::passed::{read_introduction, Passed};
 use crate::rules::{Introducer, Peer, Rules};

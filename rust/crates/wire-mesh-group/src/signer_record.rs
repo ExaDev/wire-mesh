@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
-use wire_mesh_core::ports::{CoreError, Identity};
-use wire_mesh_wire::identity::{DeviceId, IdentityKey};
-use wire_mesh_wire::to_vec;
-use wire_mesh_wire::value::CborValue;
+use wire_mesh_kernel::ports::{CoreError, Identity};
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_kernel::wire::to_vec;
+use wire_mesh_kernel::wire::value::CborValue;
 
 use crate::group::Heads;
 use crate::record::{

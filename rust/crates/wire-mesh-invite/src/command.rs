@@ -1,8 +1,8 @@
 //! The two commands a device sends an inviter, and the answer to both (`conformance/spec/invitations.md`).
 
-use wire_mesh_wire::management::{ManageCommand, ManageOk, ManageParams};
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::management::{ManageCommand, ManageOk, ManageParams};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
 
 use crate::invitation::{read_routes, routes_value, Route, Secret};
 
@@ -141,8 +141,8 @@ impl Credentials {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wire_mesh_core::domain::bytes_from_hex;
-    use wire_mesh_wire::{decode_frame, Frame};
+    use wire_mesh_kernel::domain::bytes_from_hex;
+    use wire_mesh_kernel::wire::{decode_frame, Frame};
 
     #[test]
     fn the_commands_are_the_ones_the_vectors_hold() {

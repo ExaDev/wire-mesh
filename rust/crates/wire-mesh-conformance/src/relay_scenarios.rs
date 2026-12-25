@@ -1,4 +1,4 @@
-//! The `handshake_scenarios` section of `secure-channel.v1.json`, checked against `wire_mesh_core::domain::relay_channels`: each scenario's parties are built from its identities, their handshakes begin from the fixed ephemeral keys the file names (so every hello is the same bytes the file holds), and the steps run one at a time to quiescence on a manual clock. After each step what changed is compared with what the file expects: the hellos sent (by the handshake each belongs to), the seals that completed with the counter of every frame, the seals that failed, the frame an open produced and the faults reported. Every field of the section is read, and a field this module does not read fails the run.
+//! The `handshake_scenarios` section of `secure-channel.v1.json`, checked against `wire_mesh_kernel::domain::relay_channels`: each scenario's parties are built from its identities, their handshakes begin from the fixed ephemeral keys the file names (so every hello is the same bytes the file holds), and the steps run one at a time to quiescence on a manual clock. After each step what changed is compared with what the file expects: the hellos sent (by the handshake each belongs to), the seals that completed with the counter of every frame, the seals that failed, the frame an open produced and the faults reported. Every field of the section is read, and a field this module does not read fails the run.
 //!
 //! A seal that waits for a channel is a future left unfinished between steps; quiescence is reached by polling every unfinished future until none changes, with no scheduler, so the order of events is the order of the polls.
 
@@ -10,15 +10,15 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use serde_json::Value;
-use wire_mesh_core::adapters::NodeIdentity;
-use wire_mesh_core::domain::relay_channels::{
+use wire_mesh_kernel::adapters::NodeIdentity;
+use wire_mesh_kernel::domain::relay_channels::{
     HandshakeSource, HelloSender, RelayChannels, RelayError, RelayOptions, SealPurpose,
 };
-use wire_mesh_core::domain::secure_channel::{begin_handshake_with, PendingHandshake};
-use wire_mesh_core::ports::{Clock, CoreError, Identity};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::secure_channel::{SecureDataFrame, SecureHelloFrame};
-use wire_mesh_wire::{decode_frame, Frame};
+use wire_mesh_kernel::domain::secure_channel::{begin_handshake_with, PendingHandshake};
+use wire_mesh_kernel::ports::{Clock, CoreError, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::secure_channel::{SecureDataFrame, SecureHelloFrame};
+use wire_mesh_kernel::wire::{decode_frame, Frame};
 
 use super::obj::{Check, Obj};
 

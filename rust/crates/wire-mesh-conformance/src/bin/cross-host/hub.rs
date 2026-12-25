@@ -3,19 +3,18 @@
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use wire_mesh_core::adapters::{
-    MemoryStorage, MonotonicClock, NodeIdentity, StunResponder, TcpTransport,
-};
-use wire_mesh_core::domain::hub_mailbox::{HubMailbox, MailboxLimits};
-use wire_mesh_core::domain::relay_hub::{MailboxRefusal, RelayHub, RelayHubOptions};
-use wire_mesh_core::domain::session::{
+use wire_mesh_kernel::adapters::{MemoryStorage, MonotonicClock, NodeIdentity};
+use wire_mesh_kernel::domain::hub_mailbox::{HubMailbox, MailboxLimits};
+use wire_mesh_kernel::domain::relay_hub::{MailboxRefusal, RelayHub, RelayHubOptions};
+use wire_mesh_kernel::ports::{Connection, CoreError, Identity, ListenGuard, SourceTag, Transport};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::management::{ManageOutcome, ManageParams};
+use wire_mesh_kernel::wire::value::CborValue;
+use wire_mesh_kernel::wire::{encode_frame, Frame};
+use wire_mesh_tokio::adapters::{StunResponder, TcpTransport};
+use wire_mesh_tokio::domain::session::{
     HandlerRegistry, IncomingManageRequest, ManageRequestHandler,
 };
-use wire_mesh_core::ports::{Connection, CoreError, Identity, ListenGuard, SourceTag, Transport};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::management::{ManageOutcome, ManageParams};
-use wire_mesh_wire::value::CborValue;
-use wire_mesh_wire::{encode_frame, Frame};
 
 use crate::support::{direct_session, ok, refused, shifted, Fields, Outcome, DRIVE_VERB};
 

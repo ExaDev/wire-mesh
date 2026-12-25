@@ -3,14 +3,14 @@
 use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
-use wire_mesh_core::adapters::MemoryStorage;
-use wire_mesh_core::domain::data_sync::{
+use wire_mesh_kernel::adapters::MemoryStorage;
+use wire_mesh_kernel::domain::data_sync::{
     append_own_entry, handle_data_entries, handle_data_have, handle_data_request, head_seq_for,
     read_entries, AppendError, DataEntriesOutcome,
 };
-use wire_mesh_core::ports::KeyValueStorage;
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::{decode_frame, Frame};
+use wire_mesh_kernel::ports::KeyValueStorage;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::{decode_frame, Frame};
 
 use super::decode_hex;
 use super::obj::{Check, Obj};
@@ -452,8 +452,8 @@ async fn run_refused_head(case: &RefusedHead) -> Check {
     let storage = loaded(&case.store).await?;
     let peer = case.own;
     let storage_fault =
-        |what: &str, result: Result<(), wire_mesh_core::ports::CoreError>| match result {
-            Err(wire_mesh_core::ports::CoreError::Storage(_)) => Ok(()),
+        |what: &str, result: Result<(), wire_mesh_kernel::ports::CoreError>| match result {
+            Err(wire_mesh_kernel::ports::CoreError::Storage(_)) => Ok(()),
             other => Err(format!("{what}: expected a storage fault, got {other:?}")),
         };
     storage_fault(
@@ -464,7 +464,7 @@ async fn run_refused_head(case: &RefusedHead) -> Check {
         "handle_data_have",
         handle_data_have(
             &storage,
-            &wire_mesh_wire::data::DataHaveFrame { peer, head_seq: 1 },
+            &wire_mesh_kernel::wire::data::DataHaveFrame { peer, head_seq: 1 },
         )
         .await
         .map(|_| ()),
@@ -473,7 +473,7 @@ async fn run_refused_head(case: &RefusedHead) -> Check {
         "handle_data_request",
         handle_data_request(
             &storage,
-            &wire_mesh_wire::data::DataRequestFrame { peer, from_seq: 0 },
+            &wire_mesh_kernel::wire::data::DataRequestFrame { peer, from_seq: 0 },
             1,
         )
         .await
@@ -483,7 +483,7 @@ async fn run_refused_head(case: &RefusedHead) -> Check {
         "handle_data_entries",
         handle_data_entries(
             &storage,
-            &wire_mesh_wire::data::DataEntriesFrame {
+            &wire_mesh_kernel::wire::data::DataEntriesFrame {
                 peer,
                 from_seq: 0,
                 entries: vec![vec![1]],
@@ -497,7 +497,7 @@ async fn run_refused_head(case: &RefusedHead) -> Check {
         read_entries(&storage, &peer, 0).await.map(|_| ()),
     )?;
     match append_own_entry(&storage, &peer, vec![1]).await {
-        Err(AppendError::Storage(wire_mesh_core::ports::CoreError::Storage(_))) => {}
+        Err(AppendError::Storage(wire_mesh_kernel::ports::CoreError::Storage(_))) => {}
         other => {
             return Err(format!(
                 "append_own_entry: expected a storage fault, got {other:?}"
@@ -545,7 +545,7 @@ async fn run_rust_only(case: &RustOnlyCase) -> Check {
     };
     let outcome = match got {
         Ok(name) => name,
-        Err(wire_mesh_core::ports::CoreError::Storage(_)) => "storage_fault",
+        Err(wire_mesh_kernel::ports::CoreError::Storage(_)) => "storage_fault",
         Err(other) => return Err(format!("an unexpected error: {other}")),
     };
     if outcome != case.returns {

@@ -3,11 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::Value;
-use wire_mesh_core::adapters::NodeIdentity;
-use wire_mesh_core::domain::{bytes_to_hex, device_id_to_hex};
 use wire_mesh_group::{Group, Record, RecordHash};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::to_vec;
+use wire_mesh_kernel::adapters::NodeIdentity;
+use wire_mesh_kernel::domain::{bytes_to_hex, device_id_to_hex};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::to_vec;
 
 use super::obj::{Check, Obj};
 use super::specification::Specification;

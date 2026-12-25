@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
-use wire_mesh_core::ports::Clock;
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::to_vec;
-use wire_mesh_wire::value::CborValue;
+use wire_mesh_kernel::ports::Clock;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::to_vec;
+use wire_mesh_kernel::wire::value::CborValue;
 
 use crate::group::{Accepted, Group, Heads, Unreached};
 use crate::record::{bytes, hashes, map, AdminClaims, Fields, GroupId, RecordError, RecordHash};

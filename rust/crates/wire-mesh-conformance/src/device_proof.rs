@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use wire_mesh_core::adapters::NodeIdentity;
-use wire_mesh_core::domain::{hub_name, verify_device_proof, DeviceProofRejection};
-use wire_mesh_core::ports::Identity;
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::transport::device_proof_signing_input;
-use wire_mesh_wire::{decode_frame, Frame};
+use wire_mesh_kernel::adapters::NodeIdentity;
+use wire_mesh_kernel::domain::{hub_name, verify_device_proof, DeviceProofRejection};
+use wire_mesh_kernel::ports::Identity;
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::transport::device_proof_signing_input;
+use wire_mesh_kernel::wire::{decode_frame, Frame};
 
 use super::obj::{Check, Obj};
 use super::report_first_divergence;

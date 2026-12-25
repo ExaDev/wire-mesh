@@ -4,14 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity};
-use wire_mesh_core::ports::{CoreError, Identity, KeyValueStorage};
 use wire_mesh_group::{
     Accepted, Action, Admin, AdminClaims, AdminError, Claims, EntryClaims, GrantHash, Group,
     GroupId, GroupStore, Place, Record, RecordError, RecordHash, Refusal, StoreError, Terms,
     MAX_RECORD_BYTES,
 };
-use wire_mesh_wire::identity::{DeviceId, IdentityKey};
+use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity};
+use wire_mesh_kernel::ports::{CoreError, Identity, KeyValueStorage};
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
 
 type Key = Arc<NodeIdentity>;
 

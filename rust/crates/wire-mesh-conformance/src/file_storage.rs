@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
-use wire_mesh_core::adapters::FsStorage;
-use wire_mesh_core::domain::fs_layout::{
+use wire_mesh_kernel::domain::fs_layout::{
     check_key, key_to_relative_path, relative_path_to_key, KeyRefusal,
 };
-use wire_mesh_core::ports::{CoreError, KeyValueStorage};
+use wire_mesh_kernel::ports::{CoreError, KeyValueStorage};
+use wire_mesh_tokio::adapters::FsStorage;
 
 use super::decode_hex;
 use super::obj::{Check, Obj};

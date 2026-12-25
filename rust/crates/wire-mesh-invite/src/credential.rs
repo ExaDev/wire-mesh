@@ -1,11 +1,11 @@
 //! What a device certificate and a peer grant have in common: each is a capability token one key signed for another, which nobody can pass on.
 
-use wire_mesh_core::domain::{
+use wire_mesh_kernel::domain::{
     verify_capability_token, RevocationCheck, TokenRejection, TokenVerdict,
 };
-use wire_mesh_core::ports::{Clock, Identity};
-use wire_mesh_wire::identity::DeviceId;
-use wire_mesh_wire::tokens::{CoseSign1, TokenClaims};
+use wire_mesh_kernel::ports::{Clock, Identity};
+use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::tokens::{CoseSign1, TokenClaims};
 
 /// Why a certificate or a grant does not hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
