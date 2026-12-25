@@ -18,7 +18,7 @@ use wire_mesh_kernel::domain::{
     RevocationView,
 };
 use wire_mesh_kernel::ports::{
-    Clock, Connection, CoreError, Identity, KeyValueStorage, ListenGuard, Stopped, Transport,
+    Clock, Connection, CoreError, Identity, KeyValueStorage, ListenGuard, Stopped,
 };
 use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::management::{
@@ -474,21 +474,17 @@ impl Relay {
 
         let serving = Arc::clone(&shared);
         let off = switched_off.clone();
-        let listening = transport
-            .listen(
-                &settings.listen,
-                Arc::new(move |connection| {
-                    let serving = Arc::clone(&serving);
-                    let off = off.clone();
-                    tokio::spawn(async move { serving.serve(connection, off).await });
-                }),
-            )
-            .await?;
+        let (listening, reflecting) = StunResponder::beside(
+            &transport,
+            &settings.listen,
+            Arc::new(move |connection| {
+                let serving = Arc::clone(&serving);
+                let off = off.clone();
+                tokio::spawn(async move { serving.serve(connection, off).await });
+            }),
+        )
+        .await?;
         let address = listening.address();
-        let udp = address
-            .parse()
-            .map_err(|_| CoreError::Transport(format!("{address} is not an address")))?;
-        let reflecting = StunResponder::bind(udp).await?;
 
         let mut off = switched_off;
         tokio::spawn(async move {
