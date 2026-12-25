@@ -9,6 +9,7 @@ use tokio::net::UdpSocket;
 use tokio::task::AbortHandle;
 
 use crate::adapters::listener::{accept_until_fatal, ListenerStatus};
+use crate::adapters::tcp_transport::parse_host_port;
 use wire_mesh_kernel::ports::{CoreError, ListenGuard, OnConnection, Stopped, Transport};
 
 const BINDING_REQUEST: u16 = 0x0001;
@@ -167,15 +168,14 @@ impl StunResponder {
     ///
     /// # Errors
     ///
-    /// A [`CoreError::Transport`] when `address` is not an `ip:port` or cannot be bound over both.
+    /// A [`CoreError::Transport`] when `address`, a `host:port` that the transport may take with its scheme before it, resolves to nothing or cannot be bound over both.
     pub async fn beside(
         transport: &dyn Transport,
         address: &str,
         on_connection: OnConnection,
     ) -> Result<(Box<dyn ListenGuard>, Self), CoreError> {
-        let wanted: SocketAddr = address
-            .parse()
-            .map_err(|_| CoreError::Transport(format!("{address} is not an ip:port")))?;
+        let host_port = address.split_once("://").map_or(address, |(_, rest)| rest);
+        let wanted = parse_host_port(host_port, "")?;
         let attempts = if wanted.port() == 0 { PORT_CHOICES } else { 1 };
         // The numbers that were not free over TCP stay taken, so that the system chooses others.
         let mut passed_over = Vec::new();
@@ -265,6 +265,14 @@ mod tests {
         assert_eq!(tcp, udp);
         assert!(!tcp.ends_with(":0"), "{tcp}");
         assert!(beside(PORT_CHOICES, "127.0.0.1:0").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_host_name_and_a_scheme_are_accepted_as_the_transports_do() {
+        for address in ["localhost:0", "tls://127.0.0.1:0"] {
+            let (tcp, udp) = beside(0, address).await.unwrap();
+            assert_eq!(tcp, udp, "{address}");
+        }
     }
 
     #[tokio::test]
