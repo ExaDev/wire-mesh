@@ -1042,6 +1042,34 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, CoreError> {
     Ok(out)
 }
 
+/// What presents the certificate of `shown` and signs with the key of `signer`, which the usual constructors refuse unless the two belong together.
+#[cfg(test)]
+fn presenting(shown: &TlsIdentity, signer: &TlsIdentity) -> Arc<rustls::sign::SingleCertAndKey> {
+    let key = PrivatePkcs8KeyDer::from(signer.key_pkcs8_der.clone());
+    let key = peer_provider()
+        .key_provider
+        .load_private_key(PrivateKeyDer::Pkcs8(key))
+        .expect("key");
+    let certificate = CertificateDer::from(shown.cert_der.clone());
+    let certified = rustls::sign::CertifiedKey::new(vec![certificate], key);
+    Arc::new(rustls::sign::SingleCertAndKey::from(certified))
+}
+
+/// A client that accepts any server, presents the certificate of `shown` when asked for one and signs with the key of `signer`.
+#[cfg(test)]
+pub(crate) fn client_presenting(shown: &TlsIdentity, signer: &TlsIdentity) -> ClientConfig {
+    let provider = peer_provider();
+    ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(PEER_VERSIONS)
+        .expect("versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinningServerVerifier {
+            expected_peer: None,
+            provider,
+        }))
+        .with_client_cert_resolver(presenting(shown, signer))
+}
+
 /// A certificate that carries `public_key` and nothing else of note, as whoever signs it chooses.
 #[cfg(test)]
 fn certificate_of(public_key: &[u8]) -> Vec<u8> {
@@ -1498,14 +1526,6 @@ mod tests {
         let (holder, other) = (TlsIdentity::generate_p256(), TlsIdentity::generate_p256());
         for (presented, refused) in [(&holder, false), (&other, true)] {
             let provider = peer_provider();
-            let key = PrivatePkcs8KeyDer::from(holder.key_pkcs8_der.clone());
-            let key = provider
-                .key_provider
-                .load_private_key(PrivateKeyDer::Pkcs8(key))
-                .expect("key");
-            let certificate = CertificateDer::from(presented.cert_der.clone());
-            // Unlike the usual constructor, this one lets the two differ.
-            let certified = rustls::sign::CertifiedKey::new(vec![certificate], key);
             let config = ServerConfig::builder_with_provider(Arc::clone(&provider))
                 .with_protocol_versions(PEER_VERSIONS)
                 .expect("versions")
@@ -1513,7 +1533,7 @@ mod tests {
                     clients: ClientAuth::Required,
                     provider,
                 }))
-                .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(certified)));
+                .with_cert_resolver(presenting(presented, &holder));
             let acceptor = TlsAcceptor::from(Arc::new(config));
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
             let address = listener.local_addr().expect("address");
@@ -1522,6 +1542,63 @@ mod tests {
                 acceptor.accept(socket).await
             });
             assert_eq!(connected.is_err(), refused);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_authenticated_stream_is_refused_to_a_client_with_the_certificate_of_somebody_else()
+    {
+        let (client, other) = (TlsIdentity::generate_p256(), TlsIdentity::generate_p256());
+        let device = client.device_id().expect("device id");
+        for (shown, accepted) in [(&client, true), (&other, false)] {
+            let connector = TlsConnector::from(Arc::new(client_presenting(shown, &client)));
+            let server = TlsTransport::new(TlsIdentity::generate_p256());
+            let acceptor = server.authenticated_acceptor().expect("acceptor");
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            let name = ServerName::try_from("wire-mesh.invalid").expect("name");
+            let (_dialled, stream) =
+                tokio::join!(connector.connect(name, near), acceptor.accept(far));
+            assert_eq!(
+                stream.ok().map(|stream| stream.peer_device_id()),
+                accepted.then_some(device)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_listener_accepts_a_client_with_the_certificate_of_somebody_else() {
+        use tokio::io::AsyncReadExt;
+
+        let (client, other) = (TlsIdentity::generate_p256(), TlsIdentity::generate_p256());
+        let device = client.device_id().expect("device id");
+        for (shown, accepted) in [(&client, true), (&other, false)] {
+            let connector = TlsConnector::from(Arc::new(client_presenting(shown, &client)));
+            for required in [true, false] {
+                let (tx, mut rx) = mpsc::unbounded_channel::<Box<dyn Connection>>();
+                let guard = TlsTransport::new(TlsIdentity::generate_p256())
+                    .require_client_cert(required)
+                    .listen(
+                        "127.0.0.1:0",
+                        Arc::new(move |connection| {
+                            let _ = tx.send(connection);
+                        }),
+                    )
+                    .await
+                    .expect("listen");
+                let socket = TcpStream::connect(guard.address()).await.expect("dial");
+                let name = ServerName::try_from("wire-mesh.invalid").expect("name");
+                // A client is done before the server has checked what it presented.
+                let mut stream = connector.connect(name, socket).await.expect("connect");
+                let named = tokio::select! {
+                    connection = rx.recv() => connection.expect("listening").peer_device_id(),
+                    ended = stream.read_u8() => {
+                        assert!(ended.is_err(), "the listener sent {ended:?}");
+                        None
+                    }
+                };
+                assert_eq!(named, accepted.then_some(device), "required: {required}");
+                assert!(rx.try_recv().is_err());
+            }
         }
     }
 
