@@ -15,12 +15,16 @@ use tokio::task::AbortHandle;
 use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::{decode_frame, encode_frame, Frame};
 
+use crate::domain::relay_channels::{CHANNEL_OVERHEAD_BYTES, MAX_CHANNEL_FRAME_BYTES};
 use wire_mesh_kernel::ports::{Connection, CoreError, SourceTag};
 
 /// Receive-side and send-side frame-size cap: 16 MiB. The wire contract sets no
 /// bound; a deployment wanting a different cap swaps adapters or layers its
 /// own policy.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+// The longest frame a channel seals still fits in one of these once sealed.
+const _: () = assert!(MAX_CHANNEL_FRAME_BYTES + CHANNEL_OVERHEAD_BYTES <= MAX_FRAME_BYTES);
 
 /// A live full-duplex framed connection over any split async byte stream.
 pub(crate) struct FramedConnection {

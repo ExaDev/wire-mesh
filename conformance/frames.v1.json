@@ -232,40 +232,48 @@
       "wire_hex": "a364747970656d72656c61792d696e626f756e646d736f757263652d646576696365582022222222222222222222222222222222222222222222222222222222222222226d7461726765742d64657669636558203333333333333333333333333333333333333333333333333333333333333333"
     },
     {
-      "name": "secure_hello_v1",
+      "name": "channel_invite_v2",
       "message": {
-        "type": "secure-hello",
-        "ephemeral-key": {
-          "hex": "04aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        },
-        "nonce": {
-          "hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-        },
-        "identity-key": {
-          "alg": -8,
-          "public-key": {
-            "hex": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-          }
-        },
-        "to-device": {
-          "hex": "2222222222222222222222222222222222222222222222222222222222222222"
-        },
-        "signature": {
-          "hex": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-        }
+        "type": "channel-invite",
+        "version": 2
       },
-      "wire_hex": "a664747970656c7365637572652d68656c6c6f656e6f6e636550bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb697369676e61747572655840cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc69746f2d646576696365582022222222222222222222222222222222222222222222222222222222222222226c6964656e746974792d6b6579a263616c67276a7075626c69632d6b65795820eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee6d657068656d6572616c2d6b6579584104aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "wire_hex": "a264747970656e6368616e6e656c2d696e766974656776657273696f6e02"
     },
     {
-      "name": "secure_data_v1",
+      "name": "channel_tls_v2",
       "message": {
-        "type": "secure-data",
+        "type": "channel-tls",
+        "channel": {
+          "hex": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+        },
+        "records": {
+          "hex": "1703030012dddddddddddddddddddddddddddddddddddd"
+        },
+        "version": 2
+      },
+      "wire_hex": "a464747970656b6368616e6e656c2d746c73676368616e6e656c500c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c677265636f726473571703030012dddddddddddddddddddddddddddddddddddd6776657273696f6e02"
+    },
+    {
+      "name": "channel_refusal_v2",
+      "message": {
+        "type": "channel-refusal",
+        "version": 2
+      },
+      "wire_hex": "a264747970656f6368616e6e656c2d7265667573616c6776657273696f6e02"
+    },
+    {
+      "name": "path_data_v2",
+      "message": {
+        "type": "path-data",
+        "channel": {
+          "hex": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+        },
         "counter": 3,
-        "ciphertext": {
-          "hex": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        "frame": {
+          "hex": "eeeeeeeeeeeeeeee"
         }
       },
-      "wire_hex": "a364747970656b7365637572652d6461746167636f756e746572036a636970686572746578745820dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      "wire_hex": "a4647479706569706174682d64617461656672616d6548eeeeeeeeeeeeeeee676368616e6e656c500c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c67636f756e74657203"
     },
     {
       "name": "coordinator_v1_with_capacity_hint",

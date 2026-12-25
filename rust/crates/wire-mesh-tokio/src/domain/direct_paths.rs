@@ -1,6 +1,6 @@
 //! Direct paths to the peers a session reaches through a relay (`conformance/spec/transport.md`): when to try for one, the exchange of `candidates` and `sync-punch` that arranges it, and moving a peer's traffic onto it and back.
 //!
-//! A path carries the same `secure-data` frames, of the same channel, that the relay would have carried. It is trusted no more than the relay: neither can read a frame, forge one or say who sent it. The relay keeps the pairing, carries every handshake, and carries the traffic again when the path ends.
+//! A path is a connection of its own, on which each end has proved its device, so frames go over it without the TLS of the channel through the relay. They count on in the same channel, which is what keeps them in order when traffic moves from one way to the other. The relay keeps the pairing, carries every channel's handshake, and carries the traffic again when the path ends.
 //!
 //! Finding a path tells the peer this node's addresses and sends packets to the addresses the peer names, so nothing here happens with a peer the application has not allowed ([`DirectOptions::may_connect`]).
 
@@ -13,12 +13,12 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 use wire_mesh_kernel::wire::identity::DeviceId;
-use wire_mesh_kernel::wire::secure_channel::SecureDataFrame;
+use wire_mesh_kernel::wire::secure_channel::PathDataFrame;
 use wire_mesh_kernel::wire::transport::{CandidatesFrame, SyncPunchFrame, WireCandidate};
 use wire_mesh_kernel::wire::Frame;
 
-use wire_mesh_kernel::domain::relay_channels::{SealPurpose, HANDSHAKE_WINDOW_MS};
-use wire_mesh_kernel::domain::relay_client::{HubLink, RelayClient};
+use crate::domain::relay_channels::{SealPurpose, HANDSHAKE_WINDOW_MS};
+use crate::domain::relay_client::{HubLink, RelayClient};
 use wire_mesh_kernel::ports::{Clock, Connection, CoreError, PathFinder, PunchTerms};
 
 /// The most addresses taken from one peer. Each is sent packets, so this bounds what a peer can have this node send, and where.
@@ -68,8 +68,8 @@ pub struct DirectOptions {
 
 /// What the direct paths hand the session.
 pub(crate) enum DirectInput {
-    /// Sealed data from the far end of the path with a peer.
-    Data(DeviceId, SecureDataFrame),
+    /// Data from the far end of the path with a peer.
+    Data(DeviceId, PathDataFrame),
     /// The path numbered so ended, after everything it delivered.
     Ended(DeviceId, u64),
 }
@@ -337,18 +337,23 @@ impl DirectPaths {
         path: u64,
         mut connection: Box<dyn Connection>,
     ) -> Result<(), CoreError> {
+        if connection.peer_device_id() != Some(peer) {
+            return Err(CoreError::Crypto(
+                "the far end of the path did not prove that it is the peer".to_owned(),
+            ));
+        }
         let mut frames = connection.receive()?;
         self.relay.set_path(peer, Arc::new(PathLink(connection)));
         let paths = Arc::clone(self);
         let reader = tokio::spawn(async move {
             let mut first = true;
             while let Some(frame) = std::future::poll_fn(|cx| frames.as_mut().poll_next(cx)).await {
-                let Frame::SecureData(data) = frame else {
+                let Frame::PathData(data) = frame else {
                     continue;
                 };
                 if std::mem::take(&mut first) {
                     // The channel refuses a frame that arrives after a later one, so this one waits for those sent before it. An elapsed wait means that some were lost.
-                    let arrived = paths.relay.caught_up(peer, data.counter);
+                    let arrived = paths.relay.caught_up(peer, data.channel, data.counter);
                     let _ = tokio::time::timeout(CATCH_UP, arrived).await;
                 }
                 if paths
@@ -384,7 +389,7 @@ impl DirectPaths {
             .expect("a connection not yet received from");
     }
 
-    /// Notes that a frame from `peer` arrived over its path and opened.
+    /// Notes that a frame from `peer` arrived over its path and was taken.
     pub(crate) fn on_delivered(&self, peer: DeviceId) {
         if let Some(path) = self
             .lock()

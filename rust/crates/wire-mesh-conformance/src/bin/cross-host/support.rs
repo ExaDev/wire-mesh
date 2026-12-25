@@ -9,8 +9,6 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use wire_mesh_kernel::adapters::{MonotonicClock, NodeIdentity, SystemClock};
-use wire_mesh_kernel::domain::relay_channels::{RelayChannels, RelayOptions};
-use wire_mesh_kernel::domain::relay_client::{HubLink, RelayClient};
 use wire_mesh_kernel::ports::{Connection, Identity, Transport};
 use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::management::{
@@ -18,7 +16,8 @@ use wire_mesh_kernel::wire::management::{
 };
 use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
-use wire_mesh_tokio::adapters::TcpTransport;
+use wire_mesh_tokio::adapters::{ChannelTls, TcpTransport};
+use wire_mesh_tokio::domain::relay_client::{HubLink, RelayClient, RelayOptions};
 use wire_mesh_tokio::domain::session::{
     GossipConfig, HandlerRegistry, Session, SessionEvent, SessionOptions, HANDSHAKE_TIMEOUT,
 };
@@ -172,23 +171,22 @@ pub async fn join_hub(
     registry: HandlerRegistry,
 ) -> Outcome<HubSession> {
     let connection = TcpTransport::new().connect(hub).await?;
-    join_over(connection, relayed(identity, hub), registry).await
+    join_over(connection, relayed(identity, hub)?, registry).await
 }
 
 /// The options of a session with the relay hub at `hub`.
-pub fn relayed(identity: &Arc<NodeIdentity>, hub: &str) -> SessionOptions {
-    let signer = Arc::clone(identity) as Arc<dyn Identity>;
-    gossiping(identity, false)
+pub fn relayed(identity: &Arc<NodeIdentity>, hub: &str) -> Outcome<SessionOptions> {
+    let security = Arc::new(ChannelTls::of(identity)?);
+    Ok(gossiping(identity, false)
         .hub_address(hub)
         .relayed(move |link: Arc<dyn HubLink>| {
-            let channels = Arc::new(RelayChannels::new(
-                signer,
-                RelayClient::hello_sender(Arc::clone(&link)),
+            RelayClient::new(
+                link,
+                security,
                 Arc::new(MonotonicClock::new()),
                 RelayOptions::default(),
-            ));
-            Arc::new(RelayClient::new(link, channels))
-        })
+            )
+        }))
 }
 
 /// [`join_hub`] over an open connection, with the options from [`relayed`].

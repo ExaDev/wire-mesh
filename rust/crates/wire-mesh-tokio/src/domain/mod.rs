@@ -5,6 +5,8 @@ pub mod bulk;
 pub mod capability_grant;
 pub mod capability_request;
 pub mod direct_paths;
+pub mod relay_channels;
+pub mod relay_client;
 pub mod session;
 pub mod stream;
 pub mod topology;

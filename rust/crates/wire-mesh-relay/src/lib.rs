@@ -18,22 +18,3 @@ pub use admission::{
 };
 pub use member::{dial, join_relay, JoinError, JoinRelay, Membership, RefusedTokenHook};
 pub use server::{EndReason, Relay, RelayEvent, RelayLog, RelayOptions, RelaySettings};
-
-use wire_mesh_kernel::adapters::NodeIdentity;
-use wire_mesh_kernel::ports::{CoreError, Identity};
-use wire_mesh_kernel::wire::identity::IdentityKey;
-use wire_mesh_tokio::adapters::TlsIdentity;
-
-/// The TLS certificate of `identity`, so the device-id TLS authenticates is the one its tokens and adverts name.
-///
-/// # Errors
-///
-/// A [`CoreError`] when no certificate can be made for the key.
-pub fn tls_identity(identity: &NodeIdentity) -> Result<TlsIdentity, CoreError> {
-    let secret = identity.export_secret();
-    if identity.identity_key().alg == IdentityKey::ALG_ES256 {
-        TlsIdentity::from_p256_secret(&secret[..])
-    } else {
-        TlsIdentity::from_ed25519_secret(&secret[..])
-    }
-}

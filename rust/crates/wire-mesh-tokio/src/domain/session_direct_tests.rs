@@ -29,6 +29,7 @@ type FrameSender = Arc<Mutex<Option<mpsc::UnboundedSender<Frame>>>>;
 
 /// One end of a path in memory.
 struct End {
+    peer: DeviceId,
     to_peer: FrameSender,
     inbound: Option<mpsc::UnboundedReceiver<Frame>>,
     silent: Arc<AtomicBool>,
@@ -54,6 +55,10 @@ impl Connection for End {
         self.to_peer.lock().expect("lock").take();
         Ok(())
     }
+
+    fn peer_device_id(&self) -> Option<DeviceId> {
+        Some(self.peer)
+    }
 }
 
 impl Drop for End {
@@ -73,9 +78,16 @@ struct Network {
     begun: Mutex<usize>,
     /// While set, an end that closes tells the far one nothing, as when the network between them is gone.
     silent: Arc<AtomicBool>,
+    /// While set, who is at the far end of every path.
+    impostor: Mutex<Option<DeviceId>>,
 }
 
 impl Network {
+    /// Puts `impostor` at the far end of every path from here on.
+    fn stand_in(&self, impostor: DeviceId) {
+        *self.impostor.lock().expect("lock") = Some(impostor);
+    }
+
     /// Ends every open path.
     fn cut(&self) {
         for sender in self.senders.lock().expect("lock").drain(..) {
@@ -114,6 +126,7 @@ impl PathAttempt for Joining {
         assert_eq!(terms.peer_candidates, self.candidates());
         let mut nonces = [terms.local_nonce, terms.peer_nonce];
         nonces.sort_unstable();
+        let impostor = *self.0.impostor.lock().expect("lock");
         let mut waiting = self.0.waiting.lock().expect("lock");
         if let Some(end) = waiting.remove(&nonces) {
             return Ok(Box::new(end));
@@ -131,12 +144,14 @@ impl PathAttempt for Joining {
         waiting.insert(
             nonces,
             End {
+                peer: impostor.unwrap_or(terms.local),
                 to_peer: ours,
                 inbound: Some(from_us),
                 silent: Arc::clone(&self.0.silent),
             },
         );
         Ok(Box::new(End {
+            peer: impostor.unwrap_or(terms.peer),
             to_peer: theirs,
             inbound: Some(from_peer),
             silent: Arc::clone(&self.0.silent),
@@ -276,6 +291,7 @@ async fn frames_sent_through_a_slow_hub_before_the_path_opened_are_not_overtaken
     far.adopt(
         a.id,
         Box::new(End {
+            peer: a.id,
             to_peer: Arc::default(),
             inbound: Some(from_a),
             silent: Arc::default(),
@@ -530,6 +546,7 @@ async fn closing_the_session_ends_its_paths() {
 async fn direct_paths_without_a_relay_are_refused() {
     let network = Arc::new(Network::default());
     let connection = Box::new(End {
+        peer: DeviceId([1; 32]),
         to_peer: Arc::default(),
         inbound: None,
         silent: Arc::default(),
@@ -579,4 +596,22 @@ async fn a_registered_only_session_does_not_advertise_its_direct_paths() {
         );
         assert!(topology.relayed.is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_path_whose_far_end_is_another_device_is_not_taken() {
+    let (hub, network) = (Hub::new(), Arc::new(Network::default()));
+    network.stand_in(DeviceId([9; 32]));
+    let a = connected(&hub, &network, true).await;
+    let b = connected(&hub, &network, true).await;
+    ask(&a, b.id).await;
+    within(async {
+        while !network.waiting.lock().expect("lock").is_empty() || network.begun() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!a.session.is_direct(&b.id) && !b.session.is_direct(&a.id));
+    ask(&a, b.id).await;
 }

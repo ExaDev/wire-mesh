@@ -46,6 +46,8 @@ use wire_mesh_kernel::wire::{Extra, Frame};
 use wire_mesh_kernel::wire::identity::DeviceId;
 
 use crate::domain::direct_paths::{DirectInput, DirectOptions, DirectPaths, INPUT_QUEUE};
+use crate::domain::relay_channels::SealPurpose;
+use crate::domain::relay_client::{HubLink, RelayClient, RelayEvent};
 use crate::domain::stream::{ByteStream, StreamError, StreamHost, StreamRoute, StreamTable};
 use wire_mesh_kernel::domain::device_proof::prove_device;
 use wire_mesh_kernel::domain::gossip_directory::{AdvertOutcome, GossipDirectory};
@@ -54,8 +56,6 @@ use wire_mesh_kernel::domain::mint::MAX_EXACT_INTEGER;
 use wire_mesh_kernel::domain::path_trace::{
     build_path_trace_response, is_path_trace, ManageRequestSender,
 };
-use wire_mesh_kernel::domain::relay_channels::SealPurpose;
-use wire_mesh_kernel::domain::relay_client::{HubLink, RelayClient, RelayEvent};
 use wire_mesh_kernel::domain::self_advert::{
     build_self_advert, compute_topology_peers, SelfAdvertError, TopologyInputs, OWN_VERSION,
 };
@@ -239,7 +239,7 @@ pub enum SessionEvent {
     HandshakeRejected { reason: String },
     /// A `core/data` frame that arrived directly over the session's connection.
     Data { frame: DataFrame },
-    /// A `core/data` frame that arrived through a relay pairing and opened under the secure channel of `from`, the device that channel authenticated. `to_device` is the device the `relay-data` was explicitly addressed to, for a caller fronting several local devices behind one hub connection. A data frame that arrives directly over the connection is not delivered here.
+    /// A `core/data` frame that arrived through a relay pairing and opened under the channel of `from`, the device that channel authenticated. `to_device` is the device the `relay-data` was explicitly addressed to, for a caller fronting several local devices behind one hub connection. A data frame that arrives directly over the connection is not delivered here.
     RelayedData {
         from: DeviceId,
         to_device: Option<DeviceId>,
@@ -264,6 +264,8 @@ pub enum SessionEvent {
     DirectPathOpened { peer: DeviceId },
     /// The direct path with `peer` ended and the relay carries its traffic again. What was on its way over the path may be lost, so every request to the peer still waiting for its answer has failed and every stream with it was cut off. A bulk transfer with the peer stands still until its ack timeout, unless the caller tells its sender with [`BulkSender::on_connection_end`](crate::domain::bulk::BulkSender::on_connection_end), and can then be resumed.
     DirectPathClosed { peer: DeviceId },
+    /// The channel with `peer`, reached through the relay, ended: the peer dropped it, or something on its way was lost or altered. As when a direct path ends, every request to the peer still waiting for its answer has failed and every stream with it was cut off. The next frame sent to the peer makes a new channel.
+    ChannelLost { peer: DeviceId },
     /// Adverts of one gossip frame were refused: one did not verify, its time or size is out of range, or the directory is full. One refused advert says nothing about the others of its frame, which are applied. A frame produces one event whatever its number of refusals (a hub can put thousands of forged adverts in a frame at no cost to itself, and an event per advert would grow this session's unbounded queue with them): `first` and `reason` are those of the first refusal and `count` is how many the frame had.
     AdvertsRefused {
         first: DeviceId,
@@ -805,11 +807,11 @@ async fn run_dispatch_loop(
             Some(input) = direct_input.recv() => {
                 match (input, &relayed, &direct_paths) {
                     (DirectInput::Data(peer, data), Some(relayed), _) => {
-                        if let Some((from, frame)) = relayed.relay.open_direct(peer, &data) {
+                        if let Some(frame) = relayed.relay.open_direct(peer, &data) {
                             if let Some(paths) = &direct_paths {
-                                paths.on_delivered(from);
+                                paths.on_delivered(peer);
                             }
-                            relayed.act(from, None, false, frame);
+                            relayed.act(peer, None, false, frame);
                         }
                     }
                     (DirectInput::Ended(peer, path), _, Some(paths)) => paths.on_ended(peer, path),
@@ -983,24 +985,32 @@ async fn run_dispatch_loop(
                 let Some(relayed) = relayed.as_ref() else {
                     continue;
                 };
-                for RelayEvent::Frame {
-                    from,
-                    to_device,
-                    frame,
-                } in relayed.relay.on_frame(&frame).await
-                {
+                match relayed.relay.on_frame(&frame) {
+                    None => {}
+                    Some(RelayEvent::Lost { peer, error }) => {
+                        let why = format!("the channel with the peer ended: {error}");
+                        reject_pending_to(&pending, peer, &why);
+                        streams.cut_off(peer, &why);
+                        let _ = events_tx.send(SessionEvent::ChannelLost { peer });
+                    }
                     // Losing a path fails the requests that wait for the peer, so an answer is taken before it, and a request after it, whose own answer then goes through the relay.
-                    let is_answer = matches!(frame, Frame::ManageResponse(_));
-                    if is_answer {
-                        relayed.act(from, to_device, true, frame);
-                        if let Some(paths) = &direct_paths {
-                            paths.on_relayed(from);
+                    Some(RelayEvent::Frame {
+                        from,
+                        to_device,
+                        frame,
+                    }) => {
+                        let is_answer = matches!(frame, Frame::ManageResponse(_));
+                        if is_answer {
+                            relayed.act(from, to_device, true, frame);
+                            if let Some(paths) = &direct_paths {
+                                paths.on_relayed(from);
+                            }
+                        } else {
+                            if let Some(paths) = &direct_paths {
+                                paths.on_relayed(from);
+                            }
+                            relayed.act(from, to_device, true, frame);
                         }
-                    } else {
-                        if let Some(paths) = &direct_paths {
-                            paths.on_relayed(from);
-                        }
-                        relayed.act(from, to_device, true, frame);
                     }
                 }
             }
@@ -1097,7 +1107,7 @@ impl Session {
         Self::accept_with(connection, local_domains, registry, SessionOptions::new()).await
     }
 
-    /// [`Session::accept`] for a connection to a relay hub: `relay` is given the link the session sends through (build the secure channels' hello sender from it with [`RelayClient::hello_sender`]) and returns the relay client the session then drives. Frames that arrive as `relay-inbound` or `relay-data` go to it, and [`Session::send_manage_request_via`] and [`Session::send_data_frame_via`] send through it.
+    /// [`Session::accept`] for a connection to a relay hub: `relay` is given the link the session sends through and returns the relay client the session then drives. Frames that arrive as `relay-inbound` or `relay-data` go to it, and [`Session::send_manage_request_via`] and [`Session::send_data_frame_via`] send through it.
     ///
     /// # Errors
     ///

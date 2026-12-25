@@ -73,7 +73,7 @@ skip = [
 allow = [
     { crate = "aead", reason = "pulled in by aes-gcm" },
     { crate = "aes", reason = "pulled in by aes-gcm" },
-    { crate = "aes-gcm", reason = "AES-GCM authenticated encryption for secure channels" },
+    { crate = "aes-gcm", reason = "AES-GCM authenticated encryption for group keys" },
     { crate = "aho-corasick", reason = "pulled in by regex, regex-automata" },
     { crate = "anstream", reason = "pulled in by clap_builder" },
     { crate = "anstyle", reason = "pulled in by anstream, clap_builder" },
@@ -178,7 +178,7 @@ allow = [
     { crate = "heapless", reason = "pulled in by postcard" },
     { crate = "heck", reason = "pulled in by cbindgen, clap_derive" },
     { crate = "hex", reason = "pulled in by frost-core, frost-rerandomized" },
-    { crate = "hkdf", reason = "HKDF key derivation for secure channels" },
+    { crate = "hkdf", reason = "HKDF key derivation for group keys and for the tags of a direct path" },
     { crate = "hmac", reason = "pulled in by hkdf, rfc6979" },
     { crate = "http", reason = "pulled in by http-body, worker" },
     { crate = "http-body", reason = "pulled in by worker" },

@@ -299,11 +299,14 @@ async fn members_that_ask_for_direct_paths_open_one_which_ends_with_the_membersh
     let relay = start(RelayOptions::default()).await;
     let (member, other) = (peer(), peer());
     // The relay is the STUN server too.
-    let direct = DirectOptions {
-        finder: Arc::new(HolePuncher::new(HolePunchConfig {
-            bind: "127.0.0.1:0".parse().expect("address"),
-            stun_servers: vec![relay.relay.address().to_owned()],
-        })),
+    let direct = |identity: &NodeIdentity| DirectOptions {
+        finder: Arc::new(HolePuncher::new(
+            HolePunchConfig {
+                bind: "127.0.0.1:0".parse().expect("address"),
+                stun_servers: vec![relay.relay.address().to_owned()],
+            },
+            TlsIdentity::of(identity).expect("tls"),
+        )),
         may_connect: Arc::new(|_| true),
         clock: Arc::new(SystemClock),
     };
@@ -312,7 +315,7 @@ async fn members_that_ask_for_direct_paths_open_one_which_ends_with_the_membersh
         let token = relay.grant(identity).await;
         joined.push(
             relay
-                .join_with(identity, Some(token), Some(direct.clone()))
+                .join_with(identity, Some(token), Some(direct(identity)))
                 .await
                 .expect("joined"),
         );

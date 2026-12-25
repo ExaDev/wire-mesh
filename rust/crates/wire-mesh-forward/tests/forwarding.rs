@@ -20,10 +20,9 @@ use wire_mesh_kernel::ports::{Clock, Identity, ListenGuard, Transport};
 use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 use wire_mesh_relay::{
-    dial, join_relay, mint_relay_grant, tls_identity, JoinRelay, Membership, Relay, RelayOptions,
-    RelaySettings,
+    dial, join_relay, mint_relay_grant, JoinRelay, Membership, Relay, RelayOptions, RelaySettings,
 };
-use wire_mesh_tokio::adapters::TlsTransport;
+use wire_mesh_tokio::adapters::{TlsIdentity, TlsTransport};
 use wire_mesh_tokio::domain::session::OpenStreamError;
 use wire_mesh_tokio::domain::stream::ByteStream;
 use wire_mesh_tokio::domain::{HandlerRegistry, Session};
@@ -118,7 +117,7 @@ impl Owner {
     ) -> Self {
         let host = ForwardHost::new(target, limits);
         let serving = Arc::clone(&host);
-        let listening = TlsTransport::new(tls_identity(&identity).expect("tls"))
+        let listening = TlsTransport::new(TlsIdentity::of(&identity).expect("tls"))
             .require_client_cert(true)
             .listen(
                 "127.0.0.1:0",

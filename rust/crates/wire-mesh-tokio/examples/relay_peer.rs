@@ -13,17 +13,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use wire_mesh_kernel::adapters::{MonotonicClock, NodeIdentity, SystemClock};
-use wire_mesh_tokio::adapters::TcpTransport;
+use wire_mesh_tokio::adapters::{ChannelTls, TcpTransport};
 
 use wire_mesh_kernel::domain::peer_advert::sign_peer_advert;
-use wire_mesh_kernel::domain::relay_channels::{RelayChannels, RelayOptions};
-use wire_mesh_kernel::domain::relay_client::{HubLink, RelayClient};
 use wire_mesh_kernel::ports::{Identity, Transport};
 use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageParams};
 use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb};
 use wire_mesh_kernel::wire::transport::PeerAdvert;
 use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
+use wire_mesh_tokio::domain::relay_client::{HubLink, RelayClient, RelayOptions};
 use wire_mesh_tokio::domain::session::{
     GossipConfig, HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
     SessionEvent, SessionOptions, HANDSHAKE_TIMEOUT,
@@ -92,17 +91,16 @@ async fn main() -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
     let registry = HandlerRegistry::new().register("relay:echo", Arc::new(Reporting));
-    let signer = Arc::clone(&identity);
+    let security = Arc::new(ChannelTls::of(&identity).map_err(|error| error.to_string())?);
     // The session announces itself in gossip mode, so the hub learns this node from the session's own advert; the other modes announce by hand.
     let gossiping = mode == "gossip";
     let mut options = SessionOptions::new().relayed(move |link: Arc<dyn HubLink>| {
-        let channels = Arc::new(RelayChannels::new(
-            signer,
-            RelayClient::hello_sender(Arc::clone(&link)),
+        RelayClient::new(
+            link,
+            security,
             Arc::new(MonotonicClock::new()),
             RelayOptions::default(),
-        ));
-        Arc::new(RelayClient::new(link, channels))
+        )
     });
     if gossiping {
         options = options.gossiping(GossipConfig {

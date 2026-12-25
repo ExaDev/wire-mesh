@@ -28,14 +28,20 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::AbortHandle;
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
-use wire_mesh_kernel::wire::identity::DeviceId;
+use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
 use zeroize::Zeroize;
 
 use crate::adapters::framing::FramedConnection;
 use crate::adapters::listener::{accept_until_fatal, ListenerStatus};
 use crate::adapters::tcp_transport::parse_host_port;
 use wire_mesh_kernel::adapters::node_identity::derive_device_id_from_public_key;
-use wire_mesh_kernel::ports::{Connection, CoreError, ListenGuard, OnConnection, Transport};
+use wire_mesh_kernel::adapters::NodeIdentity;
+use wire_mesh_kernel::domain::identity_key::{
+    ed25519_public_key, es256_public_key, ES256_PUBLIC_KEY_SIZE,
+};
+use wire_mesh_kernel::ports::{
+    Connection, CoreError, Identity, ListenGuard, OnConnection, Transport,
+};
 
 /// How long an accepted connection may take to complete the TLS handshake before it is closed. A handshake is a few round trips, and a client that never finishes one would otherwise hold a socket and a task for as long as it likes without having authenticated.
 const ACCEPT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -136,6 +142,20 @@ impl TlsIdentity {
         })
     }
 
+    /// The certificate of `identity`, so the device-id TLS authenticates is the one its tokens and adverts name.
+    ///
+    /// # Errors
+    ///
+    /// A [`CoreError`] when no certificate can be made for the key.
+    pub fn of(identity: &NodeIdentity) -> Result<Self, CoreError> {
+        let secret = identity.export_secret();
+        if identity.identity_key().alg == IdentityKey::ALG_ES256 {
+            Self::from_p256_secret(&secret[..])
+        } else {
+            Self::from_ed25519_secret(&secret[..])
+        }
+    }
+
     /// Parses PEM-encoded certificate and PKCS#8 private key blocks (such as
     /// those consumed by TypeScript's `createTlsTransport`).
     pub fn from_pem(cert_pem: &str, key_pem: &str) -> Result<Self, CoreError> {
@@ -195,6 +215,17 @@ fn provider_with(aeads: &[PeerAead]) -> Arc<CryptoProvider> {
         kx_groups: vec![PEER_KEY_EXCHANGE],
         ..aws_lc_rs::default_provider()
     })
+}
+
+/// Which clients an accepting end completes a handshake with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientAuth {
+    /// Any, whether or not it proves a device.
+    Optional,
+    /// Any that proves a device.
+    Required,
+    /// This device.
+    Exactly(DeviceId),
 }
 
 /// What a peer connection may negotiate.
@@ -259,7 +290,7 @@ impl TlsTransport {
     }
 
     /// The device this proves it is.
-    #[cfg(all(test, feature = "quic"))]
+    #[cfg(test)]
     pub(crate) fn device_id(&self) -> Result<DeviceId, CoreError> {
         self.identity.device_id()
     }
@@ -318,7 +349,7 @@ impl TlsTransport {
 
     pub(crate) fn server_config(
         &self,
-        require_client_cert: bool,
+        clients: ClientAuth,
         versions: &[&'static SupportedProtocolVersion],
     ) -> Result<ServerConfig, CoreError> {
         let cert = CertificateDer::from(self.identity.cert_der.clone());
@@ -326,7 +357,7 @@ impl TlsTransport {
             self.identity.key_pkcs8_der.clone(),
         ));
         let verifier = Arc::new(PeerAuthClientVerifier {
-            require_client_cert,
+            clients,
             provider: Arc::clone(&self.provider),
         });
         ServerConfig::builder_with_provider(Arc::clone(&self.provider))
@@ -368,7 +399,7 @@ impl TlsTransport {
 
     /// The accepting side of [`TlsTransport::connect_authenticated`]. It always requires a client certificate, whatever [`TlsTransport::require_client_cert`] was given.
     pub fn authenticated_acceptor(&self) -> Result<AuthenticatedAcceptor, CoreError> {
-        let config = self.server_config(true, PEER_VERSIONS)?;
+        let config = self.server_config(ClientAuth::Required, PEER_VERSIONS)?;
         Ok(AuthenticatedAcceptor {
             acceptor: TlsAcceptor::from(Arc::new(config)),
             handshake_timeout: self.accept_handshake_timeout,
@@ -528,7 +559,12 @@ impl Transport for TlsTransport {
         on_connection: OnConnection,
     ) -> Result<Box<dyn ListenGuard>, CoreError> {
         let addr = parse_host_port(address, "tls://")?;
-        let config = Arc::new(self.server_config(self.require_client_cert, PEER_VERSIONS)?);
+        let clients = if self.require_client_cert {
+            ClientAuth::Required
+        } else {
+            ClientAuth::Optional
+        };
+        let config = Arc::new(self.server_config(clients, PEER_VERSIONS)?);
         let acceptor = TlsAcceptor::from(config);
         let listener = TcpListener::bind(addr)
             .await
@@ -669,7 +705,7 @@ impl ServerCertVerifier for PinningServerVerifier {
 
 #[derive(Debug)]
 struct PeerAuthClientVerifier {
-    require_client_cert: bool,
+    clients: ClientAuth,
     provider: Arc<CryptoProvider>,
 }
 
@@ -679,7 +715,7 @@ impl ClientCertVerifier for PeerAuthClientVerifier {
     }
 
     fn client_auth_mandatory(&self) -> bool {
-        self.require_client_cert
+        self.clients != ClientAuth::Optional
     }
 
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
@@ -692,8 +728,13 @@ impl ClientCertVerifier for PeerAuthClientVerifier {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, RustlsError> {
-        let _ = derive_peer_device_id(end_entity.as_ref())
+        let actual = derive_peer_device_id(end_entity.as_ref())
             .map_err(|e| RustlsError::General(e.to_string()))?;
+        if matches!(self.clients, ClientAuth::Exactly(expected) if expected != actual) {
+            return Err(RustlsError::General(
+                "client TLS certificate public key does not match expected device-id".to_owned(),
+            ));
+        }
         Ok(ClientCertVerified::assertion())
     }
 
@@ -732,8 +773,15 @@ impl ClientCertVerifier for PeerAuthClientVerifier {
     }
 }
 
+/// The device a certificate's key is the identity of. A key no identity may have (`conformance/spec/identity.md`) is refused, since anyone can sign for some of them and others are second names for one key.
 pub(crate) fn derive_peer_device_id(cert_der: &[u8]) -> Result<DeviceId, CoreError> {
     let raw_pubkey = extract_spki_public_key_bytes(cert_der)?;
+    // TLS checks the signature with the algorithm the certificate names, which takes no key of the other one's length.
+    if raw_pubkey.len() == ES256_PUBLIC_KEY_SIZE {
+        es256_public_key(&raw_pubkey)?;
+    } else {
+        ed25519_public_key(&raw_pubkey)?;
+    }
     Ok(derive_device_id_from_public_key(&raw_pubkey))
 }
 
@@ -982,6 +1030,47 @@ mod tests {
             id1.device_id().expect("dev"),
             derive_device_id_from_public_key(&pubkey)
         );
+    }
+
+    /// A certificate that carries `public_key` and nothing else of note, as whoever signs it chooses.
+    fn certificate_of(public_key: &[u8]) -> Vec<u8> {
+        let algorithm = der_seq(&[&[0x06, 0x03, 0x2b, 0x65, 0x70]]);
+        let tbs = encode_tbs_certificate(&algorithm, &algorithm, public_key);
+        der_seq(&[&tbs, &algorithm, &der_bit_string(&[0; 64])])
+    }
+
+    #[test]
+    fn a_certificate_whose_key_no_identity_may_have_names_no_device() {
+        let ed25519 = Ed25519SigningKey::from_bytes(&[7; 32])
+            .verifying_key()
+            .to_bytes();
+        let p256 = P256SigningKey::from_slice(&[7; 32]).expect("key");
+        let point = p256.verifying_key().to_sec1_point(false);
+        for usable in [&ed25519[..], point.as_bytes()] {
+            assert_eq!(
+                derive_peer_device_id(&certificate_of(usable)).expect("device"),
+                derive_device_id_from_public_key(usable)
+            );
+        }
+
+        // The identity element: a signature under it can be made by anyone.
+        let mut small_order = [0; 32];
+        small_order[0] = 1;
+        let mut off_curve = point.as_bytes().to_vec();
+        off_curve[64] ^= 1;
+        let compressed = p256.verifying_key().to_sec1_point(true);
+        for unusable in [
+            &small_order[..],
+            &off_curve[..],
+            compressed.as_bytes(),
+            &ed25519[..31],
+            &[],
+        ] {
+            assert!(
+                derive_peer_device_id(&certificate_of(unusable)).is_err(),
+                "{unusable:?}"
+            );
+        }
     }
 
     #[tokio::test]

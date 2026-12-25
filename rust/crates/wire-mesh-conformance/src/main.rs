@@ -20,8 +20,6 @@
 //!
 //! A third check holds the vectors to the specification itself: `wire_hex` must match the rule of `conformance/spec/*.md` that describes it (see [`specification`]), so neither the vectors nor the codec can drift from the published grammar.
 //!
-//! `secure-channel.v1.json` additionally carries a `secure_channel` section of recomputed cryptography and verdicts, which [`secure_channel`] checks field by field against the real handshake, key schedule, sealing and opening.
-//!
 //! Every `conformance/*.v1.json` is accounted for: it is either checked by
 //! this binary ([`CONSUMED`]) or listed with its tracking issue in
 //! [`NOT_YET_CONSUMED`], and a file in neither, or a listed file that no
@@ -46,7 +44,7 @@ use wire_mesh_kernel::domain::{verify_peer_advert, PeerAdvertVerdict};
 use wire_mesh_kernel::wire::tokens::{CoseSign1, TokenClaims};
 use wire_mesh_kernel::wire::transport::{peer_advert_signing_input, PeerAdvert};
 use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
-use wire_mesh_kernel::wire::{decode_frame, encode_frame, minicbor, DecodeError};
+use wire_mesh_kernel::wire::{decode_frame, encode_frame, minicbor};
 
 mod bulk;
 mod coordinator_election;
@@ -61,20 +59,17 @@ mod introspection;
 mod mint;
 mod mint_notice;
 mod obj;
-mod relay_scenarios;
 mod room_params;
-mod secure_channel;
 mod specification;
 
 /// The vector files this binary checks, each with the top-level keys it reads.
-const CONSUMED: [&str; 18] = [
+const CONSUMED: [&str; 17] = [
     "frames.v1.json",
     "handshake.v1.json",
     "tokens.v1.json",
     "adverts.v1.json",
     "invalid-frames.v1.json",
     BULK_FILE,
-    SECURE_CHANNEL_FILE,
     MINT_FILE,
     ELECTION_FILE,
     DATA_SYNC_FILE,
@@ -90,12 +85,6 @@ const CONSUMED: [&str; 18] = [
 
 /// The vector file whose `bulk` section [`bulk`] checks.
 const BULK_FILE: &str = "bulk.v1.json";
-
-/// The vector file whose `secure_channel` section [`secure_channel`] checks.
-const SECURE_CHANNEL_FILE: &str = "secure-channel.v1.json";
-
-/// The section of [`SECURE_CHANNEL_FILE`] that [`relay_scenarios`] checks.
-const RELAY_SCENARIOS_SECTION: &str = "handshake_scenarios";
 
 /// The vector file whose `mint` section [`mint`] checks.
 const MINT_FILE: &str = "mint.v1.json";
@@ -134,10 +123,8 @@ const GRANTS_FILE: &str = "grants.v1.json";
 const CONSUMED_KEYS: [&str; 3] = ["protocol_version", "description", "vectors"];
 
 /// The top-level section a file carries besides the shared keys, with the file that carries it.
-const SECTIONS: [(&str, &str); 14] = [
+const SECTIONS: [(&str, &str); 12] = [
     (BULK_FILE, "bulk"),
-    (SECURE_CHANNEL_FILE, "secure_channel"),
-    (SECURE_CHANNEL_FILE, "handshake_scenarios"),
     (MINT_FILE, "mint"),
     (ELECTION_FILE, "coordinator_election"),
     (DATA_SYNC_FILE, "data_sync"),
@@ -307,10 +294,7 @@ async fn main() {
                 }
                 (GRANTS_FILE, _) => grants::check_section(section, &wires, &specification).await,
                 (INTROSPECTION_FILE, _) => introspection::check_section(section, &wires).await,
-                (_, RELAY_SCENARIOS_SECTION) => {
-                    relay_scenarios::check_section(section, &wires).await
-                }
-                _ => secure_channel::check_section(section, &wires).await,
+                _ => unreachable!("{file} is in SECTIONS with no check of its {section_key}"),
             };
             for (name, outcome) in outcomes {
                 total += 1;
@@ -468,21 +452,6 @@ fn check_against_specification(
         GROUPS_FILE => specification.check("group-record", &wire),
         FRESHNESS_FILE => specification.check(freshness::Offered::decode(&wire)?.rule(), &wire),
         GRANTS_FILE => specification.check(grants::Vectored::decode(&wire)?.rule(), &wire),
-        // The grammar gives the ephemeral key's size, so it refuses exactly the hellos the codec refuses for it.
-        SECURE_CHANNEL_FILE
-            if matches!(
-                decode_frame(&wire),
-                Err(DecodeError::InvalidLength {
-                    field: "ephemeral-key",
-                    ..
-                })
-            ) =>
-        {
-            match specification.check("frame", &wire) {
-                Ok(()) => Err("a hello with a key of the wrong size matches frame".to_owned()),
-                Err(_) => Ok(()),
-            }
-        }
         _ => {
             let kind = specification.check_frame(&wire)?;
             covered.insert(kind.to_owned());
@@ -512,20 +481,6 @@ async fn check_vector(file: &str, vector: Vector, verifier: &NodeIdentity) -> Re
             let actual = encode_frame(&frame);
             report_first_divergence(&expected, &actual)?;
         }
-        SECURE_CHANNEL_FILE => match decode_frame(&expected) {
-            Ok(frame) => {
-                frame
-                    .validate()
-                    .map_err(|e| format!("frame validation failed: {e}"))?;
-                report_first_divergence(&expected, &encode_frame(&frame))?;
-            }
-            // A hello whose ephemeral key is not 65 bytes is refused where the frame is decoded, which the spec allows (the establish verdicts require the refusal, whichever stage gives it). Only that refusal is let through, so any other decode failure still fails the vector; the message-to-wire loop below still pins its bytes.
-            Err(DecodeError::InvalidLength {
-                field: "ephemeral-key",
-                ..
-            }) if vector.name.starts_with("establish_") => {}
-            Err(e) => return Err(format!("typed decode failed: {e}")),
-        },
         FRESHNESS_FILE => {
             let offered = freshness::Offered::decode(&expected)?;
             report_first_divergence(&expected, &offered.encode())?;
@@ -848,20 +803,17 @@ mod tests {
     }
 
     #[test]
-    fn the_secure_channel_section_is_read_only_for_its_own_file() {
+    fn a_section_is_read_only_for_its_own_file() {
         let with_section = serde_json::json!({
             "protocol_version": 1,
             "description": "d",
             "vectors": [],
-            "secure_channel": {},
+            "bulk": {},
         });
-        assert_eq!(
-            unread_top_level_key(&with_section, SECURE_CHANNEL_FILE),
-            None
-        );
+        assert_eq!(unread_top_level_key(&with_section, BULK_FILE), None);
         assert_eq!(
             unread_top_level_key(&with_section, "frames.v1.json"),
-            Some("secure_channel")
+            Some("bulk")
         );
     }
 }

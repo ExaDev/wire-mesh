@@ -9,7 +9,7 @@ publish = false
 repository.workspace = true
 
 [dependencies]
-wire-mesh-kernel = { path = "../wire-mesh-kernel", features = ["conformance"] }
+wire-mesh-kernel = { path = "../wire-mesh-kernel", features = ["cbor"] }
 wire-mesh-tokio = { path = "../wire-mesh-tokio", features = ["hole-punching", "websocket"] }
 wire-mesh-group = { path = "../wire-mesh-group" }
 wire-mesh-invite = { path = "../wire-mesh-invite" }
