@@ -6,14 +6,11 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_core::Stream;
 use hkdf::Hkdf;
-use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{Endpoint, EndpointConfig, IdleTimeout, TokioRuntime, TransportConfig, VarInt};
+use quinn::{Endpoint, EndpointConfig, TokioRuntime, VarInt};
 use sha2::Sha256;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::AsyncReadExt;
@@ -21,11 +18,12 @@ use tokio::net::UdpSocket;
 use tokio::time::{interval, timeout, timeout_at, Instant, MissedTickBehavior};
 use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::transport::{CandidateKind, WireCandidate};
-use wire_mesh_kernel::wire::Frame;
 
-use crate::adapters::framing::FramedConnection;
+use crate::adapters::quic_transport::{
+    accepting, dialling, framed, one_stream, transport_error, SERVER_NAME,
+};
 use crate::adapters::stun::{binding_request, mapped_address, TransactionId};
-use crate::adapters::tls_transport::{TlsIdentity, TlsTransport, PEER_VERSIONS};
+use crate::adapters::tls_transport::{TlsIdentity, TlsTransport};
 use crate::domain::direct_paths::MAX_CANDIDATES;
 use wire_mesh_kernel::ports::{Connection, CoreError, PathAttempt, PathFinder, PunchTerms};
 
@@ -43,16 +41,7 @@ const CONNECT_WINDOW: Duration = Duration::from_secs(5);
 /// The round trip QUIC assumes before it has measured one. The accepting side turns to QUIC on seeing the first packet and does not answer it, so the second, sent after three of these, is what connects.
 const INITIAL_RTT: Duration = Duration::from_millis(100);
 
-/// How often an idle path is used. RFC 4787 has a NAT keep a UDP mapping at least two minutes, and many keep it for 30 seconds only.
-const KEEP_ALIVE: Duration = Duration::from_secs(5);
-
-/// How long a path may deliver nothing before it is taken as gone.
-const IDLE_LIMIT: Duration = Duration::from_secs(20);
-
 const ALPN: &[u8] = b"wire-mesh-direct/1";
-
-/// The name TLS needs and nothing checks.
-const SERVER_NAME: &str = "wire-mesh.invalid";
 
 /// The largest datagram read before QUIC takes the socket over.
 const MAX_DATAGRAM: usize = 1500;
@@ -74,10 +63,6 @@ enum Purpose {
     Pong = 2,
     /// The proof sent over QUIC.
     Proof = 3,
-}
-
-fn transport_error(what: &str, error: impl std::fmt::Display) -> CoreError {
-    CoreError::Transport(format!("{what}: {error}"))
 }
 
 /// Makes and checks the tags of one attempt.
@@ -463,7 +448,8 @@ impl Punch {
             .into_std()
             .map_err(|e| transport_error("the UDP socket could not be handed over", e))?;
         let tls = TlsTransport::new(TlsIdentity::generate_p256()).over_quic();
-        let transport = Arc::new(quic_transport()?);
+        let mut transport = one_stream()?;
+        transport.initial_rtt(INITIAL_RTT);
         let endpoint = |server| {
             Endpoint::new(
                 EndpointConfig::default(),
@@ -475,12 +461,7 @@ impl Punch {
         };
         match reached {
             Reached::Connect(address) => {
-                let mut config = tls.client_config(None, PEER_VERSIONS)?;
-                config.alpn_protocols = vec![ALPN.to_vec()];
-                let config = QuicClientConfig::try_from(config)
-                    .map_err(|e| CoreError::Crypto(e.to_string()))?;
-                let mut config = quinn::ClientConfig::new(Arc::new(config));
-                config.transport_config(transport);
+                let config = dialling(&tls, None, ALPN, transport)?;
                 let connection = endpoint(None)?
                     .connect_with(config, address, SERVER_NAME)
                     .map_err(|e| transport_error("QUIC could not connect", e))?
@@ -493,12 +474,7 @@ impl Punch {
                 prove(connection, send, receive, tagger).await
             }
             Reached::Accept(heard) => {
-                let mut config = tls.server_config(false, PEER_VERSIONS)?;
-                config.alpn_protocols = vec![ALPN.to_vec()];
-                let config = QuicServerConfig::try_from(config)
-                    .map_err(|e| CoreError::Crypto(e.to_string()))?;
-                let mut config = quinn::ServerConfig::with_crypto(Arc::new(config));
-                config.transport_config(transport);
+                let config = accepting(&tls, false, ALPN, transport)?;
                 let endpoint = endpoint(Some(config))?;
                 loop {
                     let incoming = endpoint
@@ -540,19 +516,6 @@ impl PathAttempt for Punch {
     }
 }
 
-fn quic_transport() -> Result<TransportConfig, CoreError> {
-    let idle =
-        IdleTimeout::try_from(IDLE_LIMIT).map_err(|e| CoreError::Transport(e.to_string()))?;
-    let mut transport = TransportConfig::default();
-    transport
-        .initial_rtt(INITIAL_RTT)
-        .keep_alive_interval(Some(KEEP_ALIVE))
-        .max_idle_timeout(Some(idle))
-        .max_concurrent_bidi_streams(VarInt::from_u32(1))
-        .max_concurrent_uni_streams(VarInt::from_u32(0));
-    Ok(transport)
-}
-
 /// Exchanges the proofs, which open each direction of the stream, and hands the rest of the stream over to frames.
 async fn prove(
     connection: quinn::Connection,
@@ -577,44 +540,17 @@ async fn prove(
             "the far end of the path is not the peer".to_owned(),
         ));
     }
-    Ok(Box::new(DirectConnection {
-        frames: FramedConnection::from_split(receive, send, None, "direct"),
-        connection,
-    }))
-}
-
-/// Frames over a punched path. Dropping it closes the path at both ends.
-struct DirectConnection {
-    frames: FramedConnection,
-    connection: quinn::Connection,
-}
-
-#[async_trait::async_trait]
-impl Connection for DirectConnection {
-    async fn send(&self, frame: Frame) -> Result<(), CoreError> {
-        self.frames.send(frame).await
-    }
-
-    fn receive(&mut self) -> Result<Pin<Box<dyn Stream<Item = Frame> + Send>>, CoreError> {
-        self.frames.receive()
-    }
-
-    async fn close(&mut self) -> Result<(), CoreError> {
-        self.connection.close(VarInt::from_u32(0), b"closed");
-        self.frames.close().await
-    }
-}
-
-impl Drop for DirectConnection {
-    fn drop(&mut self) {
-        // The tasks that read and write the frames hold the connection open until it closes.
-        self.connection.close(VarInt::from_u32(0), b"closed");
-    }
+    Ok(Box::new(framed(connection, send, receive, None, "direct")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+
+    use futures_core::Stream;
+    use wire_mesh_kernel::wire::Frame;
+
     use crate::adapters::StunResponder;
     use wire_mesh_kernel::ports::ListenGuard;
     use wire_mesh_kernel::wire::secure_channel::SecureDataFrame;

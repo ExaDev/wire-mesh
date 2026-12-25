@@ -7,6 +7,8 @@ pub mod hole_punch;
 #[cfg(feature = "lan-discovery")]
 pub mod lan_discovery;
 pub mod listener;
+#[cfg(feature = "quic")]
+pub mod quic_transport;
 #[cfg(feature = "hole-punching")]
 pub mod stun;
 pub mod tcp_transport;
@@ -22,6 +24,8 @@ pub use lan_discovery::{
     LanDiscoveredPeer, LanDiscovery, LanDiscoveryConfig, DEFAULT_ANNOUNCE_INTERVAL,
     DEFAULT_MULTICAST_GROUP, DEFAULT_MULTICAST_PORT,
 };
+#[cfg(feature = "quic")]
+pub use quic_transport::QuicTransport;
 #[cfg(feature = "hole-punching")]
 pub use stun::StunResponder;
 pub use tcp_transport::TcpTransport;
