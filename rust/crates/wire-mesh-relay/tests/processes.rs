@@ -2,8 +2,10 @@
 #![forbid(unsafe_code)]
 
 use std::io::{BufRead, BufReader, Lines};
+use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
+use std::time::Duration;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_wire-mesh-relay");
 
@@ -102,6 +104,22 @@ impl Peer {
     }
 }
 
+/// Whether `address` answers a STUN Binding request (RFC 8489) over UDP.
+fn answers_stun(address: &str) -> bool {
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    // The type, no attributes, the magic cookie, and a transaction id.
+    let mut request = vec![0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42];
+    request.extend([7; 12]);
+    socket.send_to(&request, address).expect("send");
+    let mut answer = [0; 1500];
+    socket
+        .recv(&mut answer)
+        .is_ok_and(|length| length >= 20 && answer[..2] == [0x01, 0x01] && answer[8..20] == [7; 12])
+}
+
 #[test]
 fn a_member_and_its_guest_meet_on_a_relay_that_refuses_everyone_else() {
     let scratch = Scratch(
@@ -119,8 +137,12 @@ fn a_member_and_its_guest_meet_on_a_relay_that_refuses_everyone_else() {
     owner.print(&["enable", "--listen", "127.0.0.1:0"]);
     let mut relay = owner.serve(&["run"]);
     let ready = relay.line("READY");
-    let address = ready.rsplit(' ').next().expect("an address");
-    assert!(ready.contains(&owner.device));
+    let words: Vec<_> = ready.split(' ').collect();
+    let ["READY", device, "on", address, "stun", stun] = words[..] else {
+        panic!("{ready}");
+    };
+    assert_eq!(device, owner.device);
+    assert!(answers_stun(stun), "{ready}");
 
     let grant = member.keep(&owner.print(&["grant", &member.device, "--for", "1d"]));
     let ticket =
