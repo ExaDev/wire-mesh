@@ -13,7 +13,7 @@ use wire_mesh_kernel::wire::management::{
     ManageCommand, ManageOk, ManageOutcome, ManageResponseFrame,
 };
 use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb};
-use wire_mesh_kernel::wire::transport::{RelayDataFrame, RelayInboundFrame};
+use wire_mesh_kernel::wire::transport::{RelayConnectFrame, RelayDataFrame, RelayInboundFrame};
 use wire_mesh_kernel::wire::value::CanonicalMap;
 use wire_mesh_kernel::wire::{decode_frame, encode_frame, Frame};
 
@@ -210,7 +210,18 @@ pub(super) async fn node_answering(
     answering: impl FnOnce(HandlerRegistry) -> HandlerRegistry,
     adjust: impl FnOnce(SessionOptions) -> SessionOptions,
 ) -> Node {
-    let identity = Arc::new(NodeIdentity::generate_ed25519());
+    let identity = NodeIdentity::generate_ed25519();
+    node_as(hub, identity, answered, answering, adjust).await
+}
+
+async fn node_as(
+    hub: &Arc<Hub>,
+    identity: NodeIdentity,
+    answered: &Arc<Mutex<usize>>,
+    answering: impl FnOnce(HandlerRegistry) -> HandlerRegistry,
+    adjust: impl FnOnce(SessionOptions) -> SessionOptions,
+) -> Node {
+    let identity = Arc::new(identity);
     let id = *identity.device_id();
     let (to_node, inbound) = mpsc::unbounded_channel();
     hub.nodes.lock().expect("lock").insert(id, to_node);
@@ -526,6 +537,64 @@ async fn a_plaintext_manage_request_in_relay_data_is_never_answered() {
         .expect("sent");
     settle().await;
     assert_eq!(*answered_b.lock().expect("lock"), 0);
+}
+
+/// A valid hello of the channel that agreed its keys with P-256 alone, from the Ed25519 device whose secret is `a1` repeated to the one whose secret is `b2` repeated.
+const CLASSICAL_HELLO: &str = "\
+    a664747970656c7365637572652d68656c6c6f656e6f6e636550a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0697369676e61\
+    747572655840f072bad2755a9ee71f518ea76a230b5798b7531c1532eac6dab69836158e894dbdb1a9ac6eb4a11b2e91\
+    29b465c243d05cf18081e44687d14d721c6c7cb8930b69746f2d6465766963655820b28baab33e1f95a78c7e9547554c\
+    3e95a2e38030a2c64ce45378f15d33a4ddd66c6964656e746974792d6b6579a263616c67276a7075626c69632d6b6579\
+    5820bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a56d657068656d6572616c2d6b6579\
+    5841040217e617f0b6443928278f96999e69a23a4f2c152bdf6d6cdf66e5b80282d4ed194a7debcb97712d2dda3ca85a\
+    a8765a56f45fc758599652f2897c65306e5794";
+
+fn from_hex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("hex"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_device_that_offers_only_a_classical_key_agreement_is_not_answered() {
+    let hub = Hub::new();
+    let old = NodeIdentity::from_ed25519_secret(&[0xa1; 32]).expect("a secret");
+    let old = *old.device_id();
+    let b = node_as(
+        &hub,
+        NodeIdentity::from_ed25519_secret(&[0xb2; 32]).expect("a secret"),
+        &Arc::default(),
+        |registry| registry,
+        |options| options,
+    )
+    .await;
+    hub.handle(
+        old,
+        Frame::RelayConnect(RelayConnectFrame {
+            target_device: b.id,
+            source_device: None,
+        }),
+    );
+    hub.handle(
+        old,
+        Frame::RelayData(RelayDataFrame {
+            payload: from_hex(CLASSICAL_HELLO),
+            to_device: Some(b.id),
+            from_device: None,
+        }),
+    );
+    settle().await;
+    for (from, frame) in hub.seen.lock().expect("lock").iter() {
+        let Frame::RelayData(data) = frame else {
+            continue;
+        };
+        assert!(
+            *from != b.id || !data.payload.windows(7).any(|window| window == b"secure-"),
+            "the hello was answered with {:?}",
+            decode_frame(&data.payload)
+        );
+    }
 }
 
 #[tokio::test]
