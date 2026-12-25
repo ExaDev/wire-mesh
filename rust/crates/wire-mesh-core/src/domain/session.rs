@@ -2261,7 +2261,10 @@ mod tests {
             .await
             .expect("probe");
         let addr = probe.address();
+        let stopped = probe.stopped();
         drop(probe);
+        // Until its task has let go of the socket, a dial could still reach this listener and never the next one.
+        stopped.await;
 
         let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let (accepted_tx, mut accepted_rx) = tokio_mpsc::unbounded_channel::<Box<dyn Connection>>();
