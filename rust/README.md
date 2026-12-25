@@ -16,7 +16,8 @@ crates/
                                need no I/O (MemoryStorage, clocks, Ed25519/ES256 NodeIdentity).
                                The two are not interoperable.
   wire-mesh-tokio/             Both protocols on Tokio: TokioMeshTransport, which carries the kernel format
-                               over mutual TLS, with cluster RPC; and for the CBOR protocol the Session
+                               over mutual TLS, with cluster RPC and, with the "direct-links" feature, the probe
+                               overwire measures links between hosts with; and for the CBOR protocol the Session
                                runtime with reconnect, streams, core/bulk resumable transfers,
                                capability.request and capability.grant, and the adapters that do I/O
                                (atomic durable FsStorage, TCP, mutual-TLS TlsTransport, QuicTransport,

@@ -17,12 +17,16 @@ lan-discovery = ["dep:socket2"]
 quic = ["dep:quinn"]
 # Direct UDP paths between peers behind NATs: STUN, address probes and QUIC over the socket they opened.
 hole-punching = ["quic", "dep:hkdf", "dep:socket2"]
+# Measures the direct addresses of peers for overwire, over the host transport.
+direct-links = ["dep:overwire"]
 
 [dependencies]
 wire-mesh-kernel = { path = "../wire-mesh-kernel", features = ["cbor"] }
 wire-mesh-domains = { path = "../wire-mesh-domains" }
 fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "40e90da7d2a3db60086acb404dfcbee41755589e" }
 fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "40e90da7d2a3db60086acb404dfcbee41755589e" }
+# Names the fabric revision above, since Cargo takes two revisions of one repository for two crates with different types.
+overwire = { git = "https://github.com/ExaDev/overwire.git", rev = "25cedb2d208e0e6892e0fe2d525694d9c1c0d795", optional = true }
 async-trait.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
@@ -57,6 +61,10 @@ tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { version = "0.1", default-features = false }
 tempfile = "3"
 serde_json.workspace = true
+
+[[test]]
+name = "direct_links"
+required-features = ["direct-links"]
 
 [[test]]
 name = "device_proof"
