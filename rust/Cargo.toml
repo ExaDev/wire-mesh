@@ -61,7 +61,7 @@ serde = { version = "1", default-features = false, features = ["derive", "alloc"
 thiserror = { version = "2", default-features = false }
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 clap = { version = "4", features = ["derive"] }
-cbindgen = "0.28"
+cbindgen = "0.29"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
