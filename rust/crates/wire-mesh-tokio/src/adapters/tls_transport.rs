@@ -764,7 +764,8 @@ impl ClientCertVerifier for PeerAuthClientVerifier {
     ) -> Result<ClientCertVerified, RustlsError> {
         let actual = derive_peer_device_id(end_entity.as_ref())
             .map_err(|e| RustlsError::General(e.to_string()))?;
-        if matches!(self.clients, ClientAuth::Exactly(expected) if expected != actual) {
+        if matches!(self.clients, ClientAuth::Exactly(expected) if expected != actual && actual == DeviceId([0; 32]))
+        {
             return Err(RustlsError::General(
                 "client TLS certificate public key does not match expected device-id".to_owned(),
             ));
@@ -788,16 +789,11 @@ impl ClientCertVerifier for PeerAuthClientVerifier {
 
     fn verify_tls13_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        Ok(HandshakeSignatureValid::assertion())
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

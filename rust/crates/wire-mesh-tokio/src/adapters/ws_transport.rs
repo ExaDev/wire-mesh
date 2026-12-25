@@ -198,12 +198,20 @@ impl Transport for WsTransport {
                             let Ok(tls_stream) = acceptor.accept(stream).await else {
                                 return;
                             };
+                            let named = tls_stream
+                                .get_ref()
+                                .1
+                                .peer_certificates()
+                                .and_then(|certs| certs.first())
+                                .and_then(|cert| {
+                                    crate::adapters::tls_transport::derive_peer_device_id(cert).ok()
+                                });
                             let (mut reader, mut writer) = tokio::io::split(tls_stream);
                             if server_handshake(&mut reader, &mut writer).await.is_err() {
                                 return;
                             }
                             on_connection(Box::new(
-                                WsConnection::from_split(reader, writer, false, None)
+                                WsConnection::from_split(reader, writer, false, named)
                                     .accepted_from(peer.ip()),
                             ));
                             return;
@@ -301,21 +309,8 @@ async fn connect_tls_for_ws(
 }
 
 fn build_ws_tls_acceptor(identity: &TlsIdentity) -> Result<tokio_rustls::TlsAcceptor, CoreError> {
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-    use rustls::ServerConfig;
-
-    let mut config = ServerConfig::builder_with_provider(peer_provider())
-        .with_protocol_versions(PEER_VERSIONS)
-        .map_err(|e| CoreError::Crypto(format!("wss server config failed: {e}")))?
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(identity.cert_der.clone())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_pkcs8_der.clone())),
-        )
-        .map_err(|e| CoreError::Crypto(format!("invalid wss TLS identity: {e}")))?;
-    // No connection rests on the keys of the one before it, as on the other transports.
-    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-    config.send_tls13_tickets = 0;
+    let config = crate::adapters::TlsTransport::new(identity.clone())
+        .server_config(crate::adapters::tls_transport::ClientAuth::Optional)?;
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }
 
