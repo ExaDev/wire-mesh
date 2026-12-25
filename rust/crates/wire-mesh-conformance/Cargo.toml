@@ -1,6 +1,6 @@
 [package]
 name = "wire-mesh-conformance"
-description = "The conformance-check binary: proves the specification in conformance/spec parses and describes every frozen vector in conformance/*.v1.json, and that the Rust codec round-trips each byte-exactly"
+description = "Two checks: conformance-check proves the specification in conformance/spec parses and describes every frozen vector in conformance/*.v1.json, and that the Rust codec round-trips each byte-exactly; cross-host runs every module between separate processes or machines and reports which work"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,22 +10,34 @@ repository.workspace = true
 
 [dependencies]
 wire-mesh-wire = { path = "../wire-mesh-wire" }
-# Without "net": this binary checks vectors, and needs only the crypto behind the Identity port to reach a peer-advert verdict, never a socket.
-wire-mesh-core = { path = "../wire-mesh-core", default-features = false, features = ["conformance", "fs"] }
-# Without "invitations", which needs the relay's transports.
-wire-mesh-group = { path = "../wire-mesh-group", default-features = false }
+wire-mesh-core = { path = "../wire-mesh-core", features = ["conformance", "hole-punching", "websocket"] }
+wire-mesh-group = { path = "../wire-mesh-group" }
+wire-mesh-invite = { path = "../wire-mesh-invite" }
+wire-mesh-kernel = { path = "../wire-mesh-kernel" }
+wire-mesh-threshold = { path = "../wire-mesh-threshold" }
+wire-mesh-tokio = { path = "../wire-mesh-tokio" }
+# The types of the kernel transport's own interface, at the revision wire-mesh-tokio uses.
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "09f13feb2fb9af232fe91f07fca7da5b01dea185" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "09f13feb2fb9af232fe91f07fca7da5b01dea185" }
+frost-ed25519 = { workspace = true }
+ed25519-dalek = { workspace = true }
+futures-core = { workspace = true }
+minicbor = { workspace = true }
+sha2 = { workspace = true }
 serde_json = { workspace = true }
 # Parses the specification's grammar and matches the vectors against it. "ciborium" is the CBOR value type it matches.
 cddl-cat = { version = "0.7.1", default-features = false, features = ["ciborium"] }
 ciborium = { version = "0.2", default-features = false, features = ["std"] }
-# The scripted peer of the introspection cases implements the core crate's async `ManageRequestSender`.
 async-trait = { workspace = true }
-# The Identity port is async, since a real implementation may hand off to a hardware key or a WASM module, so checking an advert's verdict needs a runtime even though nothing here blocks on anything.
-tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["io-std"] }
 
 [[bin]]
 name = "conformance-check"
 path = "src/main.rs"
+
+[[bin]]
+name = "cross-host"
+path = "src/bin/cross-host/main.rs"
 
 [lints]
 workspace = true

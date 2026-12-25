@@ -53,7 +53,7 @@ jobs:
         run: just -f rust/crates/wire-mesh-relay/justfile networks
 
       - name: Direct paths between simulated NATs
-        run: just -f rust/crates/wire-mesh-crosshost/justfile nat
+        run: just -f rust/crates/wire-mesh-relay/justfile nat
 
       - name: Check the specification and every golden vector against it
         working-directory: rust

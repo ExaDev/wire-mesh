@@ -12,7 +12,7 @@ keywords = ["wire-mesh", "mesh", "p2p", "capability", "transport"]
 categories = ["network-programming", "asynchronous", "cryptography", "authentication"]
 
 [features]
-# "net" gates tcp_transport.rs's own tokio::net/mio dependency behind an opt-out feature, default-on so every existing native consumer is unaffected. A consumer that never needs TCP transport -- most concretely, wire-mesh-threshold-wasm, whose entire wasm32-unknown-unknown build target has no mio support at all -- depends on this crate with `default-features = false` to skip it, rather than pulling in a networking stack a WASM crypto binding has no use for.
+# "net" gates everything that needs sockets. A consumer that needs none, or that builds for wasm32-unknown-unknown, for which mio has no support, depends on this crate with `default-features = false`.
 default = ["net", "fs", "tls"]
 net = ["tokio/net", "tokio/io-util", "tokio/rt-multi-thread", "tokio/time", "dep:libc"]
 # "fs" gates the filesystem storage adapter's tokio::fs dependency, default-on like "net": a wasm32 consumer has no filesystem and depends on this crate with `default-features = false`. The layout it implements (`domain::fs_layout`) is pure and always present.

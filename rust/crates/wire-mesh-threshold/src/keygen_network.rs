@@ -19,12 +19,9 @@
 //! the ceremony starts -- there is no single shared incoming-request stream
 //! to filter, the way `startDkgConsumeLoop` filters one.
 //!
-//! This module deliberately never references `wire_mesh_core::domain::session`
-//! at all -- that module only exists when `wire-mesh-core`'s "net" feature
-//! is on, and this crate's own `[dependencies]` keep it off (see this
-//! crate's own `Cargo.toml` comment on why: `wire-mesh-threshold-wasm`'s
-//! wasm32-unknown-unknown build needs it off to succeed at all). Exactly
-//! `network.rs`'s own established pattern for signing: [`handle_keygen_round1`]/
+//! This module never references the session runtime, which needs a networking
+//! stack: this crate also builds for `wasm32-unknown-unknown`, which has none.
+//! Exactly `network.rs`'s own established pattern for signing: [`handle_keygen_round1`]/
 //! [`handle_keygen_round2`]/[`handle_keygen_confirm`] are plain functions a
 //! real `ManageRequestHandler` impl (built where `Session` is actually in
 //! scope -- a `[dev-dependencies]` test, or a real consuming binary) matches
@@ -219,10 +216,7 @@ struct PerDeviceState<T> {
 /// hand-rolled [`Future`] (rather than a `tokio::sync::oneshot` per wait) so
 /// this crate's `[dependencies]` never need an async runtime at all --
 /// [`KeygenRoundCollectors`] stays usable from a plain `Session`-backed
-/// native binary without pulling `tokio` into `wire-mesh-threshold-wasm`'s
-/// wasm32-unknown-unknown build (see this crate's own `Cargo.toml` comment
-/// on why `wire-mesh-core`'s "net" feature must stay off for that build to
-/// succeed at all).
+/// native binary and on `wasm32-unknown-unknown` alike.
 pub struct PerDeviceCollector<T> {
     state: StdMutex<PerDeviceState<T>>,
 }
