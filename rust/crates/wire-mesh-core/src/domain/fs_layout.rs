@@ -278,10 +278,13 @@ mod tests {
             relative_path_to_key(Path::new("./a")),
             Err(PathRefusal::NotNormal)
         );
-        assert_eq!(
-            relative_path_to_key(Path::new("a\\b")),
+        // Windows reads the backslash as a separator, so there this is the path of another key.
+        let backslash = if cfg!(windows) {
+            Ok("a/b".to_owned())
+        } else {
             Err(PathRefusal::NotAKey(KeyRefusal::Backslash))
-        );
+        };
+        assert_eq!(relative_path_to_key(Path::new("a\\b")), backslash);
         assert_eq!(
             relative_path_to_key(Path::new("")),
             Err(PathRefusal::NotAKey(KeyRefusal::Empty))

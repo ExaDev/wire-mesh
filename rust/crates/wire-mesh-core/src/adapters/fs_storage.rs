@@ -87,6 +87,20 @@ impl FsStorage {
         FsStorage { dir: dir.into() }
     }
 
+    /// Whether a file that was not found at `path` is absent, rather than unreachable because the key before one of its slashes holds a value. Windows gives both the same error.
+    async fn is_absent(&self, path: &Path) -> bool {
+        for above in path
+            .ancestors()
+            .skip(1)
+            .take_while(|above| *above != self.dir)
+        {
+            if let Ok(found) = tokio::fs::metadata(above).await {
+                return found.is_dir();
+            }
+        }
+        true
+    }
+
     fn file_of(&self, key: &str) -> Result<PathBuf, CoreError> {
         let relative = key_to_relative_path(key)
             .map_err(|refusal| CoreError::Storage(format!("invalid key {key:?}: {refusal}")))?;
@@ -151,7 +165,9 @@ impl KeyValueStorage for FsStorage {
         let path = self.file_of(key)?;
         match tokio::fs::read(&path).await {
             Ok(contents) => Ok(Some(value_from_file_contents(&contents).to_vec())),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == ErrorKind::NotFound && self.is_absent(&path).await => {
+                Ok(None)
+            }
             Err(error) => Err(storage_error("cannot read", &path, &error)),
         }
     }
@@ -168,7 +184,9 @@ impl KeyValueStorage for FsStorage {
         let path = self.file_of(key)?;
         match tokio::fs::remove_file(&path).await {
             Ok(()) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound && self.is_absent(&path).await => {
+                Ok(())
+            }
             Err(error) => Err(storage_error("cannot remove", &path, &error)),
         }
     }
@@ -277,6 +295,8 @@ mod tests {
         assert!(!dir.0.exists(), "a refused key created the directory");
     }
 
+    // It needs a file name with a backslash, which Windows does not allow.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_listing_skips_a_file_whose_name_is_not_a_key_so_every_listed_key_can_be_read() {
         let dir = TempDir::new();
@@ -303,6 +323,10 @@ mod tests {
         storage.set("d/e", vec![1]).await.expect("set");
         assert!(matches!(
             storage.get("f/g").await,
+            Err(CoreError::Storage(_))
+        ));
+        assert!(matches!(
+            storage.delete("f/g").await,
             Err(CoreError::Storage(_))
         ));
         assert!(matches!(
