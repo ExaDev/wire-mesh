@@ -62,7 +62,7 @@ pub struct JoinRelay {
     pub registry: HandlerRegistry,
     /// Told when the relay refuses a token whose chain this device signed part of, as when a ticket it gave has expired. `None` leaves such notices unread.
     pub on_token_refused: Option<RefusedTokenHook>,
-    /// Moves what is exchanged with other members onto direct paths where they open, which the relay carries nothing of. Its finder must prove this same device. A relay answers STUN at its own `host:port`, which helps members outside its network. `None` leaves everything to the relay. Paths end with the membership.
+    /// Moves what is exchanged with other members onto direct paths where they open, which the relay carries nothing of. Its finder must prove this same device. A relay that was told which port to listen on answers STUN at its own `host:port`, which helps members outside its network. `None` leaves everything to the relay. Paths end with the membership.
     pub direct: Option<DirectOptions>,
 }
 

@@ -429,12 +429,12 @@ impl Member<'_> {
 pub struct Relay {
     address: String,
     listening: Box<dyn ListenGuard>,
-    _reflecting: StunResponder,
+    reflecting: StunResponder,
     _switch: watch::Sender<()>,
 }
 
 impl Relay {
-    /// Starts the relay `settings` describe, or nothing when they leave it switched off. It also answers STUN on the UDP port of the number it listens on, which members use to find direct paths and which tells anyone who asks only the address they asked from.
+    /// Starts the relay `settings` describe, or nothing when they leave it switched off. It also answers STUN on the UDP port of the number it is told to listen on, or on one the system chooses ([`Self::stun_address`]) when that is 0. Members use it to find direct paths, and it tells anyone who asks only the address they asked from.
     ///
     /// `identity` is the peer's own, and must be the same after a restart: it is what the grants the peer has given are signed with. `storage` is where the peer keeps the revocations it has made ([`RevocationStore`]), which are read again while the relay runs.
     ///
@@ -499,7 +499,7 @@ impl Relay {
         Ok(Some(Self {
             address,
             listening,
-            _reflecting: reflecting,
+            reflecting,
             _switch: switch,
         }))
     }
@@ -508,6 +508,12 @@ impl Relay {
     #[must_use]
     pub fn address(&self) -> &str {
         &self.address
+    }
+
+    /// The `host:port` that answers STUN over UDP. Its port is that of [`Self::address`] unless the settings gave port 0, which leaves the system to choose each.
+    #[must_use]
+    pub fn stun_address(&self) -> String {
+        self.reflecting.address()
     }
 
     /// Resolves with the reason once the relay can no longer accept members, and never while it can. Members already on it are still served until it is dropped.
