@@ -259,6 +259,63 @@ mod tests {
         Ok((listening.address(), responder.address()))
     }
 
+    /// Listens on no number it is given, as a system refuses to over TCP when it has reserved all of those.
+    struct Reserving;
+
+    #[async_trait]
+    impl Transport for Reserving {
+        async fn connect(&self, _: &str) -> Result<Box<dyn Connection>, CoreError> {
+            unreachable!("these tests only listen")
+        }
+
+        async fn listen(
+            &self,
+            address: &str,
+            on_connection: OnConnection,
+        ) -> Result<Box<dyn ListenGuard>, CoreError> {
+            if !address.ends_with(":0") {
+                return Err(CoreError::Transport(format!("{address} is reserved")));
+            }
+            TcpTransport::new().listen(address, on_connection).await
+        }
+    }
+
+    #[tokio::test]
+    async fn either_protocol_may_have_reserved_every_number_the_other_would_choose() {
+        let started = StunResponder::beside(&Reserving, "127.0.0.1:0", Arc::new(|_| {})).await;
+        assert!(started.is_ok(), "{:?}", started.err());
+    }
+
+    /// Not to be merged: what the system of the runner reserves and chooses.
+    #[tokio::test]
+    async fn evidence_of_reserved_numbers() {
+        #[cfg(windows)]
+        for protocol in ["tcp", "udp"] {
+            let shown = std::process::Command::new("netsh")
+                .args(["int", "ipv4", "show", "excludedportrange", protocol])
+                .output()
+                .unwrap();
+            println!("{}", String::from_utf8_lossy(&shown.stdout));
+        }
+        let udp: Vec<_> = (0..256)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        for socket in &udp {
+            let port = socket.local_addr().unwrap().port();
+            let tcp = std::net::TcpListener::bind(("127.0.0.1", port));
+            println!("udp chose {port}, tcp {:?}", tcp.err());
+        }
+        let tcp: Vec<_> = (0..256)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        for listener in &tcp {
+            let port = listener.local_addr().unwrap().port();
+            let udp = std::net::UdpSocket::bind(("127.0.0.1", port));
+            println!("tcp chose {port}, udp {:?}", udp.err());
+        }
+        panic!("evidence");
+    }
+
     #[tokio::test]
     async fn a_number_that_is_free_for_udp_alone_is_passed_over() {
         let (tcp, udp) = beside(3, "127.0.0.1:0").await.unwrap();

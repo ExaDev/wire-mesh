@@ -963,7 +963,11 @@ fn encode_base64(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::tls_transport::{small_order_server, ClientAuth, TlsTransport};
     use crate::domain::{HandlerRegistry, Session, SessionEvent};
+    use rustls::pki_types::ServerName;
+    use tokio::task::JoinHandle;
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
     use tokio_stream::StreamExt;
     use wire_mesh_kernel::wire::transport::{PingFrame, PongFrame};
 
@@ -1165,9 +1169,7 @@ mod tests {
 
     #[tokio::test]
     async fn wss_transport_allows_self_signed_cert_with_danger_accept_invalid_certs() {
-        let server_id = TlsIdentity::generate_p256();
-        let expected_server = server_id.device_id().expect("server id");
-        let server = WsTransport::new().with_tls_identity(server_id);
+        let server = WsTransport::new().with_tls_identity(TlsIdentity::generate_p256());
         let client = WsTransport::new().danger_accept_invalid_certs(true);
 
         let (tx, mut rx) = mpsc::unbounded_channel::<Box<dyn Connection>>();
@@ -1185,7 +1187,8 @@ mod tests {
             .connect(&format!("wss://{}", guard.address()))
             .await
             .expect("connect");
-        assert_eq!(client_conn.peer_device_id(), Some(expected_server));
+        // Whoever answers chooses that certificate, so it says nothing about who that is.
+        assert_eq!(client_conn.peer_device_id(), None);
         let mut server_conn = rx.recv().await.expect("accepted");
         let mut server_frames = server_conn.receive().expect("receive");
 
@@ -1194,6 +1197,134 @@ mod tests {
             .await
             .expect("send");
         assert_eq!(server_frames.next().await, Some(Frame::Ping(PingFrame)));
+    }
+
+    /// Serves one `wss://` connection with `config`. Returns the address to dial and how the TLS handshake ended.
+    async fn serve_once(config: rustls::ServerConfig) -> (String, JoinHandle<std::io::Result<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = format!("wss://{}", listener.local_addr().expect("address"));
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let serving = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let (mut reader, mut writer) = tokio::io::split(acceptor.accept(socket).await?);
+            server_handshake(&mut reader, &mut writer)
+                .await
+                .expect("WebSocket handshake");
+            Ok(())
+        });
+        (address, serving)
+    }
+
+    fn agreed_on_no_key_exchange(handshake: &std::io::Result<()>) -> bool {
+        let Err(error) = handshake else { return false };
+        let error = error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<rustls::Error>());
+        error
+            == Some(&rustls::Error::PeerIncompatible(
+                rustls::PeerIncompatible::NoKxGroupsInCommon,
+            ))
+    }
+
+    #[tokio::test]
+    async fn no_wss_dial_reaches_a_server_with_only_classical_key_exchange() {
+        for (server, classical) in [
+            (TlsTransport::new(TlsIdentity::generate_p256()), false),
+            (TlsTransport::classical(), true),
+        ] {
+            let device = server.device_id().expect("device");
+            for (dial, trusts_the_certificate) in [
+                // It sees the certificate, and refuses it, only once the two agree on a key exchange.
+                (WsTransport::new(), false),
+                (WsTransport::new().danger_accept_invalid_certs(true), true),
+                (
+                    WsTransport::new().with_expected_server_peer(Some(device)),
+                    true,
+                ),
+            ] {
+                let config = server
+                    .server_config(ClientAuth::Optional, PEER_VERSIONS)
+                    .expect("server");
+                let (address, serving) = serve_once(config).await;
+                let connected = dial.connect(&address).await.is_ok();
+                let handshake = serving.await.expect("server");
+                assert_eq!(
+                    agreed_on_no_key_exchange(&handshake),
+                    classical,
+                    "{handshake:?}"
+                );
+                assert_eq!(connected, trusts_the_certificate && !classical);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wss_listener_refuses_a_client_with_only_classical_key_exchange() {
+        let guard = WsTransport::new()
+            .with_tls_identity(TlsIdentity::generate_p256())
+            .listen("127.0.0.1:0", Arc::new(|_| {}))
+            .await
+            .expect("listen");
+        for (client, refused) in [
+            (TlsTransport::new(TlsIdentity::generate_p256()), false),
+            (TlsTransport::classical(), true),
+        ] {
+            let config = client.client_config(None, PEER_VERSIONS).expect("client");
+            let socket = TcpStream::connect(guard.address()).await.expect("dial");
+            let connected = TlsConnector::from(Arc::new(config))
+                .connect(
+                    ServerName::try_from("wire-mesh.invalid").expect("name"),
+                    socket,
+                )
+                .await;
+            assert_eq!(connected.is_err(), refused);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wss_dial_refuses_a_key_that_anyone_can_sign_with() {
+        for pinned in [true, false] {
+            let (config, device) = small_order_server();
+            let (address, _serving) = serve_once(config).await;
+            let dial = if pinned {
+                WsTransport::new().with_expected_server_peer(Some(device))
+            } else {
+                WsTransport::new().danger_accept_invalid_certs(true)
+            };
+            let Err(refused) = dial.connect(&address).await else {
+                panic!("connected with pinned: {pinned}");
+            };
+            let refused = refused.to_string();
+            assert!(refused.contains("small-order"), "{refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_connection_to_a_wss_listener_resumes_an_earlier_one() {
+        let guard = WsTransport::new()
+            .with_tls_identity(TlsIdentity::generate_p256())
+            .listen("127.0.0.1:0", Arc::new(|_| {}))
+            .await
+            .expect("listen");
+        let mut config = TlsTransport::new(TlsIdentity::generate_p256())
+            .client_config(None, PEER_VERSIONS)
+            .expect("client");
+        config.resumption = rustls::client::Resumption::in_memory_sessions(8);
+        let connector = TlsConnector::from(Arc::new(config));
+        for _ in 0..2 {
+            let socket = TcpStream::connect(guard.address()).await.expect("dial");
+            let name = ServerName::try_from("wire-mesh.invalid").expect("name");
+            let stream = connector.connect(name, socket).await.expect("connect");
+            assert_eq!(
+                stream.get_ref().1.handshake_kind(),
+                Some(rustls::HandshakeKind::Full)
+            );
+            // Reading the answer also takes in any ticket, which a server sends ahead of its first data.
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            client_handshake(&mut reader, &mut writer, "wire-mesh.invalid", "/")
+                .await
+                .expect("WebSocket handshake");
+        }
     }
 
     #[tokio::test]

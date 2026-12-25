@@ -1052,6 +1052,62 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, CoreError> {
     Ok(out)
 }
 
+/// A certificate that carries `public_key` and nothing else of note, as whoever signs it chooses.
+#[cfg(test)]
+fn certificate_of(public_key: &[u8]) -> Vec<u8> {
+    let algorithm = der_seq(&[&[0x06, 0x03, 0x2b, 0x65, 0x70]]);
+    let tbs = encode_tbs_certificate(&algorithm, &algorithm, public_key);
+    der_seq(&[&tbs, &algorithm, &der_bit_string(&[0; 64])])
+}
+
+/// The identity element as an Ed25519 key. One signature is valid under it for every message, so anyone can sign.
+#[cfg(test)]
+const SMALL_ORDER_KEY: [u8; 32] = {
+    let mut key = [0; 32];
+    key[0] = 1;
+    key
+};
+
+/// A server that proves [`SMALL_ORDER_KEY`] without holding any secret, and the device-id that key would have.
+#[cfg(test)]
+pub(crate) fn small_order_server() -> (ServerConfig, DeviceId) {
+    use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
+
+    #[derive(Debug)]
+    struct Anyone;
+    impl SigningKey for Anyone {
+        fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+            if offered.contains(&self.scheme()) {
+                Some(Box::new(Anyone))
+            } else {
+                None
+            }
+        }
+
+        fn algorithm(&self) -> rustls::SignatureAlgorithm {
+            rustls::SignatureAlgorithm::ED25519
+        }
+    }
+    impl Signer for Anyone {
+        fn sign(&self, _message: &[u8]) -> Result<Vec<u8>, RustlsError> {
+            Ok([SMALL_ORDER_KEY, [0; 32]].concat())
+        }
+
+        fn scheme(&self) -> SignatureScheme {
+            SignatureScheme::ED25519
+        }
+    }
+
+    let certificate = CertificateDer::from(certificate_of(&SMALL_ORDER_KEY));
+    let certified = CertifiedKey::new(vec![certificate], Arc::new(Anyone));
+    let config = ServerConfig::builder_with_provider(peer_provider())
+        .with_protocol_versions(PEER_VERSIONS)
+        .expect("versions")
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
+    (config, derive_device_id_from_public_key(&SMALL_ORDER_KEY))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1076,13 +1132,6 @@ mod tests {
         );
     }
 
-    /// A certificate that carries `public_key` and nothing else of note, as whoever signs it chooses.
-    fn certificate_of(public_key: &[u8]) -> Vec<u8> {
-        let algorithm = der_seq(&[&[0x06, 0x03, 0x2b, 0x65, 0x70]]);
-        let tbs = encode_tbs_certificate(&algorithm, &algorithm, public_key);
-        der_seq(&[&tbs, &algorithm, &der_bit_string(&[0; 64])])
-    }
-
     #[test]
     fn a_certificate_whose_key_no_identity_may_have_names_no_device() {
         let ed25519 = Ed25519SigningKey::from_bytes(&[7; 32])
@@ -1097,14 +1146,11 @@ mod tests {
             );
         }
 
-        // The identity element: a signature under it can be made by anyone.
-        let mut small_order = [0; 32];
-        small_order[0] = 1;
         let mut off_curve = point.as_bytes().to_vec();
         off_curve[64] ^= 1;
         let compressed = p256.verifying_key().to_sec1_point(true);
         for unusable in [
-            &small_order[..],
+            &SMALL_ORDER_KEY[..],
             &off_curve[..],
             compressed.as_bytes(),
             &ed25519[..31],
@@ -1488,6 +1534,21 @@ mod tests {
                 acceptor.accept(socket).await
             });
             assert_eq!(connected.is_err(), refused);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_proves_a_key_anyone_can_sign_with_is_refused() {
+        let client = TlsTransport::new(TlsIdentity::generate_p256());
+        for pinned in [true, false] {
+            let (config, device) = small_order_server();
+            let acceptor = TlsAcceptor::from(Arc::new(config));
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            let expected = pinned.then_some(device);
+            let (connected, _) =
+                tokio::join!(client.handshake_over(near, expected), acceptor.accept(far));
+            let refused = connected.expect_err("connected").to_string();
+            assert!(refused.contains("small-order"), "{refused}");
         }
     }
 
