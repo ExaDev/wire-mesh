@@ -40,16 +40,21 @@ fn end(shared: &StdMutex<State>, reason: String) {
     state.pings.clear();
 }
 
-/// Reads the `HELLO` that `peer` must send before anything else.
+/// Reads the `HELLO` that `peer` must send before anything else. Fails too when it does not accept the encryption the connection runs on.
 async fn greeting(stream: &mut Shared, peer: HostId) -> FabricResult<Greeting> {
     match read_kernel_frame(stream).await? {
         FramePayload::Hello {
             version,
+            cipher_suites,
             capabilities_bits,
             node_id,
             ..
-        } if node_id == peer.0 => Greeting::from_peer(version, capabilities_bits)
-            .map_err(|error| FabricError::Denied(error.to_string())),
+        } if node_id == peer.0 => {
+            let greeting = Greeting::from_peer(version, cipher_suites, capabilities_bits)
+                .map_err(|error| FabricError::Denied(error.to_string()))?;
+            stream.check_cipher(&greeting)?;
+            Ok(greeting)
+        }
         FramePayload::Close { reason, .. } => Err(FabricError::Denied(reason)),
         _ => Err(FabricError::Denied(
             "the peer did not announce itself first".into(),
@@ -161,7 +166,7 @@ impl Lane {
         announced
             .ok()
             .and_then(Result::ok)
-            .and_then(|greeting| *greeting)
+            .and_then(|greeting| greeting.clone())
             .ok_or_else(|| self.refusal())
     }
 

@@ -76,7 +76,7 @@ impl Opcode {
     }
 }
 
-/// Post-quantum hybrid AEAD cipher suites negotiated directly inside `HELLO`.
+/// The authenticated encryption a stream may run on, always under keys from the X25519 and ML-KEM-768 hybrid. The TLS handshake below the frames settles on one, and `HELLO` says which a peer accepts.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CipherSuite {
@@ -95,40 +95,40 @@ impl CipherSuite {
 }
 
 /// What a peer's `HELLO` settles for the connection it came on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Greeting {
     /// The newest protocol version both ends speak.
     pub version: u8,
+    cipher_suites: Vec<CipherSuite>,
     capabilities_bits: u32,
 }
 
 impl Greeting {
-    /// Takes the `version` and `capabilities_bits` a peer sent. Fails for version `0`, which no release speaks.
-    pub fn from_peer(version: u8, capabilities_bits: u32) -> Result<Self, FrameError> {
+    /// Takes the `version`, `cipher_suites` and `capabilities_bits` a peer sent. Fails for version `0`, which no release speaks.
+    pub fn from_peer(
+        version: u8,
+        cipher_suites: Vec<CipherSuite>,
+        capabilities_bits: u32,
+    ) -> Result<Self, FrameError> {
         if version == 0 {
             return Err(FrameError::UnsupportedVersion(version));
         }
         Ok(Self {
             version: version.min(PROTOCOL_VERSION),
+            cipher_suites,
             capabilities_bits,
         })
+    }
+
+    /// Whether the peer accepts a stream encrypted with `suite`. One that lists none accepts any.
+    pub fn accepts(&self, suite: CipherSuite) -> bool {
+        self.cipher_suites.is_empty() || self.cipher_suites.contains(&suite)
     }
 
     /// Whether the peer announced that it verifies `algorithm`. Bits that stand for no algorithm known here change nothing.
     pub fn verifies(&self, algorithm: CoseAlg) -> bool {
         self.capabilities_bits & algorithm.capability_bit() != 0
     }
-}
-
-/// Negotiate the highest-preference cipher suite mutually offered in `HELLO`.
-pub fn negotiate_cipher(
-    local_prefs: &[CipherSuite],
-    remote_offers: &[CipherSuite],
-) -> Option<CipherSuite> {
-    local_prefs
-        .iter()
-        .copied()
-        .find(|c| remote_offers.contains(c))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
