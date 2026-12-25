@@ -324,7 +324,6 @@ impl TlsTransport {
     pub(crate) fn client_config(
         &self,
         expected_peer: Option<DeviceId>,
-        versions: &[&'static SupportedProtocolVersion],
     ) -> Result<ClientConfig, CoreError> {
         let cert = CertificateDer::from(self.identity.cert_der.clone());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
@@ -335,7 +334,7 @@ impl TlsTransport {
             provider: Arc::clone(&self.provider),
         });
         let mut config = ClientConfig::builder_with_provider(Arc::clone(&self.provider))
-            .with_protocol_versions(versions)
+            .with_protocol_versions(PEER_VERSIONS)
             .map_err(|e| CoreError::Crypto(format!("tls protocol config failed: {e}")))?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
@@ -345,11 +344,7 @@ impl TlsTransport {
         Ok(config)
     }
 
-    pub(crate) fn server_config(
-        &self,
-        clients: ClientAuth,
-        versions: &[&'static SupportedProtocolVersion],
-    ) -> Result<ServerConfig, CoreError> {
+    pub(crate) fn server_config(&self, clients: ClientAuth) -> Result<ServerConfig, CoreError> {
         let cert = CertificateDer::from(self.identity.cert_der.clone());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             self.identity.key_pkcs8_der.clone(),
@@ -359,7 +354,7 @@ impl TlsTransport {
             provider: Arc::clone(&self.provider),
         });
         let mut config = ServerConfig::builder_with_provider(Arc::clone(&self.provider))
-            .with_protocol_versions(versions)
+            .with_protocol_versions(PEER_VERSIONS)
             .map_err(|e| CoreError::Crypto(format!("tls protocol config failed: {e}")))?
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![cert], key)
@@ -404,7 +399,7 @@ impl TlsTransport {
         stream: impl ByteStream + 'static,
         expected: Option<DeviceId>,
     ) -> Result<AuthenticatedStream, CoreError> {
-        let config = self.client_config(expected, PEER_VERSIONS)?;
+        let config = self.client_config(expected)?;
         let name = ServerName::try_from("wire-mesh.invalid")
             .map_err(|e| CoreError::Transport(format!("invalid TLS server name: {e}")))?;
         let stream = TlsConnector::from(Arc::new(config))
@@ -416,7 +411,7 @@ impl TlsTransport {
 
     /// The accepting side of [`TlsTransport::connect_authenticated`]. It always requires a client certificate, whatever [`TlsTransport::require_client_cert`] was given.
     pub fn authenticated_acceptor(&self) -> Result<AuthenticatedAcceptor, CoreError> {
-        let config = self.server_config(ClientAuth::Required, PEER_VERSIONS)?;
+        let config = self.server_config(ClientAuth::Required)?;
         Ok(AuthenticatedAcceptor {
             acceptor: TlsAcceptor::from(Arc::new(config)),
             handshake_timeout: self.accept_handshake_timeout,
@@ -566,7 +561,7 @@ impl AsyncWrite for AuthenticatedStream {
 impl Transport for TlsTransport {
     async fn connect(&self, address: &str) -> Result<Box<dyn Connection>, CoreError> {
         let addr = parse_host_port(address, "tls://")?;
-        let config = Arc::new(self.client_config(self.expected_server_peer, PEER_VERSIONS)?);
+        let config = Arc::new(self.client_config(self.expected_server_peer)?);
         let connector = TlsConnector::from(config);
         let stream = TcpStream::connect(addr)
             .await
@@ -602,7 +597,7 @@ impl Transport for TlsTransport {
         } else {
             ClientAuth::Optional
         };
-        let config = Arc::new(self.server_config(clients, PEER_VERSIONS)?);
+        let config = Arc::new(self.server_config(clients)?);
         let acceptor = TlsAcceptor::from(config);
         let listener = TcpListener::bind(addr)
             .await
@@ -1422,14 +1417,12 @@ mod tests {
         let server = TlsTransport::new(TlsIdentity::generate_p256());
         let client = TlsTransport::new(TlsIdentity::generate_p256());
         for (server_resumes, client_resumes) in [(true, true), (true, false), (false, true)] {
-            let mut accepting = server
-                .server_config(ClientAuth::Required, PEER_VERSIONS)
-                .expect("server");
+            let mut accepting = server.server_config(ClientAuth::Required).expect("server");
             if server_resumes {
                 accepting.session_storage = rustls::server::ServerSessionMemoryCache::new(8);
                 accepting.send_tls13_tickets = 2;
             }
-            let mut dialling = client.client_config(None, PEER_VERSIONS).expect("client");
+            let mut dialling = client.client_config(None).expect("client");
             if client_resumes {
                 dialling.resumption = Resumption::in_memory_sessions(8);
             }
