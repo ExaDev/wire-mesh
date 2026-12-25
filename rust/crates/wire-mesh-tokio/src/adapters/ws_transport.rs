@@ -894,7 +894,9 @@ fn encode_base64(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::tls_transport::{small_order_server, ClientAuth, TlsTransport};
+    use crate::adapters::tls_transport::{
+        client_presenting, small_order_server, ClientAuth, TlsTransport,
+    };
     use crate::domain::{HandlerRegistry, Session, SessionEvent};
     use rustls::pki_types::ServerName;
     use tokio::task::JoinHandle;
@@ -1206,6 +1208,34 @@ mod tests {
                 )
                 .await;
             assert_eq!(connected.is_err(), refused);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wss_listener_takes_no_client_for_the_device_of_a_certificate() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Box<dyn Connection>>();
+        let guard = WsTransport::new()
+            .with_tls_identity(TlsIdentity::generate_p256())
+            .listen(
+                "127.0.0.1:0",
+                Arc::new(move |connection| {
+                    let _ = tx.send(connection);
+                }),
+            )
+            .await
+            .expect("listen");
+        let (client, other) = (TlsIdentity::generate_p256(), TlsIdentity::generate_p256());
+        for shown in [&client, &other] {
+            let connector = TlsConnector::from(Arc::new(client_presenting(shown, &client)));
+            let socket = TcpStream::connect(guard.address()).await.expect("dial");
+            let name = ServerName::try_from("wire-mesh.invalid").expect("name");
+            let stream = connector.connect(name, socket).await.expect("connect");
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            client_handshake(&mut reader, &mut writer, "wire-mesh.invalid", "/")
+                .await
+                .expect("WebSocket handshake");
+            let accepted = rx.recv().await.expect("listening");
+            assert_eq!(accepted.peer_device_id(), None);
         }
     }
 
