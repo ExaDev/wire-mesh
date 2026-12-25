@@ -16,6 +16,8 @@ pub mod adapters;
 mod circuit;
 pub mod cluster_rpc;
 mod connection;
+#[cfg(feature = "direct-links")]
+mod direct_links;
 pub mod domain;
 mod events;
 mod lane;
@@ -267,6 +269,15 @@ struct Served {
     outbox: Outbox,
 }
 
+/// What was seen of the peer on a connection that was served.
+#[derive(Debug, Default)]
+struct Seen {
+    /// This host [knew](TokioMeshTransport::knows) it at some point.
+    known: bool,
+    /// It sent more than its `HELLO` and `PING`s, which is all that a probe of an address sends.
+    busy: bool,
+}
+
 /// The connections being served from each peer, oldest first. The oldest is the one its circuits run on.
 type Connections = BTreeMap<HostId, VecDeque<Arc<Served>>>;
 
@@ -499,9 +510,9 @@ impl TokioMeshTransport {
         let mut stream = Shared::new(stream);
         let (outbox, mut writer) = Outbox::open(stream.clone());
         let connection = self.connection_started(peer_id, outbox.clone())?;
-        let mut known = false;
+        let mut peer = Seen::default();
         let served = tokio::select! {
-            served = self.serve_peer(&mut stream, &outbox, peer_id, &mut known, None) => Some(served),
+            served = self.serve_peer(&mut stream, &outbox, peer_id, &mut peer, None) => Some(served),
             // The peer stopped taking frames, or has gone.
             _ = &mut writer => Some(Ok(())),
             () = connection.ended.notified() => None,
@@ -529,20 +540,22 @@ impl TokioMeshTransport {
                 refusal.to_string()
             }
         };
-        if known {
+        // A probe of an address looks like a connection that waits for circuits, but it ends while the peer still has others.
+        let only_probed = !peer.busy && self.connections().contains_key(&peer_id);
+        if peer.known && !only_probed {
             self.events.disconnected(peer_id, reason);
         }
         self.notify.notify_waiters();
         served
     }
 
-    /// Handles frames from `from_id` until the connection ends, or until one is refused, which is the error. A peer this host does not [know](Self::knows) is refused large frames, and refused altogether once its time is up. Sets `known` if it knew the peer at any point. Leaves in `callers` what those who share the connection wait for.
+    /// Handles frames from `from_id` until the connection ends, or until one is refused, which is the error. A peer this host does not [know](Self::knows) is refused large frames, and refused altogether once its time is up. Notes in `peer` what the end of the connection will mean. Leaves in `callers` what those who share the connection wait for.
     async fn serve_peer(
         &self,
         socket: &mut Shared,
         outbox: &Outbox,
         from_id: HostId,
-        known: &mut bool,
+        peer: &mut Seen,
         callers: Option<&Reading>,
     ) -> FabricResult<()> {
         // The peer needs this before it opens a stream, so it does not wait for the peer's own.
@@ -552,7 +565,7 @@ impl TokioMeshTransport {
         loop {
             // Even a peer this host knows has to greet it in time.
             let is_known = || greeted && self.knows(from_id);
-            *known |= is_known();
+            peer.known |= is_known();
             let reading = read_kernel_frame_if(socket, |header| {
                 if !greeted && header.opcode != Opcode::Hello {
                     return Err(FabricError::Denied("HELLO must come first".into()));
@@ -571,6 +584,10 @@ impl TokioMeshTransport {
                 Err(refusal) => return Err(refusal),
             };
             greeted = true;
+            peer.busy |= !matches!(
+                frame,
+                FramePayload::Hello { .. } | FramePayload::Ping { .. }
+            );
             let mut announced = None;
             if let FramePayload::Hello {
                 version,
@@ -876,22 +893,26 @@ impl TokioMeshTransport {
             return Ok(Arc::clone(existing));
         }
 
+        let lane = Arc::new(self.dial(peer_id, addr).await?);
+        *slot = Some(Arc::clone(&lane));
+        Ok(lane)
+    }
+
+    /// Opens a connection of its own to `addr`, where `peer_id` must prove itself, and greets it.
+    async fn dial(&self, peer_id: HostId, addr: SocketAddr) -> FabricResult<Lane> {
         let mut connection = self
             .tls
             .connect_authenticated(addr, DeviceId(peer_id.0))
             .await
             .map_err(core_error)?;
         write_kernel_frame(&mut connection, &self.hello()).await?;
-
         let inbox = Inbox {
             kernel: Arc::clone(&self.kernel),
             streams: Arc::clone(&self.streams),
             events: Arc::clone(&self.events),
             circuits: Arc::clone(&self.circuits),
         };
-        let arc = Arc::new(Lane::new(connection, peer_id, inbox, self.limits.silence));
-        *slot = Some(Arc::clone(&arc));
-        Ok(arc)
+        Ok(Lane::new(connection, peer_id, inbox, self.limits.silence))
     }
 
     /// Drop the cached TCP lane socket to simulate an abrupt NAT timeout / connection reset

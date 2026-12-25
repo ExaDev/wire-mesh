@@ -36,7 +36,12 @@ exceptions = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/ExaDev/fabric.git"]
+allow-git = [
+    "https://github.com/ExaDev/fabric.git",
+    "https://github.com/ExaDev/overwire.git",
+    # overwire reads the links of this host from linkd.
+    "https://github.com/Mearman/linkd.git",
+]
 
 [bans]
 # A second version of any crate fails unless it is skipped below with the reason. Skips name the older version, so a third version or a newer duplicate still fails.
@@ -75,12 +80,14 @@ allow = [
     { crate = "anstyle-parse", reason = "pulled in by anstream" },
     { crate = "anstyle-query", reason = "pulled in by anstream" },
     { crate = "anstyle-wincon", reason = "pulled in by anstream" },
+    { crate = "anyhow", reason = "pulled in by aya-build, overwire" },
     { crate = "arrayvec", reason = "pulled in by blake3" },
     { crate = "async-trait", reason = "async methods on the port traits" },
     { crate = "atomic-polyfill", reason = "pulled in by heapless" },
     { crate = "autocfg", reason = "pulled in by num-traits" },
     { crate = "aws-lc-rs", reason = "the TLS cryptography, for its hybrid post-quantum key exchange" },
     { crate = "aws-lc-sys", reason = "pulled in by aws-lc-rs" },
+    { crate = "aya-build", reason = "pulled in by overwire" },
     { crate = "base16ct", reason = "pulled in by elliptic-curve, sec1, serdect" },
     { crate = "base64", reason = "the text form of an invitation" },
     { crate = "base64ct", reason = "pulled in by spki" },
@@ -90,6 +97,9 @@ allow = [
     { crate = "bumpalo", reason = "pulled in by wasm-bindgen-macro-support" },
     { crate = "byteorder", reason = "pulled in by frost-core, hash32" },
     { crate = "bytes", reason = "pulled in by tokio" },
+    { crate = "camino", reason = "pulled in by cargo_metadata" },
+    { crate = "cargo-platform", reason = "pulled in by cargo_metadata" },
+    { crate = "cargo_metadata", reason = "pulled in by aya-build, overwire" },
     { crate = "cbindgen", reason = "C-ABI header generator invoked by xtask" },
     { crate = "cc", reason = "pulled in by aws-lc-sys, cmake, minicov, ring" },
     { crate = "cddl-cat", reason = "parses the specification's grammar and matches the vectors against it in the conformance check" },
@@ -190,6 +200,10 @@ allow = [
     { crate = "jobserver", reason = "pulled in by cc" },
     { crate = "js-sys", reason = "JavaScript types at the WebAssembly boundary" },
     { crate = "libc", reason = "shared by many dependencies, first of them cpufeatures, getrandom, mio" },
+    { crate = "link-core", reason = "pulled in by link-linux, link-macos, linkd-fabric" },
+    { crate = "link-linux", reason = "pulled in by linkd-fabric" },
+    { crate = "link-macos", reason = "pulled in by linkd-fabric" },
+    { crate = "linkd-fabric", reason = "pulled in by overwire" },
     { crate = "linux-raw-sys", reason = "pulled in by rustix" },
     { crate = "litemap", reason = "pulled in by icu_locale_core" },
     { crate = "litrs", reason = "pulled in by document-features" },
@@ -207,6 +221,8 @@ allow = [
     { crate = "once_cell", reason = "pulled in by primeorder, rustls" },
     { crate = "once_cell_polyfill", reason = "pulled in by anstyle-wincon" },
     { crate = "opaque-debug", reason = "pulled in by ghash, polyval" },
+    { crate = "overwire", reason = "defines the probe of direct links that wire-mesh-tokio implements" },
+    { crate = "overwire-common", reason = "pulled in by overwire" },
     { crate = "p256", reason = "ECDSA P-256 signatures and ECDH key agreement" },
     { crate = "percent-encoding", reason = "pulled in by form_urlencoded, url" },
     { crate = "pin-project", reason = "pulled in by worker" },
@@ -257,6 +273,7 @@ allow = [
     { crate = "serdect", reason = "pulled in by frost-core, primeorder" },
     { crate = "sha2", reason = "SHA-256 and SHA-512 digests" },
     { crate = "shlex", reason = "pulled in by cc" },
+    { crate = "signal-hook-registry", reason = "pulled in by tokio" },
     { crate = "signature", reason = "pulled in by ecdsa, ed25519" },
     { crate = "slab", reason = "pulled in by futures-util" },
     { crate = "smallvec", reason = "pulled in by icu_normalizer, idna" },
@@ -306,6 +323,7 @@ allow = [
     { crate = "web-sys", reason = "pulled in by wasm-streams, worker, worker-sys" },
     { crate = "web-time", reason = "pulled in by quinn, quinn-proto" },
     { crate = "webpki-roots", reason = "Mozilla WebPKI root CA certificates for wss TLS verification" },
+    { crate = "which", reason = "pulled in by aya-build" },
     { crate = "windows-link", reason = "pulled in by windows-sys" },
     { crate = "windows-sys", reason = "shared by many dependencies, first of them mio, nu-ansi-term, ring" },
     { crate = "windows-targets", reason = "pulled in by windows-sys" },

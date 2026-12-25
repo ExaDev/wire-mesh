@@ -18,7 +18,7 @@ use wire_mesh_kernel::wire::identity::DeviceId;
 use crate::connection::Outbox;
 use crate::lane::Lane;
 use crate::patience::{STALL_LIMIT, STRANGER_FRAME_LEN};
-use crate::{core_error, TokioMeshTransport, TrafficLane, CLOSE_REFUSED};
+use crate::{core_error, Seen, TokioMeshTransport, TrafficLane, CLOSE_REFUSED};
 
 /// How much of a circuit waits at this end in each direction, for TLS to read or for the relay to take.
 const CIRCUIT_BUFFER: usize = STRANGER_FRAME_LEN;
@@ -315,9 +315,9 @@ impl TokioMeshTransport {
         let lane = Arc::new(lane);
         let outbox = Outbox::Lane(Arc::clone(&lane));
         let listed = Listed::new(&self.circuits, relay, peer, &lane);
-        let mut known = false;
+        let mut seen = Seen::default();
         let served = tokio::select! {
-            served = self.serve_peer(&mut connection, &outbox, peer, &mut known, Some(&reading)) => served,
+            served = self.serve_peer(&mut connection, &outbox, peer, &mut seen, Some(&reading)) => served,
             // The relay says nothing when the peer goes, so only the peer's silence shows it.
             () = lane.until_silent() => Ok(()),
         };
@@ -336,7 +336,7 @@ impl TokioMeshTransport {
         };
         reading.end(reason.clone());
         let _ = connection.shutdown().await;
-        if known {
+        if seen.known {
             self.events.disconnected(peer, reason);
         }
         self.notify.notify_waiters();
