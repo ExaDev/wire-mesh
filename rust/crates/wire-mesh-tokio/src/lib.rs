@@ -29,6 +29,7 @@ pub mod stream_token;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use crate::adapters::listener::{accept_until_fatal, ListenerStatus};
@@ -267,6 +268,8 @@ struct Served {
     /// Notified when the connection is to end.
     ended: Notify,
     outbox: Outbox,
+    /// The peer sent a `RELAY` frame on it, which no probe does.
+    relays: AtomicBool,
 }
 
 /// What was seen of the peer on a connection that was served.
@@ -278,8 +281,23 @@ struct Seen {
     busy: bool,
 }
 
-/// The connections being served from each peer, oldest first. The oldest is the one its circuits run on.
+/// How a peer being served is reached.
+enum Way<'a> {
+    Direct(&'a Arc<Served>),
+    /// Through a relay. Callers here use the connection too, and the [`Reading`] is told what they wait for.
+    Circuit(&'a Reading),
+}
+
+/// The connections being served from each peer, oldest first.
 type Connections = BTreeMap<HostId, VecDeque<Arc<Served>>>;
+
+/// The one of a peer's connections that its circuits run on: the oldest it sent a `RELAY` frame on, or the oldest of all when it has sent none.
+fn for_circuits(from_peer: &VecDeque<Arc<Served>>) -> Option<&Arc<Served>> {
+    from_peer
+        .iter()
+        .find(|connection| connection.relays.load(Ordering::Relaxed))
+        .or_else(|| from_peer.front())
+}
 
 type OobPskQueue = Arc<StdMutex<VecDeque<(HostId, Vec<u8>)>>>;
 
@@ -403,18 +421,30 @@ impl TokioMeshTransport {
         let started = Arc::new(Served {
             ended: Notify::new(),
             outbox,
+            relays: AtomicBool::new(false),
         });
         let mut connections = self.connections();
         let from_peer = connections.entry(peer).or_default();
-        let before = from_peer.front().cloned();
+        let before = for_circuits(from_peer).cloned();
         from_peer.push_back(Arc::clone(&started));
         if from_peer.len() > MAX_CONNECTIONS_PER_PEER {
             if let Some(oldest) = from_peer.pop_front() {
                 oldest.ended.notify_one();
             }
         }
-        self.circuits_moved(peer, before.as_ref(), from_peer.front())?;
+        self.circuits_moved(peer, before.as_ref(), for_circuits(from_peer))?;
         Ok(started)
+    }
+
+    /// Notes that `peer` sent a `RELAY` frame on `connection`.
+    fn relays_on(&self, peer: HostId, connection: &Arc<Served>) -> FabricResult<()> {
+        let connections = self.connections();
+        let Some(from_peer) = connections.get(&peer) else {
+            return Ok(());
+        };
+        let before = for_circuits(from_peer);
+        connection.relays.store(true, Ordering::Relaxed);
+        self.circuits_moved(peer, before, for_circuits(from_peer))
     }
 
     fn connection_ended(&self, peer: HostId, connection: &Arc<Served>) -> FabricResult<()> {
@@ -422,9 +452,9 @@ impl TokioMeshTransport {
         let Some(from_peer) = connections.get_mut(&peer) else {
             return Ok(());
         };
-        let before = from_peer.front().cloned();
+        let before = for_circuits(from_peer).cloned();
         from_peer.retain(|open| !Arc::ptr_eq(open, connection));
-        self.circuits_moved(peer, before.as_ref(), from_peer.front())?;
+        self.circuits_moved(peer, before.as_ref(), for_circuits(from_peer))?;
         if from_peer.is_empty() {
             connections.remove(&peer);
         }
@@ -456,7 +486,7 @@ impl TokioMeshTransport {
         let connection = self
             .connections()
             .get(&peer)
-            .and_then(|from_peer| from_peer.front().cloned());
+            .and_then(|from_peer| for_circuits(from_peer).cloned());
         if let Some(connection) = connection {
             let _ = connection.outbox.send(frame).await;
         }
@@ -512,7 +542,7 @@ impl TokioMeshTransport {
         let connection = self.connection_started(peer_id, outbox.clone())?;
         let mut peer = Seen::default();
         let served = tokio::select! {
-            served = self.serve_peer(&mut stream, &outbox, peer_id, &mut peer, None) => Some(served),
+            served = self.serve_peer(&mut stream, &outbox, peer_id, &mut peer, Way::Direct(&connection)) => Some(served),
             // The peer stopped taking frames, or has gone.
             _ = &mut writer => Some(Ok(())),
             () = connection.ended.notified() => None,
@@ -549,14 +579,14 @@ impl TokioMeshTransport {
         served
     }
 
-    /// Handles frames from `from_id` until the connection ends, or until one is refused, which is the error. A peer this host does not [know](Self::knows) is refused large frames, and refused altogether once its time is up. Notes in `peer` what the end of the connection will mean. Leaves in `callers` what those who share the connection wait for.
+    /// Handles frames from `from_id` until the connection ends, or until one is refused, which is the error. A peer this host does not [know](Self::knows) is refused large frames, and refused altogether once its time is up. Notes in `peer` what the end of the connection will mean.
     async fn serve_peer(
         &self,
         socket: &mut Shared,
         outbox: &Outbox,
         from_id: HostId,
         peer: &mut Seen,
-        callers: Option<&Reading>,
+        way: Way<'_>,
     ) -> FabricResult<()> {
         // The peer needs this before it opens a stream, so it does not wait for the peer's own.
         outbox.send(self.hello()).await?;
@@ -602,7 +632,10 @@ impl TokioMeshTransport {
                 socket.check_cipher(&greeting)?;
                 announced = Some(greeting);
             }
-            if let Some(callers) = callers {
+            if let (Way::Direct(connection), FramePayload::Relay(_)) = (&way, &frame) {
+                self.relays_on(from_id, connection)?;
+            }
+            if let Way::Circuit(callers) = &way {
                 match &frame {
                     FramePayload::Pong { nonce, .. } => callers.answered(*nonce),
                     FramePayload::Close { reason, .. } => {
@@ -771,7 +804,7 @@ impl TokioMeshTransport {
                 }
             }
             // Only now is it known to be the peer's own.
-            if let (Some(callers), Some(greeting)) = (callers, announced) {
+            if let (Way::Circuit(callers), Some(greeting)) = (&way, announced) {
                 callers.greeted(greeting);
             }
             self.notify.notify_waiters();

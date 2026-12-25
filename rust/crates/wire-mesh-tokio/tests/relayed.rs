@@ -200,6 +200,20 @@ async fn listening_relay(listener: TcpListener, identity: TlsIdentity, heard: Ar
         let mut end = acceptor.accept(socket).await.unwrap();
         let hello = FramePayload::hello(id, REGION.to_owned(), Vec::new());
         write_kernel_frame(&mut end, &hello).await.unwrap();
+        // The first is the one that waits for a circuit, and it asks whether the relay has taken in that it does.
+        let mut waits = ends.is_empty();
+        while waits {
+            if let FramePayload::Ping { nonce, sent_ms } =
+                read_kernel_frame(&mut end).await.unwrap()
+            {
+                let pong = FramePayload::Pong {
+                    nonce,
+                    echoed_ms: sent_ms,
+                };
+                write_kernel_frame(&mut end, &pong).await.unwrap();
+                waits = false;
+            }
+        }
         ends.push(end);
     }
     let peers: Vec<[u8; 32]> = ends.iter().map(|end| end.peer_device_id().0).collect();
