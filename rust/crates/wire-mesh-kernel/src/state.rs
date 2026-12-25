@@ -6,10 +6,7 @@
 //! - 3-lane HoL-isolated stream state + 1-RTT keyed `STREAM_RESUME` MAC verification
 
 use crate::cose::PeerAdvert;
-use crate::frame::{
-    negotiate_cipher, CipherSuite, FramePayload, GossipSubFrame, Greeting, RelaySubFrame,
-    MAX_FRAME_BODY_LEN,
-};
+use crate::frame::{FramePayload, GossipSubFrame, Greeting, RelaySubFrame, MAX_FRAME_BODY_LEN};
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -470,10 +467,6 @@ pub enum KernelAction {
         to_peer: [u8; 32],
         frame: FramePayload,
     },
-    CipherNegotiated {
-        peer: [u8; 32],
-        suite: CipherSuite,
-    },
     RelayAccepted {
         relay_id: [u8; 32],
         region: String,
@@ -542,7 +535,6 @@ pub enum KernelAction {
 pub struct MeshKernel {
     pub now_ms: u64,
     pub local_node_id: [u8; 32],
-    pub supported_ciphers: Vec<CipherSuite>,
     pub directory: GossipDirectory,
     pub election: CoordinatorElection,
     pub relay_hub: RelayHub,
@@ -566,10 +558,6 @@ impl MeshKernel {
         Self {
             now_ms: 0,
             local_node_id,
-            supported_ciphers: alloc::vec![
-                CipherSuite::X25519MlKem768ChaCha20Poly1305,
-                CipherSuite::X25519MlKem768Aes256Gcm,
-            ],
             directory: GossipDirectory::new(directory_capacity),
             election: CoordinatorElection::default(),
             relay_hub: RelayHub::new(allowed_regions),
@@ -774,11 +762,12 @@ impl MeshKernel {
         }
         if let FramePayload::Hello {
             version,
+            cipher_suites,
             capabilities_bits,
             ..
         } = frame
         {
-            return Greeting::from_peer(*version, *capabilities_bits)
+            return Greeting::from_peer(*version, cipher_suites.clone(), *capabilities_bits)
                 .err()
                 .map(|error| KernelAction::SenderRejected {
                     peer: *from_peer,
@@ -805,14 +794,8 @@ impl MeshKernel {
         actions: &mut Vec<KernelAction>,
     ) {
         match frame {
-            FramePayload::Hello { cipher_suites, .. } => {
-                if let Some(suite) = negotiate_cipher(&self.supported_ciphers, &cipher_suites) {
-                    actions.push(KernelAction::CipherNegotiated {
-                        peer: from_peer,
-                        suite,
-                    });
-                }
-            }
+            // It says what the peer speaks and accepts, which is for the host that holds the connection.
+            FramePayload::Hello { .. } => {}
             FramePayload::Ping { nonce, sent_ms } => {
                 actions.push(KernelAction::SendFrame {
                     to_peer: from_peer,
@@ -985,7 +968,7 @@ fn sender_rejected(peer: [u8; 32]) -> KernelAction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::Opcode;
+    use crate::frame::{CipherSuite, Opcode};
     use alloc::vec;
 
     const LOCAL: [u8; 32] = [1; 32];
@@ -1196,7 +1179,13 @@ mod tests {
             let mut kernel = new_kernel();
             kernel.trust_peer(OWNER);
             let accepted = receive(&mut kernel, OWNER, frame.clone());
-            assert_eq!(accepted.len(), 1, "{name} from its own peer: {accepted:?}");
+            // HELLO is for the host that holds the connection, so the kernel does nothing with an acceptable one.
+            let expected = usize::from(!matches!(frame, FramePayload::Hello { .. }));
+            assert_eq!(
+                accepted.len(),
+                expected,
+                "{name} from its own peer: {accepted:?}"
+            );
 
             let mut kernel = new_kernel();
             kernel.trust_peer(STRANGER);

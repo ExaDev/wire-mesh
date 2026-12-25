@@ -9,11 +9,11 @@ use fabric_schema::otel::W3cTraceContext;
 use fabric_traits::{FabricResult, MeshTransport, QosClass, StreamHandle, TransportEvent};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use wire_mesh_core::adapters::{SystemClock, TlsIdentity, TlsTransport};
+use wire_mesh_core::adapters::{PeerAead, SystemClock, TlsIdentity, TlsTransport};
 use wire_mesh_core::ports::Clock;
 use wire_mesh_domains::DOMAIN_CORE_DATA;
 use wire_mesh_kernel::cose::{CoseAlg, EnvelopeSigner};
-use wire_mesh_kernel::frame::{FramePayload, Opcode, PROTOCOL_VERSION};
+use wire_mesh_kernel::frame::{CipherSuite, FramePayload, Opcode, PROTOCOL_VERSION};
 use wire_mesh_tokio::stream_token::sign_stream_token;
 use wire_mesh_tokio::{read_kernel_frame, write_kernel_frame, TokioMeshTransport};
 use wire_mesh_wire::identity::DeviceId;
@@ -53,6 +53,15 @@ fn hello(node_id: HostId, version: u8, capabilities_bits: u32) -> FramePayload {
         node_id: node_id.0,
         region: REGION.to_owned(),
     }
+}
+
+/// The `HELLO` of a host that runs streams on any encryption there is.
+fn own_hello(host: &TokioMeshTransport) -> FramePayload {
+    let suites = vec![
+        CipherSuite::X25519MlKem768Aes256Gcm,
+        CipherSuite::X25519MlKem768ChaCha20Poly1305,
+    ];
+    FramePayload::hello(host.local_host_id().0, REGION.to_owned(), suites)
 }
 
 /// Opens a stream on the control lane, so that it shares a connection with control frames.
@@ -129,10 +138,7 @@ async fn a_token_goes_only_to_a_peer_that_announced_its_algorithm() {
                 .send_control(peer, Opcode::Ping as u8, Vec::new())
                 .await
                 .unwrap();
-            assert_eq!(
-                next(&mut frames).await,
-                FramePayload::hello(client.local_host_id().0, REGION.to_owned(), Vec::new())
-            );
+            assert_eq!(next(&mut frames).await, own_hello(&client));
             // The refused token was never sent: the frame after the one opening is the ping.
             assert_eq!(next(&mut frames).await.opcode(), Opcode::StreamOpen);
             assert_eq!(next(&mut frames).await.opcode(), Opcode::Ping);
@@ -194,8 +200,11 @@ async fn a_listener_announces_itself_and_serves_peers_of_other_releases() {
             .unwrap();
         // It does so without waiting to be spoken to.
         let first = tokio::time::timeout(ANSWER, read_kernel_frame(&mut connection)).await;
-        let own = FramePayload::hello(server.local_host_id().0, REGION.to_owned(), Vec::new());
-        assert_eq!(first.expect("no frame came").unwrap(), own, "{what}");
+        assert_eq!(
+            first.expect("no frame came").unwrap(),
+            own_hello(&server),
+            "{what}"
+        );
 
         let mut stream_id = [0x11; 16];
         stream_id[..8].copy_from_slice(&id.0[..8]);
@@ -217,5 +226,63 @@ async fn a_listener_announces_itself_and_serves_peers_of_other_releases() {
         })
         .await
         .unwrap_or_else(|_| panic!("{what}: no stream was opened"));
+    }
+}
+
+/// A `HELLO` that lists only `accepted`.
+fn accepting(node_id: HostId, accepted: CipherSuite) -> FramePayload {
+    FramePayload::hello(node_id.0, REGION.to_owned(), vec![accepted])
+}
+
+const CHACHA: CipherSuite = CipherSuite::X25519MlKem768ChaCha20Poly1305;
+const AES: CipherSuite = CipherSuite::X25519MlKem768Aes256Gcm;
+
+#[tokio::test]
+async fn a_dialler_closes_a_connection_whose_encryption_the_peer_does_not_list() {
+    for (listed, accepted) in [(CHACHA, true), (AES, false)] {
+        let (peer, address, mut frames) = listener(move |id| accepting(id, listed)).await;
+        // The handshake can then settle on nothing else.
+        let client = transport().with_aeads(&[PeerAead::ChaCha20Poly1305]);
+        client.register_peer_addr(peer, address).await;
+        let token = token(&ed25519(), client.local_host_id());
+        let opened = open(&client, peer, &token).await;
+        assert_eq!(opened.is_ok(), accepted, "{listed:?}: {opened:?}");
+        let own = accepting(client.local_host_id(), CHACHA);
+        assert_eq!(next(&mut frames).await, own);
+    }
+}
+
+#[tokio::test]
+async fn a_listener_closes_a_connection_whose_encryption_the_peer_does_not_list() {
+    let server = transport().with_aeads(&[PeerAead::ChaCha20Poly1305]);
+    let address = server
+        .bind_and_serve("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    for (listed, accepted) in [(CHACHA, true), (AES, false)] {
+        let identity = TlsIdentity::generate_p256();
+        let id = own_id(&identity);
+        let mut connection = TlsTransport::new(identity)
+            .connect_authenticated(address, DeviceId(server.local_host_id().0))
+            .await
+            .unwrap();
+        let own = accepting(server.local_host_id(), CHACHA);
+        assert_eq!(read_kernel_frame(&mut connection).await.unwrap(), own);
+        let ping = FramePayload::Ping {
+            nonce: 1,
+            sent_ms: 0,
+        };
+        let hello = accepting(id, listed);
+        write_kernel_frame(&mut connection, &hello).await.unwrap();
+        // The server may have closed the connection already.
+        let _ = write_kernel_frame(&mut connection, &ping).await;
+        let answer = tokio::time::timeout(ANSWER, read_kernel_frame(&mut connection)).await;
+        let answer = answer.expect("no answer").unwrap().opcode();
+        let expected = if accepted {
+            Opcode::Pong
+        } else {
+            Opcode::Close
+        };
+        assert_eq!(answer, expected, "{listed:?}");
     }
 }

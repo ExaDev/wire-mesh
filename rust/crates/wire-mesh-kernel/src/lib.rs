@@ -24,8 +24,8 @@ mod tests {
     };
     use super::erasure::{encode_scalar, encode_table, gf_mul_scalar, gf_mul_table, reconstruct};
     use super::frame::{
-        negotiate_cipher, CipherSuite, FrameError, FramePayload, GossipSubFrame, Greeting, Opcode,
-        RelaySubFrame, PROTOCOL_VERSION,
+        CipherSuite, FrameError, FramePayload, GossipSubFrame, Greeting, Opcode, RelaySubFrame,
+        PROTOCOL_VERSION,
     };
     use super::state::{
         compute_resume_mac, GossipDirectory, KernelAction, KernelEvent, MeshKernel,
@@ -43,7 +43,7 @@ mod tests {
     }
 
     #[test]
-    fn all_11_binary_opcodes_roundtrip_and_hello_negotiation() {
+    fn all_11_binary_opcodes_roundtrip() {
         let frames = vec![
             FramePayload::Hello {
                 version: 1,
@@ -117,16 +117,6 @@ mod tests {
             assert_eq!(&decoded, frame);
         }
         assert_eq!(Opcode::from_u8(0x0A).unwrap(), Opcode::StreamResume);
-        assert_eq!(
-            negotiate_cipher(
-                &[CipherSuite::X25519MlKem768Aes256Gcm],
-                &[
-                    CipherSuite::X25519MlKem768ChaCha20Poly1305,
-                    CipherSuite::X25519MlKem768Aes256Gcm
-                ]
-            ),
-            Some(CipherSuite::X25519MlKem768Aes256Gcm)
-        );
     }
 
     #[test]
@@ -167,6 +157,18 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_accepts_the_suites_it_lists_and_any_when_it_lists_none() {
+        let [one, other] = [
+            CipherSuite::X25519MlKem768ChaCha20Poly1305,
+            CipherSuite::X25519MlKem768Aes256Gcm,
+        ];
+        let listing = |suites| Greeting::from_peer(PROTOCOL_VERSION, suites, 0).unwrap();
+        assert!(listing(vec![one]).accepts(one));
+        assert!(!listing(vec![one]).accepts(other));
+        assert!(listing(vec![]).accepts(one) && listing(vec![]).accepts(other));
+    }
+
+    #[test]
     fn two_releases_use_the_lower_version_and_ignore_unknown_bits() {
         let next = PROTOCOL_VERSION + 1;
         for (peer, used) in [
@@ -192,14 +194,14 @@ mod tests {
             else {
                 panic!("{decoded:?}");
             };
-            let greeting = Greeting::from_peer(version, capabilities_bits).unwrap();
+            let greeting = Greeting::from_peer(version, Vec::new(), capabilities_bits).unwrap();
             assert_eq!(greeting.version, used);
             assert!(greeting.verifies(CoseAlg::Es256));
             assert!(!greeting.verifies(CoseAlg::EdDsa));
             assert!(!greeting.verifies(CoseAlg::None));
         }
         assert_eq!(
-            Greeting::from_peer(0, 1),
+            Greeting::from_peer(0, Vec::new(), 1),
             Err(FrameError::UnsupportedVersion(0))
         );
 

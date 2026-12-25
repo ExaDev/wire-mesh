@@ -9,13 +9,21 @@ use fabric_traits::{FabricError, FabricResult};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use wire_mesh_core::adapters::AuthenticatedStream;
-use wire_mesh_kernel::frame::FramePayload;
+use wire_mesh_core::adapters::{AuthenticatedStream, PeerAead};
+use wire_mesh_kernel::frame::{CipherSuite, FramePayload, Greeting};
 
 use crate::write_kernel_frame;
 
 /// How many frames wait for a connection to take them. Each may be as long as a frame can be, so this is the least that lets one be written while the next is made ready.
 const OUTBOX_FRAMES: usize = 1;
+
+/// What `HELLO` calls the encryption `aead` of a TLS connection.
+pub(crate) fn suite_of(aead: PeerAead) -> CipherSuite {
+    match aead {
+        PeerAead::ChaCha20Poly1305 => CipherSuite::X25519MlKem768ChaCha20Poly1305,
+        PeerAead::Aes256Gcm => CipherSuite::X25519MlKem768Aes256Gcm,
+    }
+}
 
 /// One connection shared by the task that reads it and those that write it, which each hold it only for the length of one poll.
 #[derive(Debug, Clone)]
@@ -42,6 +50,22 @@ impl Shared {
     /// How many bytes have been read from it.
     pub(crate) fn received(&self) -> u64 {
         self.received.load(Ordering::Relaxed)
+    }
+
+    /// The encryption the handshake settled on.
+    fn cipher(&self) -> CipherSuite {
+        suite_of(self.lock().aead())
+    }
+
+    /// Fails when the peer that sent `greeting` does not accept the encryption this connection runs on.
+    pub(crate) fn check_cipher(&self, greeting: &Greeting) -> FabricResult<()> {
+        let cipher = self.cipher();
+        if greeting.accepts(cipher) {
+            return Ok(());
+        }
+        Err(FabricError::Denied(format!(
+            "the peer does not accept {cipher:?}, which this connection runs on"
+        )))
     }
 
     /// The key only this connection's two ends can derive from `label` and `context`.

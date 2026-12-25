@@ -26,7 +26,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
-use connection::{Outbox, Shared};
+use connection::{suite_of, Outbox, Shared};
 use events::Events;
 use fabric_schema::cose::CoseSign1Envelope;
 use fabric_schema::identity::HostId;
@@ -40,13 +40,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use wire_mesh_core::adapters::listener::{accept_until_fatal, ListenerStatus};
-use wire_mesh_core::adapters::{AuthenticatedAcceptor, SystemClock, TlsIdentity, TlsTransport};
+use wire_mesh_core::adapters::{
+    AuthenticatedAcceptor, PeerAead, SystemClock, TlsIdentity, TlsTransport,
+};
 use wire_mesh_core::ports::Stopped;
 use wire_mesh_core::ports::{Clock, CoreError};
 use wire_mesh_domains::DomainMux;
 use wire_mesh_kernel::cose::{CapabilityVerifier, CoseSign1, PublicKey, VerificationParams};
 use wire_mesh_kernel::frame::{
-    BinaryFrameHeader, FramePayload, GossipSubFrame, Opcode, RelaySubFrame, FRAME_HEADER_LEN,
+    BinaryFrameHeader, FramePayload, GossipSubFrame, Greeting, Opcode, RelaySubFrame,
+    FRAME_HEADER_LEN,
 };
 use wire_mesh_kernel::state::{
     compute_resume_mac, KernelAction, KernelEvent, MeshKernel, RELAY_AUDIENCE,
@@ -271,6 +274,8 @@ pub struct TokioMeshTransport {
     local_host_id: HostId,
     local_region: String,
     tls: TlsTransport,
+    /// What `tls` offers in a handshake, which `HELLO` lists.
+    aeads: Vec<PeerAead>,
     admission: Arc<StdMutex<StreamAdmission>>,
     kernel: Arc<StdMutex<MeshKernel>>,
     domains: Arc<StdMutex<DomainMux>>,
@@ -299,6 +304,7 @@ impl TokioMeshTransport {
             local_host_id,
             local_region: region_s,
             tls: TlsTransport::new(identity),
+            aeads: PeerAead::ALL.to_vec(),
             admission: Arc::default(),
             kernel: Arc::new(StdMutex::new(kernel)),
             domains: Arc::new(StdMutex::new(DomainMux::with_standard_domains())),
@@ -312,6 +318,14 @@ impl TokioMeshTransport {
             listening: ListenerStatus::default(),
             limits: Limits::default(),
         })
+    }
+
+    /// Runs streams only on `aeads`. A peer with none of them in common cannot connect.
+    #[must_use]
+    pub fn with_aeads(mut self, aeads: &[PeerAead]) -> Self {
+        self.tls = self.tls.with_aeads(aeads);
+        self.aeads = aeads.to_vec();
+        self
     }
 
     /// Lets `peer` change what this host shares with others: advertise itself, offer to relay and stand for election. Such frames from any other peer are ignored.
@@ -472,6 +486,7 @@ impl TokioMeshTransport {
         acceptor: AuthenticatedAcceptor,
         socket: TcpStream,
     ) -> FabricResult<()> {
+        let _ = socket.set_nodelay(true);
         let stream = acceptor.accept(socket).await.map_err(core_error)?;
         let peer_id = HostId(stream.peer_device_id().0);
         let mut stream = Shared::new(stream);
@@ -548,6 +563,18 @@ impl TokioMeshTransport {
                 Err(refusal) => return Err(refusal),
             };
             greeted = true;
+            if let FramePayload::Hello {
+                version,
+                cipher_suites,
+                capabilities_bits,
+                ..
+            } = &frame
+            {
+                let greeting =
+                    Greeting::from_peer(*version, cipher_suites.clone(), *capabilities_bits)
+                        .map_err(|error| FabricError::Denied(error.to_string()))?;
+                socket.check_cipher(&greeting)?;
+            }
 
             if let FramePayload::Gossip(GossipSubFrame::Advert { signed_advert_cbor }) = &frame {
                 if let Some(body) = signed_advert_cbor.strip_prefix(psk_oob::PSK_OOB_WIRE_MAGIC) {
@@ -801,8 +828,8 @@ impl TokioMeshTransport {
 
     /// The first frame this host sends on every connection.
     fn hello(&self) -> FramePayload {
-        // The connection is TLS, so this offers no suite of the kernel's own.
-        FramePayload::hello(self.local_host_id.0, self.local_region.clone(), Vec::new())
+        let accepted = self.aeads.iter().copied().map(suite_of).collect();
+        FramePayload::hello(self.local_host_id.0, self.local_region.clone(), accepted)
     }
 
     /// The connection in `slot`, dialling `addr` if it holds none that is open.
