@@ -1257,7 +1257,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires internet access to mesh.exadev.io"]
     async fn live_wss_mesh_exadev_io_ping_pong() {
         let transport = WsTransport::new();
         let mut conn = transport
