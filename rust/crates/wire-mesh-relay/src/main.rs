@@ -15,6 +15,8 @@
 //!                                                             asks another member for an answer through a relay
 //! ```
 //!
+//! `run` prints `READY <device> on <host:port> stun <host:port>` once members can join: the first address is the relay's, over TCP, and the second answers STUN, over UDP.
+//!
 //! A grant and a ticket are printed as one line of hexadecimal. Neither is a secret: only the device it names can use it.
 #![forbid(unsafe_code)]
 
@@ -202,9 +204,10 @@ async fn run(home: &Home) -> Outcome<()> {
     .await?
     .ok_or("the relay is switched off: switch it on with `enable --listen <host:port>`")?;
     println!(
-        "READY {} on {}",
+        "READY {} on {} stun {}",
         device_id_to_hex(identity.device_id()),
-        relay.address()
+        relay.address(),
+        relay.stun_address()
     );
     Err(relay.stopped().await.into())
 }
