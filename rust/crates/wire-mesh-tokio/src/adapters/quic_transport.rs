@@ -24,7 +24,7 @@ use crate::adapters::framing::FramedConnection;
 use crate::adapters::listener::ListenerStatus;
 use crate::adapters::tcp_transport::parse_host_port;
 use crate::adapters::tls_transport::{
-    derive_peer_device_id, TlsIdentity, TlsTransport, PEER_VERSIONS,
+    derive_peer_device_id, ClientAuth, TlsIdentity, TlsTransport, PEER_VERSIONS,
 };
 
 const ALPN: &[u8] = b"wire-mesh/1";
@@ -80,11 +80,11 @@ pub(super) fn dialling(
 /// The configuration of an accepting end for the protocol `alpn`.
 pub(super) fn accepting(
     tls: &TlsTransport,
-    require_client_cert: bool,
+    clients: ClientAuth,
     alpn: &[u8],
     transport: TransportConfig,
 ) -> Result<quinn::ServerConfig, CoreError> {
-    let mut config = tls.server_config(require_client_cert, PEER_VERSIONS)?;
+    let mut config = tls.server_config(clients, PEER_VERSIONS)?;
     config.alpn_protocols = vec![alpn.to_vec()];
     let config =
         QuicServerConfig::try_from(config).map_err(|e| CoreError::Crypto(e.to_string()))?;
@@ -135,7 +135,7 @@ pub(super) fn framed(
     connection: quinn::Connection,
     stream: SendStream,
     receive: RecvStream,
-    peer: Option<DeviceId>,
+    peer: DeviceId,
     label: &'static str,
 ) -> FramedConnection {
     let sending = Sending {
@@ -143,7 +143,7 @@ pub(super) fn framed(
         connection,
         acknowledged: None,
     };
-    FramedConnection::from_split(receive, sending, peer, label)
+    FramedConnection::from_split(receive, sending, Some(peer), label)
 }
 
 /// The device the far end proved it is.
@@ -207,7 +207,7 @@ impl QuicTransport {
         send.write_all(&[OPENING])
             .await
             .map_err(|e| transport_error("the connection closed", e))?;
-        Ok(framed(connection, send, receive, Some(peer), "quic"))
+        Ok(framed(connection, send, receive, peer, "quic"))
     }
 }
 
@@ -231,7 +231,7 @@ async fn accept(incoming: quinn::Incoming) -> Result<FramedConnection, CoreError
         )));
     }
     let from = connection.remote_address().ip();
-    Ok(framed(connection, send, receive, Some(peer), "quic").accepted_from(from))
+    Ok(framed(connection, send, receive, peer, "quic").accepted_from(from))
 }
 
 async fn within<T>(what: impl Future<Output = Result<T, CoreError>>) -> Result<T, CoreError> {
@@ -254,7 +254,7 @@ impl Transport for QuicTransport {
         on_connection: OnConnection,
     ) -> Result<Box<dyn ListenGuard>, CoreError> {
         let address = parse_host_port(address, "quic://")?;
-        let config = accepting(&self.tls, true, ALPN, one_stream()?)?;
+        let config = accepting(&self.tls, ClientAuth::Required, ALPN, one_stream()?)?;
         let endpoint = Endpoint::server(config, address)
             .map_err(|e| transport_error(&format!("bind {address} failed"), e))?;
         let local = endpoint

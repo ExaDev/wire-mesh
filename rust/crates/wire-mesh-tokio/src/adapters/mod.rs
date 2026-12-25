@@ -1,5 +1,6 @@
 //! Implementations of the ports over sockets and files. Which one a program uses is its own choice: the domain layer sees only the port. Those that need neither are in [`wire_mesh_kernel::adapters`].
 
+pub mod channel_tls;
 mod framing;
 pub mod fs_storage;
 #[cfg(feature = "hole-punching")]
@@ -16,6 +17,7 @@ pub mod tls_transport;
 #[cfg(feature = "websocket")]
 pub mod ws_transport;
 
+pub use channel_tls::ChannelTls;
 pub use fs_storage::FsStorage;
 #[cfg(feature = "hole-punching")]
 pub use hole_punch::{HolePunchConfig, HolePuncher};

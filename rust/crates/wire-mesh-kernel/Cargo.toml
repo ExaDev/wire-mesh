@@ -30,8 +30,6 @@ cbor = [
     "p256/ecdh",
     "p256/std",
 ]
-# Exposes `domain::secure_channel::begin_handshake_with`, which starts a handshake from a caller-chosen ephemeral key and nonce so conformance vectors can reproduce a handshake byte for byte. A fixed ephemeral key is a key-reuse hazard, so only tests and the conformance binary enable this; the crate's own tests have it through `cfg(test)`.
-conformance = ["cbor"]
 
 [dependencies]
 minicbor.workspace = true

@@ -5,14 +5,13 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 use wire_mesh_kernel::adapters::{MonotonicClock, NodeIdentity, SystemClock};
-use wire_mesh_kernel::domain::relay_channels::{RelayChannels, RelayOptions as ChannelOptions};
-use wire_mesh_kernel::domain::relay_client::{HubLink, RelayClient};
-use wire_mesh_kernel::ports::{Connection, CoreError, Identity, Transport};
+use wire_mesh_kernel::ports::{Connection, CoreError, Transport};
 use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::management::{ManageError, ManageOk, ManageOutcome};
 use wire_mesh_kernel::wire::tokens::CoseSign1;
-use wire_mesh_tokio::adapters::TlsTransport;
+use wire_mesh_tokio::adapters::{ChannelTls, TlsIdentity, TlsTransport};
 use wire_mesh_tokio::domain::direct_paths::DirectOptions;
+use wire_mesh_tokio::domain::relay_client::{HubLink, RelayClient, RelayOptions as ClientOptions};
 use wire_mesh_tokio::domain::session::{
     GossipConfig, HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
     SessionEvent, SessionOptions, HANDSHAKE_TIMEOUT,
@@ -21,7 +20,6 @@ use wire_mesh_tokio::domain::session::{
 use crate::admission::{
     refused_token, relay_scope, relay_use_command, RefusedToken, RELAY_USE_CAPABILITY,
 };
-use crate::tls_identity;
 
 /// How long a relay has to answer the token presented to it. The answer follows the announcement of this device to the other members, so it is several times what a relay by default gives a member that has stopped reading.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -64,7 +62,7 @@ pub struct JoinRelay {
     pub registry: HandlerRegistry,
     /// Told when the relay refuses a token whose chain this device signed part of, as when a ticket it gave has expired. `None` leaves such notices unread.
     pub on_token_refused: Option<RefusedTokenHook>,
-    /// Moves what is exchanged with other members onto direct paths where they open, which the relay carries nothing of. A relay answers STUN at its own `host:port`, which helps members outside its network. `None` leaves everything to the relay. Paths end with the membership.
+    /// Moves what is exchanged with other members onto direct paths where they open, which the relay carries nothing of. Its finder must prove this same device. A relay answers STUN at its own `host:port`, which helps members outside its network. `None` leaves everything to the relay. Paths end with the membership.
     pub direct: Option<DirectOptions>,
 }
 
@@ -116,7 +114,7 @@ pub async fn dial(
     address: &str,
 ) -> Result<Box<dyn Connection>, CoreError> {
     let transport =
-        TlsTransport::new(tls_identity(identity)?).with_expected_server_peer(Some(peer));
+        TlsTransport::new(TlsIdentity::of(identity)?).with_expected_server_peer(Some(peer));
     let connecting = async {
         let resolved = tokio::net::lookup_host(address)
             .await
@@ -150,7 +148,7 @@ pub async fn join_relay(join: JoinRelay) -> Result<Membership, JoinError> {
         registry = registry.register(RELAY_USE_CAPABILITY, Arc::new(RefusedTokens(hook)));
     }
     let connection = dial(&identity, relay, &address).await?;
-    let signer = Arc::clone(&identity) as Arc<dyn Identity>;
+    let security = Arc::new(ChannelTls::of(&identity)?);
     let mut options = SessionOptions::new()
         .hub_address(address)
         .gossiping(GossipConfig {
@@ -161,13 +159,12 @@ pub async fn join_relay(join: JoinRelay) -> Result<Membership, JoinError> {
             handshake_timeout: HANDSHAKE_TIMEOUT,
         })
         .relayed(move |link: Arc<dyn HubLink>| {
-            let channels = Arc::new(RelayChannels::new(
-                signer,
-                RelayClient::hello_sender(Arc::clone(&link)),
+            RelayClient::new(
+                link,
+                security,
                 Arc::new(MonotonicClock::new()),
-                ChannelOptions::default(),
-            ));
-            Arc::new(RelayClient::new(link, channels))
+                ClientOptions::default(),
+            )
         });
     if let Some(direct) = direct {
         options = options.direct_paths(direct);

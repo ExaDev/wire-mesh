@@ -20,8 +20,8 @@ use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageParams};
 use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb};
 use wire_mesh_kernel::wire::value::CborValue;
-use wire_mesh_relay::{dial, tls_identity};
-use wire_mesh_tokio::adapters::TlsTransport;
+use wire_mesh_relay::dial;
+use wire_mesh_tokio::adapters::{TlsIdentity, TlsTransport};
 use wire_mesh_tokio::domain::session::{IncomingManageRequest, ManageRequestHandler};
 use wire_mesh_tokio::domain::{HandlerRegistry, Session};
 
@@ -134,7 +134,7 @@ async fn listen(
     device: &Key,
     answers: impl Fn(Option<DeviceId>) -> Arc<dyn ManageRequestHandler> + Send + Sync + 'static,
 ) -> Box<dyn ListenGuard> {
-    TlsTransport::new(tls_identity(device).expect("tls"))
+    TlsTransport::new(TlsIdentity::of(device).expect("tls"))
         .require_client_cert(true)
         .listen(
             "127.0.0.1:0",

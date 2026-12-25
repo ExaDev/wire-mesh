@@ -515,27 +515,26 @@ async fn the_first_advertised_peer_stays_the_direct_peer_when_a_later_device_is_
 
 #[tokio::test]
 async fn a_self_advert_names_every_device_the_connection_is_paired_with() {
-    use wire_mesh_kernel::domain::relay_channels::{RelayChannels, RelayOptions};
-    use wire_mesh_kernel::domain::relay_client::{HubLink, RelayClient};
+    use crate::adapters::ChannelTls;
+    use crate::domain::relay_client::{HubLink, RelayClient, RelayOptions};
     use wire_mesh_kernel::wire::transport::RelayInboundFrame;
 
     let (a_conn, mut raw) = tcp_pair().await;
     let mut raw_frames = raw.receive().expect("receive");
     let a_id = Arc::new(NodeIdentity::generate_ed25519());
-    let signer = Arc::clone(&a_id);
+    let security = Arc::new(ChannelTls::of(&a_id).expect("tls"));
     let (a, _events) = Session::accept_with(
         a_conn,
         ["core/management".to_owned()],
         HandlerRegistry::new(),
         SessionOptions::new()
             .relayed(move |link: Arc<dyn HubLink>| {
-                let channels = Arc::new(RelayChannels::new(
-                    signer,
-                    RelayClient::hello_sender(Arc::clone(&link)),
+                RelayClient::new(
+                    link,
+                    security,
                     Arc::new(wire_mesh_kernel::adapters::MonotonicClock::new()),
                     RelayOptions::default(),
-                ));
-                Arc::new(RelayClient::new(link, channels))
+                )
             })
             .gossiping(config(&a_id, NOW, false)),
     )
