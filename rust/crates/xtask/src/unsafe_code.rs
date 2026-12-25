@@ -8,15 +8,18 @@ const ATTRIBUTE: &str = "#![forbid(unsafe_code)]";
 /// The crates whose job is a foreign interface: the C ABI, and the Workers runtime whose macros expand to unsafe code.
 const EXEMPT: &[&str] = &["wire-mesh-bindings", "wire-mesh-hub-worker"];
 
-/// The Rust files directly under `dir`, none when there is no such directory.
-fn rust_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+/// The targets under `dir`: a Rust file each, or a directory with a `main.rs`. None when there is no such directory.
+fn targets_in(dir: &Path) -> Result<Vec<PathBuf>, String> {
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
     let mut files = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
         let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
-        if path.extension().is_some_and(|e| e == "rs") {
+        let nested = path.join("main.rs");
+        if nested.is_file() {
+            files.push(nested);
+        } else if path.extension().is_some_and(|e| e == "rs") {
             files.push(path);
         }
     }
@@ -32,7 +35,7 @@ fn target_roots(krate: &Path) -> Result<Vec<PathBuf>, String> {
         .filter(|path| path.is_file())
         .collect();
     for dir in ["src/bin", "tests", "examples", "benches"] {
-        roots.extend(rust_files(&krate.join(dir))?);
+        roots.extend(targets_in(&krate.join(dir))?);
     }
     Ok(roots)
 }
@@ -80,14 +83,17 @@ mod tests {
             "a/src/lib.rs",
             "a/src/main.rs",
             "a/src/bin/tool.rs",
+            "a/src/bin/big/main.rs",
             "a/build.rs",
             "a/tests/it.rs",
+            "a/tests/suite/main.rs",
             "a/examples/e.rs",
             "a/benches/b.rs",
         ] {
             t.write(rel, "// #![forbid(unsafe_code)]\n#![deny(unsafe_code)]\n");
         }
         t.write("a/src/module.rs", "");
+        t.write("a/src/bin/big/part.rs", "");
         t.write("a/tests/common/mod.rs", "");
         t.write("b/src/lib.rs", "//! Docs.\n#![forbid(unsafe_code)]\n");
         t.write("wire-mesh-bindings/src/lib.rs", "");
@@ -98,10 +104,12 @@ mod tests {
                 "a/benches/b.rs",
                 "a/build.rs",
                 "a/examples/e.rs",
+                "a/src/bin/big/main.rs",
                 "a/src/bin/tool.rs",
                 "a/src/lib.rs",
                 "a/src/main.rs",
                 "a/tests/it.rs",
+                "a/tests/suite/main.rs",
             ]
         );
     }
