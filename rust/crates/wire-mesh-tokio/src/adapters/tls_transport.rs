@@ -1313,6 +1313,96 @@ mod tests {
         })
     }
 
+    /// Both ends of an attempt by `client` to connect to `server` without saying who that is.
+    async fn unpinned_handshake(
+        client: &TlsTransport,
+        server: &TlsTransport,
+    ) -> (
+        Result<AuthenticatedStream, CoreError>,
+        Result<AuthenticatedStream, CoreError>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let acceptor = server.authenticated_acceptor().expect("acceptor");
+        tokio::join!(client.connect_unpinned(address), async {
+            let (socket, _) = listener.accept().await.expect("accept");
+            acceptor.accept(socket).await
+        })
+    }
+
+    #[tokio::test]
+    async fn an_unpinned_dial_gives_the_caller_the_certificate_the_peer_proved() {
+        let client = TlsTransport::new(TlsIdentity::generate_p256());
+        for server in [TlsIdentity::generate_p256(), TlsIdentity::generate_p256()] {
+            let server = TlsTransport::new(server);
+            let (connected, accepted) = unpinned_handshake(&client, &server).await;
+            for (end, peer) in [
+                (connected.expect("connect"), &server),
+                (accepted.expect("accept"), &client),
+            ] {
+                assert_eq!(end.peer_certificate(), peer.identity.cert_der);
+                assert_eq!(
+                    end.peer_device_id(),
+                    peer.identity.device_id().expect("device id")
+                );
+                let group = end.stream.get_ref().1.negotiated_key_exchange_group();
+                assert_eq!(
+                    group.expect("a key exchange").name(),
+                    rustls::NamedGroup::X25519MLKEM768
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unpinned_dial_is_refused_by_and_to_a_peer_with_only_classical_key_exchange() {
+        let hybrid = || TlsTransport::new(TlsIdentity::generate_p256());
+        // Two classical peers do reach each other, so a refusal below is for the key exchange.
+        let (connected, accepted) =
+            unpinned_handshake(&TlsTransport::classical(), &TlsTransport::classical()).await;
+        assert!(connected.is_ok() && accepted.is_ok());
+        for (client, server) in [
+            (hybrid(), TlsTransport::classical()),
+            (TlsTransport::classical(), hybrid()),
+        ] {
+            let (connected, accepted) = unpinned_handshake(&client, &server).await;
+            assert!(connected.is_err() && accepted.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unpinned_dial_refuses_a_certificate_whose_key_the_peer_does_not_hold() {
+        let client = TlsTransport::new(TlsIdentity::generate_p256());
+        let (holder, other) = (TlsIdentity::generate_p256(), TlsIdentity::generate_p256());
+        for (presented, refused) in [(&holder, false), (&other, true)] {
+            let provider = peer_provider();
+            let key = PrivatePkcs8KeyDer::from(holder.key_pkcs8_der.clone());
+            let key = provider
+                .key_provider
+                .load_private_key(PrivateKeyDer::Pkcs8(key))
+                .expect("key");
+            let certificate = CertificateDer::from(presented.cert_der.clone());
+            // Unlike the usual constructor, this one lets the two differ.
+            let certified = rustls::sign::CertifiedKey::new(vec![certificate], key);
+            let config = ServerConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(PEER_VERSIONS)
+                .expect("versions")
+                .with_client_cert_verifier(Arc::new(PeerAuthClientVerifier {
+                    require_client_cert: true,
+                    provider,
+                }))
+                .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(certified)));
+            let acceptor = TlsAcceptor::from(Arc::new(config));
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let address = listener.local_addr().expect("address");
+            let (connected, _) = tokio::join!(client.connect_unpinned(address), async {
+                let (socket, _) = listener.accept().await.expect("accept");
+                acceptor.accept(socket).await
+            });
+            assert_eq!(connected.is_err(), refused);
+        }
+    }
+
     #[tokio::test]
     async fn a_peer_with_only_classical_key_exchange_is_refused_at_either_end() {
         let hybrid = || TlsTransport::new(TlsIdentity::generate_p256());
