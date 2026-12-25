@@ -324,13 +324,11 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Fail if any required job did not succeed
-        run: |
-          if [[ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" == "true" ]]; then
-            echo "One or more required jobs did not succeed:"
-            echo '${{ toJSON(needs) }}'
-            exit 1
-          fi
+      # Only a success counts: a job that no runner took has neither failed nor been cancelled.
+      - name: Fail unless every required job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq -e 'map_values(.result) | ., all(.[]; . == "success")' <<< "$NEEDS"
 
   publish-crates:
     name: Publish crates to crates.io
