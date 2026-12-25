@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Both ends of a connection announce themselves before anything else, and a host presents a token only to a peer that said it can verify it.
 
 use std::net::SocketAddr;

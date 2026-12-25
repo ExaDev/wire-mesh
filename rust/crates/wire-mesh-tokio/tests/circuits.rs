@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! A relay joins two connected peers by a circuit when one of them presents a token for it, and passes data only between those two.
 
 use std::net::SocketAddr;
