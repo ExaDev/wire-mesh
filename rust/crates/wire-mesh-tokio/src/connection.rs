@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 use wire_mesh_core::adapters::{AuthenticatedStream, PeerAead};
 use wire_mesh_kernel::frame::{CipherSuite, FramePayload, Greeting};
 
+use crate::lane::Lane;
 use crate::write_kernel_frame;
 
 /// How many frames wait for a connection to take them. Each may be as long as a frame can be, so this is the least that lets one be written while the next is made ready.
@@ -110,7 +111,12 @@ impl AsyncWrite for Shared {
 
 /// Where any task puts a frame for one connection. Whole frames are written in the order they were put here, and a caller that stops waiting leaves none half written.
 #[derive(Debug, Clone)]
-pub(crate) struct Outbox(mpsc::Sender<FramePayload>);
+pub(crate) enum Outbox {
+    /// For the task that writes a connection served here.
+    Queue(mpsc::Sender<FramePayload>),
+    /// Straight to a connection that callers here write to as well.
+    Lane(Arc<Lane>),
+}
 
 impl Outbox {
     /// Starts writing to `connection`. The task ends once every outbox for the connection is gone and what they held is written, or with the error of the first frame that could not be.
@@ -122,14 +128,17 @@ impl Outbox {
             }
             Ok(())
         });
-        (Self(outbox), writer)
+        (Self::Queue(outbox), writer)
     }
 
-    /// Waits for room and leaves `frame` to be written. Fails once the connection has.
+    /// Waits for room and leaves `frame` to be written, or writes it. Fails once the connection has.
     pub(crate) async fn send(&self, frame: FramePayload) -> FabricResult<()> {
-        self.0
-            .send(frame)
-            .await
-            .map_err(|_| FabricError::Transport("the connection has ended".into()))
+        match self {
+            Self::Queue(queue) => queue
+                .send(frame)
+                .await
+                .map_err(|_| FabricError::Transport("the connection has ended".into())),
+            Self::Lane(lane) => lane.write(&frame).await,
+        }
     }
 }
