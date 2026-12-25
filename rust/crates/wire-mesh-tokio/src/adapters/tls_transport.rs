@@ -212,7 +212,7 @@ impl PeerAead {
 fn provider_with(aeads: &[PeerAead]) -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
         cipher_suites: aeads.iter().map(|aead| aead.suite()).collect(),
-        kx_groups: vec![PEER_KEY_EXCHANGE],
+        kx_groups: vec![PEER_KEY_EXCHANGE, aws_lc_rs::kx_group::X25519],
         ..aws_lc_rs::default_provider()
     })
 }
