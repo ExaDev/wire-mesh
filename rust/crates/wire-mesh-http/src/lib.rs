@@ -16,7 +16,7 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 use wire_mesh_kernel::domain::cose::sign_cose_sign1;
 use wire_mesh_kernel::domain::{
-    verify_capability_token, RevocationView, TokenRejection, TokenVerdict,
+    verify_capability_token, RevocationCheck, TokenRejection, TokenVerdict,
 };
 use wire_mesh_kernel::ports::{Clock, CoreError, Identity};
 use wire_mesh_kernel::wire::identity::DeviceId;
@@ -167,17 +167,23 @@ impl SignedHead {
 pub struct RequestVerifier {
     identity: Arc<dyn Identity>,
     clock: Arc<dyn Clock>,
+    revocations: Arc<dyn RevocationCheck>,
     /// The requests made, by caller and token-id, with when each signature ends.
     seen: Mutex<HashMap<(DeviceId, Vec<u8>), u64>>,
 }
 
 impl RequestVerifier {
-    /// A verifier for requests made to `identity`'s device.
+    /// A verifier for requests made to `identity`'s device, which refuses a request whose token `revocations` says no longer counts, a caller's retired key among them.
     #[must_use]
-    pub fn new(identity: Arc<dyn Identity>, clock: Arc<dyn Clock>) -> Self {
+    pub fn new(
+        identity: Arc<dyn Identity>,
+        clock: Arc<dyn Clock>,
+        revocations: Arc<dyn RevocationCheck>,
+    ) -> Self {
         Self {
             identity,
             clock,
+            revocations,
             seen: Mutex::default(),
         }
     }
@@ -206,7 +212,7 @@ impl RequestVerifier {
         let claims = match verify_capability_token(
             &*self.identity,
             &*self.clock,
-            &RevocationView::new(),
+            &*self.revocations,
             &token,
             Some(own),
         )
@@ -278,6 +284,8 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     use wire_mesh_kernel::adapters::NodeIdentity;
+    use wire_mesh_kernel::domain::mint::mint_key_retirement;
+    use wire_mesh_kernel::domain::RevocationView;
 
     const NOW: u64 = 1_900_000_000_000;
     const PATH: &str = "/v1/things?of=me";
@@ -302,7 +310,7 @@ mod tests {
         Service {
             id: *identity.device_id(),
             clock: Arc::clone(&clock),
-            verifier: RequestVerifier::new(identity, clock),
+            verifier: RequestVerifier::new(identity, clock, Arc::new(RevocationView::new())),
         }
     }
 
@@ -393,6 +401,26 @@ mod tests {
             service.ask(&tolerated, "POST", PATH, b"hello").await,
             Err(RequestRefusal::Replayed)
         );
+    }
+
+    #[tokio::test]
+    async fn a_caller_whose_key_is_retired_is_refused() {
+        let identity = Arc::new(NodeIdentity::generate_ed25519());
+        let caller = NodeIdentity::generate_ed25519();
+        let to = *identity.device_id();
+        let mut revocations = RevocationView::new();
+        let retirement = mint_key_retirement(&caller, NOW).await.expect("retire");
+        revocations
+            .verify_and_insert(&retirement, &caller)
+            .await
+            .expect("admitted");
+        let clock = Arc::new(At(AtomicU64::new(NOW)));
+        let verifier = RequestVerifier::new(identity, clock, Arc::new(revocations));
+        let header = signed(&caller, NOW, to).await;
+        assert!(matches!(
+            verifier.verify(&header, "POST", PATH, |_| true).await,
+            Err(RequestRefusal::Token(TokenRejection::Revoked { .. }))
+        ));
     }
 
     #[tokio::test]
