@@ -40,6 +40,12 @@ const HUB_HEALTH_PATH: &str = "/health/hub";
 /// The header in which Cloudflare gives a client's address, in place of any the client sent (<https://developers.cloudflare.com/fundamentals/reference/http-headers/>).
 const CLIENT_ADDRESS_HEADER: &str = "CF-Connecting-IP";
 
+/// The binding that counts how often each address asks for the hub's object (<https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/>). `wrangler.toml` says how often it may.
+const CONNECT_LIMITER_BINDING: &str = "CONNECT_LIMITER";
+
+/// How much of an IPv6 address is counted together: the /48 a site is given (RFC 6177), all of which one party can use at no cost.
+const IPV6_SITE_SEGMENTS: usize = 3;
+
 #[derive(Serialize)]
 struct Health {
     ok: bool,
@@ -52,11 +58,37 @@ struct Health {
     sees_source: Option<bool>,
 }
 
-fn source_of(request: &Request) -> Result<Option<SourceTag>> {
+fn address_of(request: &Request) -> Result<Option<IpAddr>> {
     let address = request.headers().get(CLIENT_ADDRESS_HEADER)?;
-    Ok(address
-        .and_then(|address| address.parse::<IpAddr>().ok())
-        .map(SourceTag::of))
+    Ok(address.and_then(|address| address.parse().ok()))
+}
+
+fn source_of(request: &Request) -> Result<Option<SourceTag>> {
+    Ok(address_of(request)?.map(SourceTag::of))
+}
+
+/// What `address` is counted under. It is the place itself and not its [`SourceTag`], since so short a hash would let one place be made to share another's count.
+fn limiter_key(address: IpAddr) -> String {
+    match address.to_canonical() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => v6.segments()[..IPV6_SITE_SEGMENTS]
+            .iter()
+            .map(|segment| format!("{segment:x}"))
+            .collect::<Vec<_>>()
+            .join(":"),
+    }
+}
+
+/// Whether the address `request` comes from has asked for the hub's object as often as it may. Each time costs the object a request and storage reads, which are limited for the whole account, so it is asked before the object is.
+async fn is_over_limit(request: &Request, env: &Env) -> Result<bool> {
+    let Some(address) = address_of(request)? else {
+        return Ok(false);
+    };
+    let outcome = env
+        .rate_limiter(CONNECT_LIMITER_BINDING)?
+        .limit(limiter_key(address))
+        .await?;
+    Ok(!outcome.success)
 }
 
 fn health(env: &Env, sees_source: Option<bool>) -> Result<Response> {
@@ -78,6 +110,9 @@ fn is_upgrade(request: &Request) -> Result<bool> {
 #[event(fetch)]
 async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response> {
     if is_upgrade(&request)? || request.path() == HUB_HEALTH_PATH {
+        if is_over_limit(&request, &env).await? {
+            return Response::error("too many connections from this address", 429);
+        }
         return env
             .durable_object(HUB_BINDING)?
             .get_by_name(HUB_NAME)?
