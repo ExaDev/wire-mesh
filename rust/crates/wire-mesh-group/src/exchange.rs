@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use wire_mesh_invite::{verify_device_certificate, Via};
 use wire_mesh_kernel::domain::RevocationCheck;
+use wire_mesh_kernel::wire::fields::{bytes, Fields};
 use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::management::{
     ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams,
@@ -21,7 +22,7 @@ use crate::freshness::{Freshness, FreshnessError, SignerRefusal};
 use crate::grant::Credential;
 use crate::group::{Accepted, Group};
 use crate::record::{
-    bytes, hashes, Fields, GroupId, Record, RecordError, RecordHash, MAX_RECORD_BYTES,
+    hashes, record_hashes, GroupId, Record, RecordError, RecordHash, MAX_RECORD_BYTES,
 };
 use crate::signer::{Signer, SignerError};
 use crate::signer_record::{SignerClaims, SignerRecord};
@@ -111,7 +112,7 @@ fn fields(params: &Params) -> Result<Fields, RecordError> {
         map.insert(CborValue::Text(key.clone()), value.clone())
             .map_err(|error| RecordError::Malformed(error.to_string()))?;
     }
-    Fields::of(CborValue::Map(map))
+    Ok(Fields::of(CborValue::Map(map))?)
 }
 
 /// The SHA-256 of an encoded signer record. Unlike [`SignerRecord::hash`] it tells copies with different signatures apart.
@@ -189,9 +190,8 @@ impl Message {
         }
         Ok(Message {
             held: Held {
-                records: fields.record_hashes("held")?,
-                signer_records: fields
-                    .record_hashes("held-signed")?
+                records: record_hashes(fields, "held")?,
+                signer_records: record_hashes(fields, "held-signed")?
                     .into_iter()
                     .map(|hash| hash.0)
                     .collect(),
@@ -629,7 +629,7 @@ impl Exchange {
             certificate,
         };
         let ok = self.ask(via, &ask).await.ok()?;
-        let encoded = fields(&ok.extra).and_then(|mut fields| fields.bytes("statement"));
+        let encoded = fields(&ok.extra).and_then(|mut fields| Ok(fields.bytes("statement")?));
         let signed = SignerRecord::decode(&encoded.ok()?).ok()?;
         let (_, service) = self.freshness.view().await;
         // One that does not verify would take the place of the signer's own.

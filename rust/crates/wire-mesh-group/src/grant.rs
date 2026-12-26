@@ -4,12 +4,13 @@ use sha2::{Digest, Sha256};
 use wire_mesh_kernel::domain::cose::sign_cose_sign1;
 use wire_mesh_kernel::domain::{widening, Limits, Widening};
 use wire_mesh_kernel::ports::{Clock, CoreError, Identity};
+use wire_mesh_kernel::wire::fields::{bytes, map, Fields};
 use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1, TokenClaims};
 use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
 use wire_mesh_kernel::wire::{decode_exact, to_vec};
 
-use crate::record::{bytes, malformed, map, Fields, GrantHash, GroupId, RecordError};
+use crate::record::{malformed, GrantHash, GroupId, RecordError};
 
 /// The longest encoding of a [`Credential`] that is read, with everything it was passed on from. It leaves room beside it in a message that carries records.
 pub const MAX_CREDENTIAL_BYTES: usize = 32 * 1024;

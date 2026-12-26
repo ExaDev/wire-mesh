@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use tokio::sync::Mutex;
 use wire_mesh_kernel::ports::Clock;
+use wire_mesh_kernel::wire::fields::{bytes, map, Fields};
 use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::to_vec;
 use wire_mesh_kernel::wire::value::CborValue;
 
 use crate::group::{Accepted, Group, Heads, Unreached};
-use crate::record::{bytes, hashes, map, AdminClaims, Fields, GroupId, RecordError, RecordHash};
+use crate::record::{hashes, record_hashes, AdminClaims, GroupId, RecordError, RecordHash};
 use crate::signer_record::{SignerClaims, SignerRecord, StatementClaims, StopClaims};
 use crate::store::{GroupStore, StoreError};
 
@@ -465,8 +466,8 @@ fn heads_value(heads: &Heads) -> CborValue {
 
 fn read_heads(mut fields: Fields) -> Result<Heads, RecordError> {
     let heads = Heads {
-        chain: fields.record_hashes("chain")?,
-        entries: fields.record_hashes("entries")?,
+        chain: record_hashes(&mut fields, "chain")?,
+        entries: record_hashes(&mut fields, "entries")?,
     };
     fields.finish()?;
     Ok(heads)
