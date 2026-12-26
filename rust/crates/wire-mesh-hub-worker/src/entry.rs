@@ -22,6 +22,7 @@ use worker::{
 use crate::durable_storage::DurableStorage;
 use crate::hibernating_hub::{HibernatingHub, HubSocket, Kept, Message, SocketId, Surroundings};
 use crate::js_value::{from_js, to_js};
+use crate::limiter_key::limiter_key;
 use crate::mailbox_limits::{MAILBOX_LIMITS, PROVEN_LIMITS};
 use crate::state_store::SqlStateStore;
 
@@ -42,9 +43,6 @@ const CLIENT_ADDRESS_HEADER: &str = "CF-Connecting-IP";
 
 /// The binding that counts how often each address asks for the hub's object (<https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/>). `wrangler.toml` says how often it may.
 const CONNECT_LIMITER_BINDING: &str = "CONNECT_LIMITER";
-
-/// How much of an IPv6 address is counted together: the /48 a site is given (RFC 6177), all of which one party can use at no cost.
-const IPV6_SITE_SEGMENTS: usize = 3;
 
 #[derive(Serialize)]
 struct Health {
@@ -67,28 +65,20 @@ fn source_of(request: &Request) -> Result<Option<SourceTag>> {
     Ok(address_of(request)?.map(SourceTag::of))
 }
 
-/// What `address` is counted under. It is the place itself and not its [`SourceTag`], since so short a hash would let one place be made to share another's count.
-fn limiter_key(address: IpAddr) -> String {
-    match address.to_canonical() {
-        IpAddr::V4(v4) => v4.to_string(),
-        IpAddr::V6(v6) => v6.segments()[..IPV6_SITE_SEGMENTS]
-            .iter()
-            .map(|segment| format!("{segment:x}"))
-            .collect::<Vec<_>>()
-            .join(":"),
-    }
-}
-
 /// Whether the address `request` comes from has asked for the hub's object as often as it may. Each time costs the object a request and storage reads, which are limited for the whole account, so it is asked before the object is.
 async fn is_over_limit(request: &Request, env: &Env) -> Result<bool> {
     let Some(address) = address_of(request)? else {
         return Ok(false);
     };
-    let outcome = env
-        .rate_limiter(CONNECT_LIMITER_BINDING)?
-        .limit(limiter_key(address))
-        .await?;
-    Ok(!outcome.success)
+    let limiter = env.rate_limiter(CONNECT_LIMITER_BINDING)?;
+    // The limit bounds what one address can cost, not who may connect, so a count that fails turns nobody away.
+    match limiter.limit(limiter_key(address)).await {
+        Ok(outcome) => Ok(!outcome.success),
+        Err(error) => {
+            console_warn!("connections are not being counted: {error}");
+            Ok(false)
+        }
+    }
 }
 
 fn health(env: &Env, sees_source: Option<bool>) -> Result<Response> {
