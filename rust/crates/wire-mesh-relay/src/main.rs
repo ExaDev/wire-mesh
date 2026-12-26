@@ -2,6 +2,8 @@
 //!
 //! ```text
 //! wire-mesh-relay --home <dir> device                         prints this peer's device-id
+//! wire-mesh-relay --home <dir> backup-key <file>              writes the key's recovery copy, for a second holder
+//! wire-mesh-relay --home <dir> restore-key <file>             gives a new home the key in a recovery copy
 //! wire-mesh-relay --home <dir> enable --listen <host:port>    switches the relay on, in the settings
 //! wire-mesh-relay --home <dir> disable                        switches it off
 //! wire-mesh-relay --home <dir> run                            runs it, if it is switched on
@@ -72,6 +74,16 @@ struct Cli {
 enum Command {
     /// Print this peer's device-id.
     Device,
+    /// Write the recovery copy of this peer's key to a new file, for a second holder. The file holds the key itself: put it away and delete it.
+    BackupKey {
+        /// The file to make, which must not exist.
+        file: PathBuf,
+    },
+    /// Give a peer that has no key the one in a recovery copy.
+    RestoreKey {
+        /// The file holding the recovery copy.
+        file: PathBuf,
+    },
     /// Switch the relay on in the settings. It takes effect when the relay is next run.
     Enable {
         /// The host:port to listen on, which members must be able to reach.
@@ -289,6 +301,10 @@ async fn execute(cli: Cli) -> Outcome<()> {
     let home = Home::open(cli.home)?;
     match cli.command {
         Command::Device => println!("{}", device_id_to_hex(home.identity()?.device_id())),
+        Command::BackupKey { file } => home.backup_key(&file)?,
+        Command::RestoreKey { file } => {
+            println!("{}", device_id_to_hex(home.restore_key(&file)?.device_id()))
+        }
         Command::Enable { listen } => {
             let mut settings = home.settings()?;
             settings.relay = RelaySettings {

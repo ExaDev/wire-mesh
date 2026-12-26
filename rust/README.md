@@ -129,6 +129,7 @@ wire-mesh-relay --home relay enable --listen 0.0.0.0:7443         # writes relay
 wire-mesh-relay --home relay run
 wire-mesh-relay --home relay grant <device-id> --for 90d > grant  # give this file to the device
 wire-mesh-relay --home relay revoke grant                         # ends the device and every ticket it gave
+wire-mesh-relay --home relay backup-key copy                      # the key itself, for a second holder; then delete the file
 ```
 
 A member needs the relay's address and its grant, which also says which relay to expect:
@@ -140,7 +141,9 @@ wire-mesh-relay --home me ticket <device-id> --grant grant --for 12h > ticket
 wire-mesh-relay --home guest reach <device-id> 192.0.2.1:7443 --token ticket
 ```
 
-The relay's address must be reachable from every member's network, so a relay behind a router needs its port forwarded. It answers STUN on the UDP port of the same number, to anyone and only with the asker's own address, so that members can find [direct paths](#direct-paths) to each other; forward that too for them to work. Told to listen on port 0, it takes a number for each protocol that need not be the same, and `Relay::stun_address` says which the UDP one is. `wire-mesh-relay run` prints both once members can join, as `READY <device-id> on <host:port> stun <host:port>`. A running relay notices a revocation within seconds. Only a grant can be revoked, by the relay's owner: a ticket ends with its grant or when it expires, so give it a short life. A peer that embeds the relay calls `Relay::start` with its own `RelaySettings`, and joins one with `join_relay`, whose `direct` field asks for direct paths.
+The relay's address must be reachable from every member's network, so a relay behind a router needs its port forwarded. It answers STUN on the UDP port of the same number, to anyone and only with the asker's own address, so that members can find [direct paths](#direct-paths) to each other; forward that too for them to work. Told to listen on port 0, it takes a number for each protocol that need not be the same, and `Relay::stun_address` says which the UDP one is. `wire-mesh-relay run` prints both once members can join, as `READY <device-id> on <host:port> stun <host:port>`. A running relay notices a revocation within seconds. Only a grant can be revoked, by the relay's owner: a ticket ends with its grant or when it expires, so give it a short life. The relay's key is what every grant comes from. `backup-key` writes its recovery copy to a file only its owner can read and prints nothing, and `restore-key` gives a new home that key. Keeping, retiring and replacing an issuing key is in [`key-rotation.md`](../conformance/spec/key-rotation.md).
+
+A peer that embeds the relay calls `Relay::start` with its own `RelaySettings`, and joins one with `join_relay`, whose `direct` field asks for direct paths.
 
 `just -f rust/crates/wire-mesh-relay/justfile networks` checks this between separate networks: it puts a relay and two peers in network namespaces where the peers can reach the relay and not each other. It needs Linux and root.
 

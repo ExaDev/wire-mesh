@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use wire_mesh_kernel::adapters::NodeIdentity;
-use wire_mesh_kernel::ports::KeyValueStorage;
+use wire_mesh_kernel::ports::{Identity, KeyValueStorage};
+use wire_mesh_kernel::wire::identity::IdentityKey;
 use wire_mesh_relay::RelaySettings;
 use wire_mesh_tokio::adapters::FsStorage;
 use zeroize::Zeroizing;
@@ -41,6 +42,29 @@ impl Home {
             Err(error) => return Err(format!("{}: {error}", path.display()).into()),
         };
         Ok(Arc::new(NodeIdentity::from_ed25519_secret(&secret)?))
+    }
+
+    /// Writes the recovery copy of this peer's key to a new file that only its owner can read. The copy is the key itself, so it goes to a second holder and the file is deleted.
+    pub fn backup_key(&self, to: &Path) -> Outcome<()> {
+        let copy = self.identity()?.recovery_copy();
+        write_secret(to, copy.expose_secret().as_bytes())
+            .map_err(|error| format!("{}: {error}", to.display()).into())
+    }
+
+    /// Gives this peer the key in the recovery copy at `from`. It never replaces a key that is there.
+    pub fn restore_key(&self, from: &Path) -> Outcome<NodeIdentity> {
+        let text = Zeroizing::new(
+            std::fs::read_to_string(from)
+                .map_err(|error| format!("{}: {error}", from.display()))?,
+        );
+        let identity = NodeIdentity::from_recovery_copy(&text)?;
+        if identity.identity_key().alg != IdentityKey::ALG_ED25519 {
+            return Err("this peer's key is an Ed25519 key".into());
+        }
+        let path = self.0.join("identity.key");
+        write_secret(&path, &identity.export_secret()[..])
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(identity)
     }
 
     pub fn storage(&self) -> Arc<dyn KeyValueStorage> {
