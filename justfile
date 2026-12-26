@@ -98,6 +98,10 @@ hub-test:
     serve yes
     just hub-check ws://localhost:8787/ --store --proof-required --idle 0
     just hub-check-released ws://localhost:8787/ 0 refused
+    # Last, since it uses up what this address may connect: the Worker refuses it in the end, and still answers for itself.
+    answers=$(for _ in $(seq 60); do curl -s -o /dev/null -w '%{http_code} ' http://localhost:8787/health/hub; done)
+    [[ "$answers" == *"429 "* ]]
+    curl -fsS http://localhost:8787/health | grep '"ok":true'
 
 # Put the built hub into service in stages, restoring the previous version if anything fails.
 hub-rollout message:
