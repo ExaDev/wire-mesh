@@ -59,11 +59,12 @@ mod introspection;
 mod mint;
 mod mint_notice;
 mod obj;
+mod retirement;
 mod room_params;
 mod specification;
 
 /// The vector files this binary checks, each with the top-level keys it reads.
-const CONSUMED: [&str; 17] = [
+const CONSUMED: [&str; 18] = [
     "frames.v1.json",
     "handshake.v1.json",
     "tokens.v1.json",
@@ -81,6 +82,7 @@ const CONSUMED: [&str; 17] = [
     GROUPS_FILE,
     FRESHNESS_FILE,
     GRANTS_FILE,
+    RETIREMENT_FILE,
 ];
 
 /// The vector file whose `bulk` section [`bulk`] checks.
@@ -119,11 +121,14 @@ const FRESHNESS_FILE: &str = "freshness.v1.json";
 /// The vector file whose `grants` section [`grants`] checks.
 const GRANTS_FILE: &str = "grants.v1.json";
 
+/// The vector file whose `retirement` section [`retirement`] checks.
+const RETIREMENT_FILE: &str = "retirement.v1.json";
+
 /// The top-level keys every consumed file may carry: the ones `validate_vector_file` reads.
 const CONSUMED_KEYS: [&str; 3] = ["protocol_version", "description", "vectors"];
 
 /// The top-level section a file carries besides the shared keys, with the file that carries it.
-const SECTIONS: [(&str, &str); 12] = [
+const SECTIONS: [(&str, &str); 13] = [
     (BULK_FILE, "bulk"),
     (MINT_FILE, "mint"),
     (ELECTION_FILE, "coordinator_election"),
@@ -136,6 +141,7 @@ const SECTIONS: [(&str, &str); 12] = [
     (GROUPS_FILE, "groups"),
     (FRESHNESS_FILE, "freshness"),
     (GRANTS_FILE, "grants"),
+    (RETIREMENT_FILE, "retirement"),
 ];
 
 /// Vector files this binary does not check yet, each with the issue that tracks checking it. The run reports them as not consumed and fails if a file is missing from here and from [`CONSUMED`].
@@ -294,6 +300,7 @@ async fn main() {
                 }
                 (GRANTS_FILE, _) => grants::check_section(section, &wires, &specification).await,
                 (INTROSPECTION_FILE, _) => introspection::check_section(section, &wires).await,
+                (RETIREMENT_FILE, _) => retirement::check_section(section, &wires).await,
                 _ => unreachable!("{file} is in SECTIONS with no check of its {section_key}"),
             };
             for (name, outcome) in outcomes {
@@ -448,7 +455,7 @@ fn check_against_specification(
     }
     match file {
         "adverts.v1.json" => specification.check("peer-advert", &wire),
-        "tokens.v1.json" | MINT_FILE => specification.check("cose-sign1", &wire),
+        "tokens.v1.json" | MINT_FILE | RETIREMENT_FILE => specification.check("cose-sign1", &wire),
         GROUPS_FILE => specification.check("group-record", &wire),
         FRESHNESS_FILE => specification.check(freshness::Offered::decode(&wire)?.rule(), &wire),
         GRANTS_FILE => specification.check(grants::Vectored::decode(&wire)?.rule(), &wire),
@@ -493,7 +500,7 @@ async fn check_vector(file: &str, vector: Vector, verifier: &NodeIdentity) -> Re
             let record = Record::decode(&expected).map_err(|e| format!("decode failed: {e}"))?;
             report_first_divergence(&expected, &record.encode())?;
         }
-        MINT_FILE => {
+        MINT_FILE | RETIREMENT_FILE => {
             // Tokens and revocation entries alike are COSE_Sign1 structures: what a mint produced decodes and re-encodes to the same bytes.
             let cose = CoseSign1::decode_bytes(&expected)
                 .map_err(|e| format!("COSE decode failed: {e}"))?;

@@ -63,6 +63,8 @@ revocation-entry = cose-sign1   ; payload = bstr .cbor revocation-claims
 revocation-announce-frame = { type: "revocation-announce", entries: [* revocation-entry] }
 ```
 
+A revocation-entry whose `token-id` is the bytes of its own `issuer` retires that key: see [`key-rotation.md`](key-rotation.md), a verifier obligation.
+
 Path tracing (wire-mesh#181): "is my path to a peer direct or relayed, and via which hub, and what's the real round-trip time" -- the narrower, honest analogue of IP traceroute this protocol's own transport model actually supports (transport.md's own relay-\* frames: a connection is either direct or exactly one relay hop, never more). Answered over the existing manage-request/manage-response round trip, which already gives real end-to-end RTT for free -- no dedicated frame kind needed for this half, unlike the ping/pong addition transport.md makes for isolating the sender-to-hub leg specifically.
 
 Deliberately ungated, but for a different reason than room.join/ room.invite's own "no prior relationship, so no token to gate on" -- path:trace names no real capability at all: there is nothing here to authorise, only registered as a namespaced wire identifier so manage-command.verb's own capability-verb grammar has something syntactically valid to carry (registry/core-capabilities.md). The same reasoning wire-mesh#179's version.get already establishes: the answer discloses nothing a peer doesn't already know about its own connection.

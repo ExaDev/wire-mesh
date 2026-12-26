@@ -10,6 +10,10 @@ The protocol specification ([`spec/`](spec/README.md)) and the golden test vecto
 
 Every `conformance/*.v1.json` is accounted for by listing the directory, never by a hand-written list a new file could be missing from: `rust/crates/wire-mesh-conformance` fails on a file that it does not check and does not list, with the issue that tracks it, as not yet consumed.
 
+## retirement.v1.json
+
+`retirement.v1.json` pins key retirement (`conformance/spec/key-rotation.md`). Its top-level `vectors` are tokens and revocation entries signed with made-up Ed25519 keys. Its `retirement` section gives the entry each key's own retirement must be minted as, and the verdict a verifier reaches on a token when it holds the named entries: a retired key's tokens and chains are refused, and an entry signed by anyone else retires nothing. `rust/crates/wire-mesh-conformance` runs them.
+
 ## coordinator-election.v1.json
 
 `coordinator-election.v1.json` pins the rules of the gossiped, term-based election (`coordinator-frame` in `conformance/spec/transport.md`). Its top-level `vectors` are every claim a scenario gossips, round-tripped like any other file. Its `coordinator_election` section carries its own `layout_version` and holds:
