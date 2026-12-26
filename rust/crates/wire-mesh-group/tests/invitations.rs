@@ -80,6 +80,7 @@ async fn redeemed(inviter: &Key, group: Option<String>, invitee: &Key) -> CoseSi
         revocations: revocations(&device).await,
         removals: Arc::new(NoGroups),
         certificate_lifetime: DEFAULT_CERTIFICATE_LIFETIME,
+        revocations: &wire_mesh_kernel::domain::RevocationView::new(),
         grant_lifetime: HOUR,
         addresses: vec![listening.address()],
         relays: Vec::new(),
@@ -97,6 +98,7 @@ async fn redeemed(inviter: &Key, group: Option<String>, invitee: &Key) -> CoseSi
         member: Some(&**invitee),
         clock: &SystemClock,
         certificate_lifetime: DEFAULT_CERTIFICATE_LIFETIME,
+        revocations: &wire_mesh_kernel::domain::RevocationView::new(),
     })
     .await
     .expect("join")

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use wire_mesh_kernel::adapters::NodeIdentity;
 use wire_mesh_kernel::domain::mint::MintError;
-use wire_mesh_kernel::domain::{RevocationCheck, RevocationView};
+use wire_mesh_kernel::domain::RevocationCheck;
 use wire_mesh_kernel::ports::{Clock, CoreError, Identity};
 use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::management::ManageOutcome;
@@ -75,6 +75,8 @@ pub struct Join<'a> {
     pub clock: &'a dyn Clock,
     /// How long the certificate this device shows the inviter lasts.
     pub certificate_lifetime: Duration,
+    /// What this device knows to be revoked, a retired key of the inviter among it.
+    pub revocations: &'a dyn RevocationCheck,
 }
 
 /// What an invitation gave.
@@ -283,12 +285,7 @@ pub async fn join(join: Join<'_>) -> Result<Joined, JoinError> {
         let why = match ask_over(route, &join, &question).await {
             Ok(Asked::Given(credentials)) => {
                 expected
-                    .check(
-                        &*join.device,
-                        join.clock,
-                        &RevocationView::new(),
-                        &credentials,
-                    )
+                    .check(&*join.device, join.clock, join.revocations, &credentials)
                     .await
                     .map_err(JoinError::BadAnswer)?;
                 return Ok(Joined {

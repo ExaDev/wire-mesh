@@ -16,7 +16,7 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 use wire_mesh_kernel::domain::cose::sign_cose_sign1;
 use wire_mesh_kernel::domain::{
-    verify_capability_token, RevocationView, TokenRejection, TokenVerdict,
+    verify_capability_token, RevocationCheck, RevocationView, TokenRejection, TokenVerdict,
 };
 use wire_mesh_kernel::ports::{Clock, CoreError, Identity};
 use wire_mesh_kernel::wire::identity::DeviceId;
@@ -167,6 +167,7 @@ impl SignedHead {
 pub struct RequestVerifier {
     identity: Arc<dyn Identity>,
     clock: Arc<dyn Clock>,
+    revocations: Arc<dyn RevocationCheck>,
     /// The requests made, by caller and token-id, with when each signature ends.
     seen: Mutex<HashMap<(DeviceId, Vec<u8>), u64>>,
 }
@@ -178,8 +179,16 @@ impl RequestVerifier {
         Self {
             identity,
             clock,
+            revocations: Arc::new(RevocationView::new()),
             seen: Mutex::default(),
         }
+    }
+
+    /// Refuses a request whose token `revocations` says no longer counts, a caller's retired key among them. A verifier given none refuses no caller that way, so a service that is handed revocations passes them here.
+    #[must_use]
+    pub fn with_revocations(mut self, revocations: Arc<dyn RevocationCheck>) -> Self {
+        self.revocations = revocations;
+        self
     }
 
     /// Checks `header`, the value of [`REQUEST_HEADER`], for a request of `method` to `target`, the path and query as they arrived. `known` says whether the service knows a device. The body is not needed yet, so it need not be read for a caller that is refused.
@@ -206,7 +215,7 @@ impl RequestVerifier {
         let claims = match verify_capability_token(
             &*self.identity,
             &*self.clock,
-            &RevocationView::new(),
+            &*self.revocations,
             &token,
             Some(own),
         )

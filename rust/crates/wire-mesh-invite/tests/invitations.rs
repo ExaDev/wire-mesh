@@ -100,6 +100,7 @@ impl Clean {
             member: Some(&*self.member),
             clock: &SystemClock,
             certificate_lifetime: DAY,
+            revocations: &wire_mesh_kernel::domain::RevocationView::new(),
         })
         .await
     }
@@ -185,6 +186,7 @@ impl Inviter {
             revocations: Arc::clone(&revocations),
             removals: Arc::clone(&removed) as Arc<dyn Removals>,
             certificate_lifetime: DAY,
+            revocations: &wire_mesh_kernel::domain::RevocationView::new(),
             grant_lifetime: MONTH,
             addresses,
             relays,
@@ -588,6 +590,7 @@ async fn a_device_of_the_inviters_own_is_certified_for_a_day_renews_and_can_be_r
         member: None,
         clock: &SystemClock,
         certificate_lifetime: DAY,
+        revocations: &wire_mesh_kernel::domain::RevocationView::new(),
     })
     .await
     .expect("joined");
@@ -697,6 +700,7 @@ async fn a_restarted_inviter_remembers_what_was_redeemed_and_keeps_no_secret() {
         revocations: Arc::clone(&inviter.revocations),
         removals: Arc::new(NoGroups),
         certificate_lifetime: DAY,
+        revocations: &wire_mesh_kernel::domain::RevocationView::new(),
         grant_lifetime: MONTH,
         addresses: Vec::new(),
         relays: Vec::new(),
