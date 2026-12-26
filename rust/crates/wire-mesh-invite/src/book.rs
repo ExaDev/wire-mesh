@@ -8,7 +8,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use wire_mesh_kernel::domain::mint::{mint_revocation_entry, MintError, MintRefusal};
 use wire_mesh_kernel::domain::{
-    bytes_from_hex, device_id_from_hex, device_id_to_hex, RevocationError, RevocationStore,
+    bytes_from_hex, device_id_from_hex, device_id_to_hex, CredentialRefusal, RevocationError,
+    RevocationStore,
 };
 use wire_mesh_kernel::ports::{Clock, CoreError, Identity, KeyValueStorage};
 use wire_mesh_kernel::wire::identity::DeviceId;
@@ -21,7 +22,6 @@ use crate::certificate::{
     after, device_certificate_id, issue_device_certificate, verify_device_certificate,
 };
 use crate::command::{Ask, Credentials};
-use crate::credential::CredentialRefusal;
 use crate::grant::mint_peer_grant;
 use crate::invitation::{is_group_name, Invitation, InvitationId, Purpose, Route, Secret};
 

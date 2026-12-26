@@ -9,9 +9,7 @@
 #![deny(missing_docs)]
 
 pub mod book;
-pub mod certificate;
 mod command;
-mod credential;
 pub mod grant;
 mod invitation;
 pub mod join;
@@ -20,12 +18,12 @@ pub use book::{
     BookError, BookEvent, BookLog, BookOptions, HeldRelay, InvitationBook, InvitationHandler,
     InvitationState, InvitationSummary, NoGroups, Outcome, Refusal, Removals,
 };
-pub use certificate::{
-    device_certificate_id, issue_device_certificate, verify_device_certificate, CertifiedDevice,
-    DEFAULT_CERTIFICATE_LIFETIME, MEMBER_DEVICE_CAPABILITY,
-};
 pub use command::{Credentials, INVITATION_VERB};
-pub use credential::CredentialRefusal;
 pub use grant::{mint_peer_grant, verify_peer_grant, GrantedPeer, PEER_CONNECT_CAPABILITY};
 pub use invitation::{Invitation, InvitationError, InvitationId, Purpose, Route, Secret};
 pub use join::{join, renew, Join, JoinError, Joined, Via};
+pub use wire_mesh_kernel::domain::device_certificate as certificate;
+pub use wire_mesh_kernel::domain::{
+    device_certificate_id, issue_device_certificate, verify_device_certificate, CertifiedDevice,
+    CredentialRefusal, DEFAULT_CERTIFICATE_LIFETIME, MEMBER_DEVICE_CAPABILITY,
+};

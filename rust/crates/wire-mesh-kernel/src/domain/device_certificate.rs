@@ -2,14 +2,14 @@
 
 use std::time::Duration;
 
+use crate::domain::mint::{mint_capability_token, MintCapabilityToken, MintError};
+use crate::domain::RevocationCheck;
+use crate::ports::{Clock, Identity};
+use crate::wire::identity::DeviceId;
+use crate::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 use sha2::{Digest, Sha256};
-use wire_mesh_kernel::domain::mint::{mint_capability_token, MintCapabilityToken, MintError};
-use wire_mesh_kernel::domain::RevocationCheck;
-use wire_mesh_kernel::ports::{Clock, Identity};
-use wire_mesh_kernel::wire::identity::DeviceId;
-use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 
-use crate::credential::{verify_direct, CredentialRefusal};
+use crate::domain::credential::{verify_direct, CredentialRefusal};
 
 /// The capability a device certificate carries (`conformance/spec/registry/core-capabilities.md`).
 pub const MEMBER_DEVICE_CAPABILITY: &str = "member:device";
@@ -21,8 +21,8 @@ pub const DEFAULT_CERTIFICATE_LIFETIME: Duration = Duration::from_secs(24 * 60 *
 
 const ID_DOMAIN: &[u8] = b"wire-mesh device certificate";
 
-/// The length of the token-ids this crate derives.
-pub(crate) const TOKEN_ID_BYTES: usize = 16;
+/// The length of a token-id derived from what its token is for.
+pub const TOKEN_ID_BYTES: usize = 16;
 
 /// The token-id of every certificate `member` gives `device`, whenever it is issued. One revocation of it therefore ends the certificate in use and each one that could follow.
 #[must_use]
@@ -35,7 +35,8 @@ pub fn device_certificate_id(member: &DeviceId, device: &DeviceId) -> Vec<u8> {
 }
 
 /// Milliseconds since the Unix epoch, `lifetime` from now. A time too far to count is the last that can be.
-pub(crate) fn after(clock: &dyn Clock, lifetime: Duration) -> u64 {
+#[must_use]
+pub fn after(clock: &dyn Clock, lifetime: Duration) -> u64 {
     let lifetime = u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX);
     clock.now_unix_ms().saturating_add(lifetime)
 }
