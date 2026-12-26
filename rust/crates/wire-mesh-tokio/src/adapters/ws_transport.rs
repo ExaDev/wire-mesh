@@ -51,6 +51,8 @@ pub struct WsTransport {
     tls_identity: Option<TlsIdentity>,
     expected_server_peer: Option<DeviceId>,
     danger_accept_invalid_certs: bool,
+    /// Header lines a dial adds to its request, each with its line end.
+    request_headers: String,
 }
 
 impl WsTransport {
@@ -72,6 +74,26 @@ impl WsTransport {
     pub fn with_expected_server_peer(mut self, peer: Option<DeviceId>) -> Self {
         self.expected_server_peer = peer;
         self
+    }
+
+    /// Adds a header to the request that opens each outbound connection, for a proxy in front of the server that asks for one.
+    ///
+    /// # Errors
+    ///
+    /// When `name` is not a header name or `value` holds a character a header value may not. The error does not repeat `value`, which may be a secret.
+    pub fn with_request_header(mut self, name: &str, value: &str) -> Result<Self, CoreError> {
+        let is_name = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !is_name || !value.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+            return Err(CoreError::Transport(format!(
+                "{name:?} or its value cannot be sent as a header"
+            )));
+        }
+        self.request_headers
+            .push_str(&format!("{name}: {value}\r\n"));
+        Ok(self)
     }
 
     /// Controls whether unpinned outbound `wss://` connections accept a certificate from no authority, as long as the server proves its key and a device may have that key (default `false`; explicit opt-in for testing only).
@@ -150,7 +172,14 @@ impl Transport for WsTransport {
             )
             .await?;
             let (mut reader, mut writer) = tokio::io::split(tls_stream);
-            client_handshake(&mut reader, &mut writer, &parsed.host_header, &parsed.path).await?;
+            client_handshake(
+                &mut reader,
+                &mut writer,
+                &parsed.host_header,
+                &parsed.path,
+                &self.request_headers,
+            )
+            .await?;
             return Ok(Box::new(
                 WsConnection::from_split(reader, writer, true, self.expected_server_peer)
                     .dialled(address),
@@ -158,7 +187,14 @@ impl Transport for WsTransport {
         }
 
         let (mut reader, mut writer) = tcp.into_split();
-        client_handshake(&mut reader, &mut writer, &parsed.host_header, &parsed.path).await?;
+        client_handshake(
+            &mut reader,
+            &mut writer,
+            &parsed.host_header,
+            &parsed.path,
+            &self.request_headers,
+        )
+        .await?;
         Ok(Box::new(
             WsConnection::from_split(reader, writer, true, None).dialled(address),
         ))
@@ -347,12 +383,13 @@ async fn client_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     writer: &mut W,
     host_header: &str,
     path: &str,
+    request_headers: &str,
 ) -> Result<(), CoreError> {
     let mut nonce = [0u8; 16];
     OsRng.fill_bytes(&mut nonce);
     let ws_key = encode_base64(&nonce);
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n{request_headers}\r\n"
     );
     writer
         .write_all(req.as_bytes())
@@ -957,6 +994,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dial_sends_the_headers_it_was_given_and_no_other() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = format!("ws://{}", listener.local_addr().expect("address"));
+        let with_header = WsTransport::new()
+            .with_request_header("X-Pass", "a b")
+            .expect("a header");
+        for (transport, expected) in [(with_header, 1), (WsTransport::new(), 0)] {
+            let (dialled, request) = tokio::join!(transport.connect(&address), async {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                read_http_headers(&mut stream).await.expect("request")
+            });
+            assert!(dialled.is_err(), "nobody answered");
+            assert_eq!(
+                request
+                    .lines()
+                    .filter(|line| *line == "X-Pass: a b")
+                    .count(),
+                expected,
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_that_would_change_the_request_is_refused_without_repeating_it() {
+        for (name, value) in [
+            ("X-Pass", "a\r\nHost: other"),
+            ("X Pass", "hidden"),
+            ("", "hidden"),
+        ] {
+            let Err(error) = WsTransport::new().with_request_header(name, value) else {
+                panic!("{name:?} with {value:?} was taken");
+            };
+            assert!(!error.to_string().contains(value), "{error}");
+        }
+    }
+
+    #[tokio::test]
     async fn ws_transport_round_trips_frames_and_sessions() {
         let transport = WsTransport::new();
         let (tx, mut rx) = mpsc::unbounded_channel::<Box<dyn Connection>>();
@@ -1020,7 +1097,7 @@ mod tests {
         let addr: SocketAddr = guard.address().parse().expect("addr");
         let stream = TcpStream::connect(addr).await.expect("tcp");
         let (mut reader, mut writer) = stream.into_split();
-        client_handshake(&mut reader, &mut writer, &addr.to_string(), "/")
+        client_handshake(&mut reader, &mut writer, &addr.to_string(), "/", "")
             .await
             .expect("handshake");
 
@@ -1231,7 +1308,7 @@ mod tests {
             let name = ServerName::try_from("wire-mesh.invalid").expect("name");
             let stream = connector.connect(name, socket).await.expect("connect");
             let (mut reader, mut writer) = tokio::io::split(stream);
-            client_handshake(&mut reader, &mut writer, "wire-mesh.invalid", "/")
+            client_handshake(&mut reader, &mut writer, "wire-mesh.invalid", "/", "")
                 .await
                 .expect("WebSocket handshake");
             let accepted = rx.recv().await.expect("listening");
@@ -1279,7 +1356,7 @@ mod tests {
             );
             // Reading the answer also takes in any ticket, which a server sends ahead of its first data.
             let (mut reader, mut writer) = tokio::io::split(stream);
-            client_handshake(&mut reader, &mut writer, "wire-mesh.invalid", "/")
+            client_handshake(&mut reader, &mut writer, "wire-mesh.invalid", "/", "")
                 .await
                 .expect("WebSocket handshake");
         }

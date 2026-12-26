@@ -28,6 +28,12 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 const CARRIED: &str = "presence/status";
 const REFUSED: &str = "hub-check/refused";
 
+/// A running hub and how it is dialled.
+pub struct Hub {
+    pub url: String,
+    pub transport: WsTransport,
+}
+
 /// What the check may leave behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mailbox {
@@ -54,10 +60,11 @@ impl Client {
     async fn connect(
         name: &'static str,
         identity: NodeIdentity,
-        url: &str,
+        hub: &Hub,
     ) -> Result<Self, String> {
-        let mut connection = WsTransport::new()
-            .connect(url)
+        let mut connection = hub
+            .transport
+            .connect(&hub.url)
             .await
             .map_err(|e| format!("{name} cannot connect: {e}"))?;
         let mut inbound = connection.receive().map_err(|e| e.to_string())?;
@@ -207,8 +214,8 @@ struct Gateway {
 }
 
 impl Gateway {
-    async fn pair_with(peer: &Client, url: &str, now: i64) -> Result<Self, String> {
-        let mut client = Client::connect("gateway", NodeIdentity::generate_es256(), url).await?;
+    async fn pair_with(peer: &Client, hub: &Hub, now: i64) -> Result<Self, String> {
+        let mut client = Client::connect("gateway", NodeIdentity::generate_es256(), hub).await?;
         let mut peers = Vec::new();
         for _ in 0..FRONTED_DEVICES {
             peers.push(advert_of(&NodeIdentity::generate_es256(), CARRIED, now).await?);
@@ -252,10 +259,10 @@ struct Proven {
 }
 
 impl Proven {
-    async fn leave_behind(url: &str, now: i64) -> Result<Self, String> {
+    async fn leave_behind(hub: &Hub, now: i64) -> Result<Self, String> {
         let identity = NodeIdentity::generate_ed25519();
         let secret = identity.export_secret();
-        let mut owner = Client::connect("proven device", identity, url).await?;
+        let mut owner = Client::connect("proven device", identity, hub).await?;
         let device = owner.device();
         let advert = advert_of(&owner.identity, CARRIED, now).await?;
         owner
@@ -270,7 +277,7 @@ impl Proven {
 
         let identity = NodeIdentity::from_ed25519_secret(secret.as_slice());
         let mut back =
-            Client::connect("returned device", identity.map_err(|e| e.to_string())?, url).await?;
+            Client::connect("returned device", identity.map_err(|e| e.to_string())?, hub).await?;
         // All of it before the answer to the challenge, as a client that does not wait for one sends it.
         back.gossip(CARRIED, now + 1).await?;
         back.offer(device, LOG.len()).await?;
@@ -292,7 +299,7 @@ impl Proven {
         back.settle().await?;
         back.connection.close().await.map_err(|e| e.to_string())?;
 
-        let other = Client::connect("another", NodeIdentity::generate_es256(), url).await?;
+        let other = Client::connect("another", NodeIdentity::generate_es256(), hub).await?;
         Ok(Self {
             device,
             advert,
@@ -327,8 +334,8 @@ impl Proven {
 }
 
 /// Has a device write a log, start it over and write another.
-async fn start_over(url: &str, now: i64, reader: &mut Client) -> Result<(), String> {
-    let mut owner = Client::connect("starting over", NodeIdentity::generate_es256(), url).await?;
+async fn start_over(hub: &Hub, now: i64, reader: &mut Client) -> Result<(), String> {
+    let mut owner = Client::connect("starting over", NodeIdentity::generate_es256(), hub).await?;
     let device = owner.device();
     let reset = Frame::DataReset(DataResetFrame { peer: device });
     owner.gossip(CARRIED, now).await?;
@@ -387,20 +394,20 @@ async fn relay(
         .map(|_| ())
 }
 
-/// Runs the check against the hub at `url`, leaving the pairing unused for `idle` before relaying over it again.
+/// Runs the check against `hub`, leaving the pairing unused for `idle` before relaying over it again.
 ///
 /// # Errors
 ///
 /// What the hub did not do.
-pub async fn run(url: &str, idle: Duration, mailbox: Mailbox) -> Result<(), String> {
+pub async fn run(hub: &Hub, idle: Duration, mailbox: Mailbox) -> Result<(), String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_secs();
     let now = i64::try_from(now).map_err(|e| e.to_string())?;
     // One device of each signature algorithm the protocol has.
-    let mut a = Client::connect("first device", NodeIdentity::generate_ed25519(), url).await?;
-    let mut b = Client::connect("second device", NodeIdentity::generate_es256(), url).await?;
+    let mut a = Client::connect("first device", NodeIdentity::generate_ed25519(), hub).await?;
+    let mut b = Client::connect("second device", NodeIdentity::generate_es256(), hub).await?;
 
     a.gossip(CARRIED, now).await?;
     a.settle().await?;
@@ -458,7 +465,7 @@ pub async fn run(url: &str, idle: Duration, mailbox: Mailbox) -> Result<(), Stri
     let mut gateway = match mailbox {
         Mailbox::ReadOnly => None,
         Mailbox::Store { .. } => {
-            let gateway = Gateway::pair_with(&a, url, now).await?;
+            let gateway = Gateway::pair_with(&a, hub, now).await?;
             println!("ok: a device behind a gateway was paired with");
             Some(gateway)
         }
@@ -466,10 +473,10 @@ pub async fn run(url: &str, idle: Duration, mailbox: Mailbox) -> Result<(), Stri
     let mut proven = match mailbox {
         Mailbox::ReadOnly => None,
         Mailbox::Store { .. } => {
-            let mut proven = Proven::leave_behind(url, now).await?;
+            let mut proven = Proven::leave_behind(hub, now).await?;
             proven.is_left_alone(&mut b).await?;
             println!("ok: a proven device is taken from no unproven connection");
-            start_over(url, now, &mut b).await?;
+            start_over(hub, now, &mut b).await?;
             println!("ok: a device started its log over");
             Some(proven)
         }

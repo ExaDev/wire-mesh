@@ -4,13 +4,16 @@
 mod check;
 mod rollout;
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
-use check::Mailbox;
+use wire_mesh_tokio::adapters::WsTransport;
+
+use check::{Hub, Mailbox};
 use rollout::{Platform, RolloutError, Settings, Share, Target};
 
 /// Longer than the runtime keeps an idle object, so the pairing is used again through a new one.
@@ -18,6 +21,9 @@ const EVICTION_IDLE_SECONDS: u64 = 30;
 const PROBE_TIMEOUT_SECONDS: u32 = 10;
 /// The title of the console's page.
 const CONSOLE_TITLE: &str = "wire-mesh console";
+/// The header that carries the pass, and the variable it is given in. The zone's rules let a request with the right pass through from anywhere, since a rollout runs wherever its runner is.
+const PASS_HEADER: &str = "X-Hub-Check";
+const PASS_VARIABLE: &str = "HUB_CHECK_PASS";
 /// Between two health requests. With the attempts below, a change of deployment has three minutes to reach the network.
 const PAUSE: Duration = Duration::from_secs(5);
 
@@ -71,14 +77,39 @@ struct Cloudflare {
     host: String,
     wrangler: Vec<String>,
     message: String,
+    pass: Option<String>,
+}
+
+/// The pass, when there is one. A workflow without the secret sets the variable to nothing.
+fn pass() -> Option<String> {
+    std::env::var(PASS_VARIABLE)
+        .ok()
+        .filter(|pass| !pass.is_empty())
 }
 
 /// Runs `command` to its end, giving its output, or its error output when it failed.
 fn output_of(command: &mut Command) -> Result<String, String> {
+    output_given(command, "")
+}
+
+/// Runs `command` with `input` on its standard input, which unlike its arguments no error repeats.
+fn output_given(command: &mut Command, input: &str) -> Result<String, String> {
     let output = command
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("{command:?} did not start: {e}"))?;
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            if let Some(mut stdin) = child.stdin.take() {
+                // A command that reads none of it may close its end first.
+                match stdin.write_all(input.as_bytes()) {
+                    Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => return Err(e),
+                    _ => {}
+                }
+            }
+            child.wait_with_output()
+        })
+        .map_err(|e| format!("{command:?} did not run: {e}"))?;
     if !output.status.success() {
         return Err(format!(
             "{command:?} failed ({}): {}{}",
@@ -91,6 +122,22 @@ fn output_of(command: &mut Command) -> Result<String, String> {
 }
 
 impl Cloudflare {
+    /// Asks the host for `path` with curl and `args`, giving what curl prints.
+    fn curl(&self, args: &[&str], path: &str) -> Result<String, String> {
+        let mut curl = Command::new("curl");
+        curl.args(["--silent", "--show-error", "--max-time"])
+            .arg(PROBE_TIMEOUT_SECONDS.to_string())
+            .args(args)
+            .arg(format!("https://{}{path}", self.host));
+        match &self.pass {
+            Some(pass) => output_given(
+                curl.args(["--header", "@-"]),
+                &format!("{PASS_HEADER}: {pass}\n"),
+            ),
+            None => output_of(&mut curl),
+        }
+    }
+
     fn wrangler(&self, args: &[&str]) -> Result<Command, String> {
         let (program, first) = self
             .wrangler
@@ -139,35 +186,30 @@ impl Platform for Cloudflare {
             Target::Worker | Target::Version(_) => "/health",
             Target::Hub => "/health/hub",
         };
-        let mut curl = Command::new("curl");
-        curl.args(["--silent", "--show-error", "--max-time"])
-            .arg(PROBE_TIMEOUT_SECONDS.to_string())
-            .args(["--write-out", "\n%{http_code}"]);
+        let mut args = vec!["--write-out", "\n%{http_code}"];
+        let chosen;
         if let Target::Version(version) = target {
-            curl.arg("--header").arg(format!(
+            chosen = format!(
                 "Cloudflare-Workers-Version-Overrides: {}=\"{version}\"",
                 self.name
-            ));
+            );
+            args.extend(["--header", &chosen]);
         }
-        let answer = output_of(curl.arg(format!("https://{}{path}", self.host)))?;
+        let answer = self.curl(&args, path)?;
         let (body, status) = answer.rsplit_once('\n').ok_or("curl gave no status")?;
         rollout::read_health(status.parse().map_err(|_| "curl gave no status")?, body)
     }
 
     fn exercise(&mut self) -> Result<(), String> {
-        let console = output_of(
-            Command::new("curl")
-                .args(["--silent", "--show-error", "--fail", "--max-time"])
-                .arg(PROBE_TIMEOUT_SECONDS.to_string())
-                .arg(format!("https://{}/", self.host)),
-        )?;
+        let console = self.curl(&["--fail"], "/")?;
         if !console.contains(CONSOLE_TITLE) {
             return Err("the console is not served".to_owned());
         }
         check_hub(
-            &format!("wss://{}/", self.host),
+            format!("wss://{}/", self.host),
             Duration::from_secs(EVICTION_IDLE_SECONDS),
             Mailbox::ReadOnly,
+            self.pass.as_deref(),
         )
     }
 
@@ -180,10 +222,25 @@ impl Platform for Cloudflare {
     }
 }
 
-fn check_hub(url: &str, idle: Duration, mailbox: Mailbox) -> Result<(), String> {
+fn check_hub(
+    url: String,
+    idle: Duration,
+    mailbox: Mailbox,
+    pass: Option<&str>,
+) -> Result<(), String> {
+    let mut transport = WsTransport::new();
+    if let Some(pass) = pass {
+        if !url.starts_with("wss://") {
+            return Err(format!("{PASS_VARIABLE} is only sent over wss://"));
+        }
+        transport = transport
+            .with_request_header(PASS_HEADER, pass)
+            .map_err(|e| e.to_string())?;
+    }
+    let hub = Hub { url, transport };
     tokio::runtime::Runtime::new()
         .map_err(|e| e.to_string())?
-        .block_on(check::run(url, idle, mailbox))
+        .block_on(check::run(&hub, idle, mailbox))
 }
 
 fn main() -> ExitCode {
@@ -199,7 +256,7 @@ fn main() -> ExitCode {
             } else {
                 Mailbox::ReadOnly
             };
-            check_hub(&url, Duration::from_secs(idle), mailbox)
+            check_hub(url, Duration::from_secs(idle), mailbox, pass().as_deref())
         }
         Task::Rollout {
             worker,
@@ -215,6 +272,7 @@ fn main() -> ExitCode {
                 host,
                 wrangler: wrangler.split_whitespace().map(str::to_owned).collect(),
                 message: message.clone(),
+                pass: pass(),
             };
             let settings = Settings {
                 canary_percentage,
