@@ -8,6 +8,14 @@ use worker::{SqlStorage, SqlStorageValue};
 /// The number a state is stored under. No two sockets of one Durable Object share one.
 pub type StateId = u32;
 
+/// A state as it was stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredState {
+    /// When it was, in Unix milliseconds.
+    pub saved_at_ms: u64,
+    pub state: Vec<u8>,
+}
+
 /// Storage for states, each written and read whole.
 pub trait StateStore: Send + Sync + 'static {
     /// Stores `state` under `id`, in place of what was there.
@@ -15,14 +23,14 @@ pub trait StateStore: Send + Sync + 'static {
     /// # Errors
     ///
     /// When the storage fails.
-    fn put(&self, id: StateId, state: &[u8]) -> Result<(), CoreError>;
+    fn put(&self, id: StateId, state: &StoredState) -> Result<(), CoreError>;
 
     /// What is stored under `id`, if anything is.
     ///
     /// # Errors
     ///
     /// When the storage fails.
-    fn get(&self, id: StateId) -> Result<Option<Vec<u8>>, CoreError>;
+    fn get(&self, id: StateId) -> Result<Option<StoredState>, CoreError>;
 
     /// Removes what is stored under `id`, if anything is.
     ///
@@ -42,6 +50,16 @@ pub trait StateStore: Send + Sync + 'static {
 /// The most of a state put in one row, which SQLite in a Durable Object holds no more than 2 MB of (<https://developers.cloudflare.com/durable-objects/platform/limits/>).
 const PART_BYTES: usize = 1024 * 1024;
 
+/// The table the states are in. The account is charged for each row written, and for each entry of an index apart from its table, so there is no such index and a state is updated in place.
+const CREATE: &str = "CREATE TABLE IF NOT EXISTS connection_states (id INTEGER, part INTEGER, saved_at INTEGER NOT NULL, state BLOB NOT NULL, PRIMARY KEY (id, part)) WITHOUT ROWID";
+
+/// Takes over what an earlier version stored in a table of its own, whose sockets still refer to it. It did not note when, so the first change to such a state is saved at once.
+const TAKE_OVER: [&str; 3] = [
+    "DELETE FROM connection_states WHERE id IN (SELECT id FROM connection_state)",
+    "INSERT INTO connection_states (id, part, saved_at, state) SELECT id, part, 0, state FROM connection_state",
+    "DROP TABLE connection_state",
+];
+
 /// The database of the object the hub runs in.
 pub struct SqlStateStore(SqlStorage);
 
@@ -49,33 +67,45 @@ impl SqlStateStore {
     /// Wraps `sql`, which the object's storage hands out.
     #[must_use]
     pub fn new(sql: SqlStorage) -> Self {
-        // A failure is not lost: without its table, every use of this store fails and says why.
-        let _ = sql.exec(
-            "CREATE TABLE IF NOT EXISTS connection_state (id INTEGER, part INTEGER, state BLOB, PRIMARY KEY (id, part))",
-            None,
-        );
-        Self(sql)
+        let store = Self(sql);
+        // A failure is not lost: without its table, every use of this store fails and says why, and a state that was not taken over is one its socket's connection is closed for.
+        let _ = store.prepare();
+        store
     }
 
-    /// Runs `query` and gives the first column of its rows.
+    fn prepare(&self) -> Result<(), CoreError> {
+        self.run(CREATE, Vec::new())?;
+        let earlier = self.run(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'connection_state'",
+            Vec::new(),
+        )?;
+        if !earlier.is_empty() {
+            for query in TAKE_OVER {
+                self.run(query, Vec::new())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `query` and gives its rows.
     fn run(
         &self,
         query: &str,
         bindings: Vec<SqlStorageValue>,
-    ) -> Result<Vec<SqlStorageValue>, CoreError> {
+    ) -> Result<Vec<Vec<SqlStorageValue>>, CoreError> {
         let rows = || {
             self.0
                 .exec(query, bindings)?
                 .raw()
-                .filter_map(|row| row.map(|columns| columns.into_iter().next()).transpose())
                 .collect::<worker::Result<Vec<_>>>()
         };
         rows().map_err(|error| CoreError::Storage(format!("connection state: {error}")))
     }
 }
 
-fn number(value: usize) -> Result<SqlStorageValue, CoreError> {
-    i64::try_from(value)
+fn number(value: impl TryInto<i64>) -> Result<SqlStorageValue, CoreError> {
+    value
+        .try_into()
         .map(SqlStorageValue::Integer)
         .map_err(|_| CoreError::Storage("a number out of range".to_owned()))
 }
@@ -85,15 +115,20 @@ fn unexpected() -> CoreError {
 }
 
 impl StateStore for SqlStateStore {
-    fn put(&self, id: StateId, state: &[u8]) -> Result<(), CoreError> {
+    fn put(&self, id: StateId, state: &StoredState) -> Result<(), CoreError> {
         // The runtime commits what one call writes as a whole.
-        self.remove(id)?;
-        for (part, bytes) in state.chunks(PART_BYTES).enumerate() {
+        let parts = state.state.chunks(PART_BYTES);
+        self.run(
+            "DELETE FROM connection_states WHERE id = ? AND part >= ?",
+            vec![SqlStorageValue::Integer(id.into()), number(parts.len())?],
+        )?;
+        for (part, bytes) in parts.enumerate() {
             self.run(
-                "INSERT INTO connection_state (id, part, state) VALUES (?, ?, ?)",
+                "INSERT INTO connection_states (id, part, saved_at, state) VALUES (?, ?, ?, ?) ON CONFLICT (id, part) DO UPDATE SET saved_at = excluded.saved_at, state = excluded.state",
                 vec![
                     SqlStorageValue::Integer(id.into()),
                     number(part)?,
+                    number(state.saved_at_ms)?,
                     SqlStorageValue::Blob(bytes.to_vec()),
                 ],
             )?;
@@ -101,37 +136,42 @@ impl StateStore for SqlStateStore {
         Ok(())
     }
 
-    fn get(&self, id: StateId) -> Result<Option<Vec<u8>>, CoreError> {
+    fn get(&self, id: StateId) -> Result<Option<StoredState>, CoreError> {
         let parts = self.run(
-            "SELECT state FROM connection_state WHERE id = ? ORDER BY part",
+            "SELECT saved_at, state FROM connection_states WHERE id = ? ORDER BY part",
             vec![SqlStorageValue::Integer(id.into())],
         )?;
-        if parts.is_empty() {
-            return Ok(None);
-        }
-        let mut state = Vec::new();
+        let mut stored: Option<StoredState> = None;
         for part in parts {
-            let SqlStorageValue::Blob(bytes) = part else {
+            let Ok([SqlStorageValue::Integer(saved_at), SqlStorageValue::Blob(bytes)]) =
+                <[_; 2]>::try_from(part)
+            else {
                 return Err(unexpected());
             };
-            state.extend(bytes);
+            stored
+                .get_or_insert(StoredState {
+                    saved_at_ms: u64::try_from(saved_at).map_err(|_| unexpected())?,
+                    state: Vec::new(),
+                })
+                .state
+                .extend(bytes);
         }
-        Ok(Some(state))
+        Ok(stored)
     }
 
     fn remove(&self, id: StateId) -> Result<(), CoreError> {
         self.run(
-            "DELETE FROM connection_state WHERE id = ?",
+            "DELETE FROM connection_states WHERE id = ?",
             vec![SqlStorageValue::Integer(id.into())],
         )
         .map(|_| ())
     }
 
     fn ids(&self) -> Result<Vec<StateId>, CoreError> {
-        self.run("SELECT DISTINCT id FROM connection_state", Vec::new())?
+        self.run("SELECT DISTINCT id FROM connection_states", Vec::new())?
             .into_iter()
-            .map(|id| match id {
-                SqlStorageValue::Integer(id) => StateId::try_from(id).map_err(|_| unexpected()),
+            .map(|row| match row[..] {
+                [SqlStorageValue::Integer(id)] => StateId::try_from(id).map_err(|_| unexpected()),
                 _ => Err(unexpected()),
             })
             .collect()

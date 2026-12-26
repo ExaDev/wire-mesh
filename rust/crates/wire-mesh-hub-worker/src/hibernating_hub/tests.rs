@@ -2,8 +2,10 @@
 
 use super::*;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use tokio::sync::Semaphore;
-use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity, SystemClock};
+use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity};
 use wire_mesh_kernel::domain::{prove_device, sign_peer_advert, ProvenDevices};
 use wire_mesh_kernel::ports::{Identity, KeyValueStorage};
 use wire_mesh_kernel::wire::data::{DataEntriesFrame, DataHaveFrame, DataRequestFrame};
@@ -148,31 +150,57 @@ type Lines = Arc<Mutex<Vec<String>>>;
 
 /// States stored in memory.
 #[derive(Default)]
-struct States(Mutex<HashMap<StateId, Vec<u8>>>);
+struct States {
+    stored: Mutex<HashMap<StateId, StoredState>>,
+    saves: AtomicU64,
+}
+
+impl States {
+    fn stored(&self) -> MutexGuard<'_, HashMap<StateId, StoredState>> {
+        self.stored.lock().expect("states")
+    }
+}
 
 impl StateStore for States {
-    fn put(&self, id: StateId, state: &[u8]) -> Result<(), CoreError> {
-        self.0.lock().expect("states").insert(id, state.to_vec());
+    fn put(&self, id: StateId, state: &StoredState) -> Result<(), CoreError> {
+        self.saves.fetch_add(1, Ordering::Relaxed);
+        self.stored().insert(id, state.clone());
         Ok(())
     }
 
-    fn get(&self, id: StateId) -> Result<Option<Vec<u8>>, CoreError> {
-        Ok(self.0.lock().expect("states").get(&id).cloned())
+    fn get(&self, id: StateId) -> Result<Option<StoredState>, CoreError> {
+        Ok(self.stored().get(&id).cloned())
     }
 
     fn remove(&self, id: StateId) -> Result<(), CoreError> {
-        self.0.lock().expect("states").remove(&id);
+        self.stored().remove(&id);
         Ok(())
     }
 
     fn ids(&self) -> Result<Vec<StateId>, CoreError> {
-        Ok(self.0.lock().expect("states").keys().copied().collect())
+        Ok(self.stored().keys().copied().collect())
+    }
+}
+
+/// A clock that stands still until it is moved.
+struct StoppedClock(AtomicU64);
+
+impl StoppedClock {
+    fn pass(&self, ms: u64) {
+        self.0.fetch_add(ms, Ordering::Relaxed);
+    }
+}
+
+impl Clock for StoppedClock {
+    fn now_unix_ms(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
     }
 }
 
 struct Host {
     storage: Arc<dyn KeyValueStorage>,
     states: Arc<States>,
+    clock: Arc<StoppedClock>,
     lines: Lines,
     required_for_writes: bool,
 }
@@ -183,6 +211,7 @@ impl Host {
             required_for_writes: false,
             storage: Arc::new(MemoryStorage::new()),
             states: Arc::default(),
+            clock: Arc::new(StoppedClock(AtomicU64::new(1_861_833_600_000))),
             lines: Lines::default(),
         }
     }
@@ -203,7 +232,7 @@ impl Host {
                     required_for_writes: self.required_for_writes,
                 },
                 states: self.states.clone(),
-                clock: Arc::new(SystemClock),
+                clock: self.clock.clone(),
                 report: Arc::new(move |line: &str| {
                     lines.lock().expect("lines").push(line.to_owned());
                 }),
@@ -639,6 +668,59 @@ async fn each_connection_with_much_state_has_its_own() {
     assert_eq!(second.socket.kept(), Kept::Value(stored_to_value(1)));
     hub.forget(first.id);
     assert_eq!(host.states.ids().expect("ids"), [1]);
+}
+
+/// What `fronted` say of themselves at `snapshot_seconds`, in one frame.
+async fn adverts_at(fronted: &[Peer], snapshot_seconds: i64) -> Frame {
+    let mut peers = Vec::new();
+    for device in fronted {
+        let advert = device.advert_at(snapshot_seconds, CanonicalMap::new());
+        let Frame::Gossip(gossip) = advert.await else {
+            unreachable!("an advert is gossip");
+        };
+        peers.extend(gossip.peers);
+    }
+    Frame::Gossip(GossipFrame { peers })
+}
+
+#[tokio::test]
+async fn a_refresh_is_stored_once_a_minute_and_a_change_at_once() {
+    let host = Host::new();
+    let (gateway, fronted, _) = gateway(0).await;
+    let other = Peer::new(1);
+    let mut hub = host.wake(&[&gateway, &other]);
+    gossip(&hub, &[&other]).await;
+    let saves = || host.states.saves.swap(0, Ordering::Relaxed);
+    let start = 1_861_833_600;
+    deliver(&hub, &gateway, &adverts_at(&fronted, start).await).await;
+    assert_eq!(saves(), 1);
+
+    // For a minute no refresh is stored, though the object is evicted meanwhile.
+    for second in 1..60 {
+        host.clock.pass(1000);
+        if second % 20 == 0 {
+            hub = host.wake(&[&gateway, &other]);
+        }
+        let refresh = adverts_at(&fronted[..1], start + second).await;
+        deliver(&hub, &gateway, &refresh).await;
+    }
+    assert_eq!(saves(), 0);
+    host.clock.pass(1000);
+    let refresh = adverts_at(&fronted[..1], start + 60).await;
+    deliver(&hub, &gateway, &refresh).await;
+    assert_eq!(saves(), 1);
+
+    // What is new is stored at once: a device, a pairing, and an advert that says something else.
+    let joined = Peer::new(0).advert(CanonicalMap::new()).await;
+    deliver(&hub, &gateway, &joined).await;
+    assert_eq!(saves(), 1);
+    deliver(&hub, &other, &connect(&fronted[0])).await;
+    assert_eq!(saves(), 1);
+    let busy = CborValue::Text("busy".to_owned());
+    let extra = [("presence/status".to_owned(), busy)].into_iter().collect();
+    let changed = fronted[0].advert_at(start + 61, extra).await;
+    deliver(&hub, &gateway, &changed).await;
+    assert_eq!(saves(), 1);
 }
 
 /// Connects `peer` as the runtime does, so that it is challenged.
