@@ -1,4 +1,5 @@
 //! The relay's key with its first home removed: the recovery copy alone gives a new home the same key, which can still grant. The keys are made here and thrown away.
+#![forbid(unsafe_code)]
 
 use std::path::Path;
 use std::process::{Command, Output};

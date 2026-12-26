@@ -1,5 +1,6 @@
 //! The rotation drill of `conformance/spec/key-rotation.md`: the primary holder of an issuing key is removed, the key is restored from its recovery copy, retired and replaced, with nothing but signed records passed to the verifier. Every key is made here and thrown away.
 #![cfg(feature = "cbor")]
+#![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
