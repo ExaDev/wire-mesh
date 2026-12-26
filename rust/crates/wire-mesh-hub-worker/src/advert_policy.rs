@@ -2,7 +2,7 @@
 //!
 //! Anyone can connect, and an advert is signed, so it goes to every client whole or not at all: whatever an application puts in its tail is published to strangers. The hub carries only the entries listed here, each held to an exact shape, and refuses an advert with anything else.
 //!
-//! The entries are what an agent tells a hub about itself: its name and harness with its principal's membership proof, its presence, the versions it runs and the public rooms it hosts. The rest of what it knows (its working directory, process id, private rooms, room descriptions) is for peers it trusts, over sessions of their own.
+//! The entries are what an agent tells a hub about itself: its name and harness with the proofs of its principal and its machine, its presence, the versions it runs and the public rooms it hosts. The rest of what it knows (its working directory, process id, private rooms, room descriptions) is for peers it trusts, over sessions of their own.
 
 use std::sync::Arc;
 
@@ -53,7 +53,7 @@ pub fn public_hub_advert_policy() -> AdvertExtensionPolicy {
     AdvertExtensionPolicy::new()
         .allow(
             "agent/self",
-            Arc::new(|value| exact_strings(value, &["name", "harness"], &["membership"])),
+            Arc::new(|value| exact_strings(value, &["name", "harness"], &["membership", "machine"])),
         )
         .allow(
             "presence/status",
@@ -123,6 +123,7 @@ mod tests {
                             ("name", text("a")),
                             ("harness", text("h")),
                             ("membership", text("proof")),
+                            ("machine", text("proof")),
                         ]),
                     ),
                     ("presence/status", text(status)),
@@ -154,6 +155,8 @@ mod tests {
             ("subscribedRooms", CborValue::Array(vec![text("r")])),
             ("tags", CborValue::Array(vec![text("t")])),
             ("membership", CborValue::UInt(1)),
+            ("machine", CborValue::UInt(1)),
+            ("machineName", text("m")),
         ] {
             let mut entries = named.to_vec();
             entries.push(extra);
