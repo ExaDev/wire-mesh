@@ -9,7 +9,7 @@ use wire_mesh_kernel::cose::{
     CapabilityToken, CapabilityVerifier, CoseSign1 as KernelSign1, PublicKey, VerificationParams,
 };
 use wire_mesh_kernel::domain::mint::{
-    mint_capability_token, mint_key_retirement, mint_revocation_entry, MintParams,
+    mint_capability_token, mint_key_retirement, mint_revocation_entry, MintCapabilityToken,
 };
 use wire_mesh_kernel::domain::tokens::{verify_capability_token, TokenRejection, TokenVerdict};
 use wire_mesh_kernel::domain::{RevocationStore, RevocationView};
@@ -35,7 +35,7 @@ async fn token(
     id: u8,
     parent: Option<&CoseSign1>,
 ) -> CoseSign1 {
-    mint_capability_token(MintParams {
+    mint_capability_token(MintCapabilityToken {
         identity: issuer,
         clock: &FixedClock,
         token_id: vec![id; 16],
