@@ -3,7 +3,7 @@
 The normative description of the CBOR wire protocol that `wire-mesh-kernel` implements with its `cbor` feature. One file per area: the prose states what a conformant implementation must do, and the fenced `cddl` blocks give the shape of every structure in [CDDL](https://datatracker.ietf.org/doc/html/rfc8610) (RFC 8610). [`frame.md`](frame.md) lists every frame, so start there.
 
 - [`frame.md`](frame.md), [`handshake.md`](handshake.md), [`transport.md`](transport.md), [`version.md`](version.md) and [`webtransport-binding.md`](webtransport-binding.md): connections, the frames every peer speaks, and relaying.
-- [`identity.md`](identity.md), [`tokens.md`](tokens.md), [`management.md`](management.md) and [`secure-channel.md`](secure-channel.md): who a peer is, what it may do, revocation, and end-to-end encryption through a relay.
+- [`identity.md`](identity.md), [`tokens.md`](tokens.md), [`management.md`](management.md), [`key-rotation.md`](key-rotation.md) and [`secure-channel.md`](secure-channel.md): who a peer is, what it may do, revocation, keeping and replacing an issuing key, and end-to-end encryption through a relay.
 - [`signed-http.md`](signed-http.md): how a service that speaks HTTP outside a session knows which device asks.
 - [`invitations.md`](invitations.md): how a device becomes a peer of one it has never met, and how a member's devices are certified.
 - [`groups.md`](groups.md): groups of members with no coordinator, whose admins change it M of N at a time and admit members in logs of their own.

@@ -442,6 +442,19 @@ pub async fn mint_revocation_entry(
     ))
 }
 
+/// Retires `identity`'s own key for good: a revocation entry whose token-id is the key's device-id. A verifier holding it refuses every token the key signed or ever signs, and every chain through one (`conformance/spec/key-rotation.md`).
+///
+/// # Errors
+///
+/// The error `identity.sign` returns.
+pub async fn mint_key_retirement(
+    identity: &dyn Identity,
+    retired_at: u64,
+) -> Result<RevocationEntry, CoreError> {
+    let own = identity.device_id().as_bytes().to_vec();
+    mint_revocation_entry(identity, own, retired_at).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

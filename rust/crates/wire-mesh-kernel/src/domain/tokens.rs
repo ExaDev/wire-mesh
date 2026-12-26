@@ -405,6 +405,18 @@ async fn check_link(
         }
     }
 
+    // key-rotation.md: a key that has retired itself speaks for nothing, whenever the token was signed. Only the key's own entry counts, so no delegated manage:revoke authorisation can retire somebody else's key.
+    let own = claims.issuer.as_bytes();
+    let entries = match revocations.entries_for(own).await {
+        Ok(entries) => entries,
+        Err(unavailable) => return Err(TokenRejection::RevocationUnavailable(unavailable.reason)),
+    };
+    if entries.iter().any(|entry| entry.issuer == claims.issuer) {
+        return Err(TokenRejection::Revoked {
+            token_id: own.to_vec(),
+        });
+    }
+
     if claims.expires <= now {
         return Err(TokenRejection::Expired {
             token_id: claims.token_id.clone(),
