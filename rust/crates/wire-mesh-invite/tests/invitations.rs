@@ -15,6 +15,7 @@ use wire_mesh_invite::{
 };
 use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity, SystemClock};
 use wire_mesh_kernel::domain::cose::sign_cose_sign1;
+use wire_mesh_kernel::domain::mint::mint_key_retirement;
 use wire_mesh_kernel::domain::{bytes_to_hex, RevocationStore, RevocationView, TokenRejection};
 use wire_mesh_kernel::ports::{Clock, Identity, KeyValueStorage, ListenGuard, Transport};
 use wire_mesh_kernel::wire::identity::DeviceId;
@@ -100,6 +101,7 @@ impl Clean {
             member: Some(&*self.member),
             clock: &SystemClock,
             certificate_lifetime: DAY,
+            revocations: &wire_mesh_kernel::domain::RevocationView::new(),
         })
         .await
     }
@@ -577,6 +579,30 @@ async fn a_device_without_a_valid_certificate_is_refused_and_leaves_the_invitati
 }
 
 #[tokio::test]
+async fn an_answer_signed_by_a_retired_key_is_refused() {
+    let inviter = Inviter::listening().await;
+    let invitation = inviter.invite(Purpose::OwnDevice).await;
+    let mut revocations = RevocationView::new();
+    let retirement = mint_key_retirement(&*inviter.member, SystemClock.now_unix_ms())
+        .await
+        .expect("retire");
+    revocations
+        .verify_and_insert(&retirement, &*inviter.member)
+        .await
+        .expect("admitted");
+    let answer = join(Join {
+        invitation: &invitation,
+        device: key(),
+        member: None,
+        clock: &SystemClock,
+        certificate_lifetime: DAY,
+        revocations: &revocations,
+    })
+    .await;
+    assert!(matches!(answer, Err(JoinError::BadAnswer(_))), "{answer:?}");
+}
+
+#[tokio::test]
 async fn a_device_of_the_inviters_own_is_certified_for_a_day_renews_and_can_be_revoked() {
     let mut inviter = Inviter::listening().await;
     let invitation = inviter.invite(Purpose::OwnDevice).await;
@@ -588,6 +614,7 @@ async fn a_device_of_the_inviters_own_is_certified_for_a_day_renews_and_can_be_r
         member: None,
         clock: &SystemClock,
         certificate_lifetime: DAY,
+        revocations: &wire_mesh_kernel::domain::RevocationView::new(),
     })
     .await
     .expect("joined");

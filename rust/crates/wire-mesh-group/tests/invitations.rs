@@ -97,6 +97,7 @@ async fn redeemed(inviter: &Key, group: Option<String>, invitee: &Key) -> CoseSi
         member: Some(&**invitee),
         clock: &SystemClock,
         certificate_lifetime: DEFAULT_CERTIFICATE_LIFETIME,
+        revocations: &wire_mesh_kernel::domain::RevocationView::new(),
     })
     .await
     .expect("join")
