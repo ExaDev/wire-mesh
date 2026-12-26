@@ -39,6 +39,44 @@ enum SigningMaterial {
     Es256(P256SigningKey),
 }
 
+const RECOVERY_PREFIX: &str = "wire-mesh-key:1:";
+const RECOVERY_ED25519: &str = "ed25519";
+const RECOVERY_ES256: &str = "es256";
+/// Room for the longest recovery copy: the prefix, an algorithm, two 64-digit fields and their separators.
+const RECOVERY_CAPACITY: usize = RECOVERY_PREFIX.len() + RECOVERY_ED25519.len() + 2 * 64 + 2;
+
+/// A secret key as text, from [`NodeIdentity::recovery_copy`]. It has no `Debug` or `Display`, so it reaches a log or a terminal only through [`RecoveryCopy::expose_secret`], and its memory is zeroed when dropped.
+pub struct RecoveryCopy(Zeroizing<String>);
+
+impl RecoveryCopy {
+    /// The line to hand to the holder. It is the secret key: never print or log it.
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    for byte in bytes {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0xf)]));
+    }
+}
+
+/// Fills `out` from exactly twice as many hexadecimal digits, decoding in place so that no second copy of a secret is allocated.
+fn read_hex(text: &str, out: &mut [u8]) -> Option<()> {
+    let digits = text.as_bytes();
+    if digits.len() != out.len() * 2 {
+        return None;
+    }
+    for (byte, pair) in out.iter_mut().zip(digits.chunks_exact(2)) {
+        let high = char::from(pair[0]).to_digit(16)?;
+        let low = char::from(pair[1]).to_digit(16)?;
+        *byte = u8::try_from(high * 16 + low).ok()?;
+    }
+    Some(())
+}
+
 pub struct NodeIdentity {
     device_id: DeviceId,
     identity_key: IdentityKey,
@@ -124,6 +162,58 @@ impl NodeIdentity {
                 bytes
             }
         }
+    }
+
+    /// This identity's secret as one line of text, for a second holder to keep (a password manager, a printed card): `wire-mesh-key:1:<ed25519|es256>:<device-id hex>:<secret hex>`. It is the key itself with no wrapping, so whoever reads it holds the key. [`NodeIdentity::from_recovery_copy`] takes it back. See `conformance/spec/key-rotation.md`.
+    pub fn recovery_copy(&self) -> RecoveryCopy {
+        let algorithm = match self.signing {
+            SigningMaterial::Ed25519(_) => RECOVERY_ED25519,
+            SigningMaterial::Es256(_) => RECOVERY_ES256,
+        };
+        let secret = self.export_secret();
+        // Reserved up front, so that growing never leaves a copy of the secret behind in freed memory.
+        let mut text = Zeroizing::new(String::with_capacity(RECOVERY_CAPACITY));
+        for part in [RECOVERY_PREFIX, algorithm, ":"] {
+            text.push_str(part);
+        }
+        push_hex(&mut text, self.device_id.as_bytes());
+        text.push(':');
+        push_hex(&mut text, &secret[..]);
+        RecoveryCopy(text)
+    }
+
+    /// Restores the identity a [`NodeIdentity::recovery_copy`] holds. White space around it is ignored.
+    ///
+    /// # Errors
+    ///
+    /// The text is not a recovery copy, or the key it holds is not the one of the device-id it names (a mistyped or truncated copy). The error never repeats the text.
+    pub fn from_recovery_copy(text: &str) -> Result<Self, CoreError> {
+        let malformed = || CoreError::Crypto("this is not a key recovery copy".to_owned());
+        let rest = text
+            .trim()
+            .strip_prefix(RECOVERY_PREFIX)
+            .ok_or_else(malformed)?;
+        let mut parts = rest.split(':');
+        let (Some(algorithm), Some(device_id), Some(secret_hex), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(malformed());
+        };
+        let mut secret = Zeroizing::new([0u8; 32]);
+        read_hex(secret_hex, &mut secret[..]).ok_or_else(malformed)?;
+        let restored = match algorithm {
+            RECOVERY_ED25519 => NodeIdentity::from_ed25519_secret(&secret[..])?,
+            RECOVERY_ES256 => NodeIdentity::from_es256_secret(&secret[..])?,
+            _ => return Err(malformed()),
+        };
+        let mut expected = [0u8; 32];
+        read_hex(device_id, &mut expected).ok_or_else(malformed)?;
+        if restored.device_id.as_bytes() != expected.as_slice() {
+            return Err(CoreError::Crypto(
+                "the key in this recovery copy is not the one of the device-id it names".to_owned(),
+            ));
+        }
+        Ok(restored)
     }
 
     fn from_signing(signing: SigningMaterial, public_key: Vec<u8>, alg: i64) -> Self {
