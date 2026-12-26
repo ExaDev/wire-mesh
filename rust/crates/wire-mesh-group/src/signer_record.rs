@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
 use wire_mesh_kernel::ports::{CoreError, Identity};
+use wire_mesh_kernel::wire::fields::{ascending, bytes, key_value, map, Fields};
 use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
 use wire_mesh_kernel::wire::to_vec;
 use wire_mesh_kernel::wire::value::CborValue;
 
 use crate::group::Heads;
 use crate::record::{
-    ascending, bytes, hashes, key_id, key_value, malformed, map, Fields, GroupId, RecordError,
-    RecordHash, MAX_RECORD_BYTES, MAX_SIGNERS,
+    hashes, key_id, malformed, record_hashes, GroupId, RecordError, RecordHash, MAX_RECORD_BYTES,
+    MAX_SIGNERS,
 };
 
 /// What every signature covers before the payload, so that it is never taken for one on a group's records or on anything else.
@@ -305,8 +306,8 @@ fn claims_value(claims: &SignerClaims) -> CborValue {
 
 fn read_heads(fields: &mut Fields) -> Result<Heads, RecordError> {
     Ok(Heads {
-        chain: fields.record_hashes("chain")?,
-        entries: fields.record_hashes("entries")?,
+        chain: record_hashes(fields, "chain")?,
+        entries: record_hashes(fields, "entries")?,
     })
 }
 

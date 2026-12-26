@@ -13,6 +13,7 @@ pub mod data;
 pub mod discovery;
 pub mod error;
 pub mod exec;
+pub mod fields;
 pub mod frame;
 pub mod handshake;
 pub mod identity;
