@@ -687,19 +687,24 @@ async fn adverts_at(fronted: &[Peer], snapshot_seconds: i64) -> Frame {
 async fn a_refresh_is_stored_once_a_minute_and_a_change_at_once() {
     let host = Host::new();
     let (gateway, fronted, _) = gateway(0).await;
-    let other = Peer::new(1);
-    let mut hub = host.wake(&[&gateway, &other]);
-    gossip(&hub, &[&other]).await;
+    let others: Vec<Peer> = (1..=8).map(Peer::new).collect();
+    let everyone: Vec<&Peer> = std::iter::once(&gateway).chain(&others).collect();
+    let mut hub = host.wake(&everyone);
+    gossip(&hub, &everyone[1..]).await;
     let saves = || host.states.saves.swap(0, Ordering::Relaxed);
     let start = 1_861_833_600;
     deliver(&hub, &gateway, &adverts_at(&fronted, start).await).await;
     assert_eq!(saves(), 1);
+    for (other, paired) in others.iter().zip(1..) {
+        deliver(&hub, other, &connect(&fronted[0])).await;
+        assert_eq!(saves(), 1, "pairing {paired}");
+    }
 
     // For a minute no refresh is stored, though the object is evicted meanwhile.
     for second in 1..60 {
         host.clock.pass(1000);
-        if second % 20 == 0 {
-            hub = host.wake(&[&gateway, &other]);
+        if second % 5 == 0 {
+            hub = host.wake(&everyone);
         }
         let refresh = adverts_at(&fronted[..1], start + second).await;
         deliver(&hub, &gateway, &refresh).await;
@@ -714,7 +719,10 @@ async fn a_refresh_is_stored_once_a_minute_and_a_change_at_once() {
     let joined = Peer::new(0).advert(CanonicalMap::new()).await;
     deliver(&hub, &gateway, &joined).await;
     assert_eq!(saves(), 1);
-    deliver(&hub, &other, &connect(&fronted[0])).await;
+    let late = Peer::new(9);
+    hub.accept(late.id, late.socket.clone());
+    gossip(&hub, &[&late]).await;
+    deliver(&hub, &late, &connect(&fronted[0])).await;
     assert_eq!(saves(), 1);
     let busy = CborValue::Text("busy".to_owned());
     let extra = [("presence/status".to_owned(), busy)].into_iter().collect();
