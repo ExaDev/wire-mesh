@@ -27,11 +27,11 @@ REQUIRE_PROOF_FOR_WRITES = "no"
 [durable_objects]
 bindings = [{ name = "HUB", class_name = "RelayHubDurableObject" }]
 
-# How often one address may open a connection or ask for the hub object's health, in each Cloudflare location. It leaves room for a site whose machines all connect again at once, as they do after a deploy. A refused client tries again later.
+# How often one address may open a connection or ask for the hub object's health, in each Cloudflare location. At this rate a whole day from one address in one location stays under half of the 100,000 requests a day an account on the Workers Free plan has. A site with more machines than this gets them all back over a few minutes after a deploy, since a refused client tries again later.
 [[ratelimits]]
 name = "CONNECT_LIMITER"
 namespace_id = "1001"
-simple = { limit = 120, period = 60 }
+simple = { limit = 30, period = 60 }
 
 # The web console, on the hub's own origin. The Worker runs first only for the paths it answers itself: "/", where a WebSocket upgrade must reach the Durable Object and not the console's index page, and the two health answers. Every other request is served as a static file without running the Worker.
 [assets]
