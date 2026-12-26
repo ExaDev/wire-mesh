@@ -2767,6 +2767,7 @@ dependencies = [
  "frost-ed25519",
  "futures-core",
  "minicbor",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
  "tokio",
