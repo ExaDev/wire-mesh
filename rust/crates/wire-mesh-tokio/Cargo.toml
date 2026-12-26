@@ -26,7 +26,7 @@ wire-mesh-domains = { path = "../wire-mesh-domains" }
 fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "40e90da7d2a3db60086acb404dfcbee41755589e" }
 fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "40e90da7d2a3db60086acb404dfcbee41755589e" }
 # Names the fabric revision above, since Cargo takes two revisions of one repository for two crates with different types.
-overwire = { git = "https://github.com/ExaDev/overwire.git", rev = "25cedb2d208e0e6892e0fe2d525694d9c1c0d795", optional = true }
+overwire = { git = "https://github.com/ExaDev/overwire.git", rev = "f0bd15a36405bdfe9913b38f02878c45001a6c2e", optional = true }
 async-trait.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
