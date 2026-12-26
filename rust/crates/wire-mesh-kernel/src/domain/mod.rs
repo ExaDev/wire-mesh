@@ -4,7 +4,9 @@
 pub mod advert_extension_policy;
 pub mod coordinator_election;
 pub mod cose;
+pub mod credential;
 pub mod data_sync;
+pub mod device_certificate;
 pub mod device_proof;
 pub mod erasure_coding;
 pub mod fault_report;
@@ -35,6 +37,11 @@ pub use advert_extension_policy::{
 };
 pub use coordinator_election::{
     is_supersedable_term, ClaimRefusal, CoordinatorClaim, CoordinatorElection, EvaluationOutcome,
+};
+pub use credential::{verify_direct, CredentialRefusal};
+pub use device_certificate::{
+    device_certificate_id, issue_device_certificate, verify_device_certificate, CertifiedDevice,
+    DEFAULT_CERTIFICATE_LIFETIME, MEMBER_DEVICE_CAPABILITY,
 };
 pub use device_proof::{hub_name, prove_device, verify_device_proof, DeviceProofRejection};
 pub use handshake::{negotiate, NegotiationResult, SUPPORTED_PROTOCOL_VERSION};

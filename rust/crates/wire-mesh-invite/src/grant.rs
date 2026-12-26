@@ -1,12 +1,10 @@
 //! Peer grants: one member's signed word that another may connect.
 
 use wire_mesh_kernel::domain::mint::{mint_capability_token, MintCapabilityToken, MintError};
-use wire_mesh_kernel::domain::RevocationCheck;
+use wire_mesh_kernel::domain::{verify_direct, CredentialRefusal, RevocationCheck};
 use wire_mesh_kernel::ports::{Clock, Identity};
 use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
-
-use crate::credential::{verify_direct, CredentialRefusal};
 
 /// The capability a peer grant carries (`conformance/spec/registry/core-capabilities.md`).
 pub const PEER_CONNECT_CAPABILITY: &str = "peer:connect";

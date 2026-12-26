@@ -1,11 +1,9 @@
 //! What a device certificate and a peer grant have in common: each is a capability token one key signed for another, which nobody can pass on.
 
-use wire_mesh_kernel::domain::{
-    verify_capability_token, RevocationCheck, TokenRejection, TokenVerdict,
-};
-use wire_mesh_kernel::ports::{Clock, Identity};
-use wire_mesh_kernel::wire::identity::DeviceId;
-use wire_mesh_kernel::wire::tokens::{CoseSign1, TokenClaims};
+use crate::domain::{verify_capability_token, RevocationCheck, TokenRejection, TokenVerdict};
+use crate::ports::{Clock, Identity};
+use crate::wire::identity::DeviceId;
+use crate::wire::tokens::{CoseSign1, TokenClaims};
 
 /// Why a certificate or a grant does not hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,7 +46,13 @@ impl std::fmt::Display for CredentialRefusal {
 impl std::error::Error for CredentialRefusal {}
 
 /// The claims of `token` once it verifies as `capability` over a `scope_kind` scope, signed for `bearer` by its issuer directly.
-pub(crate) async fn verify_direct(
+///
+/// `identity` lends its signature check and nothing of its own.
+///
+/// # Errors
+///
+/// [`CredentialRefusal`], naming the first check that failed.
+pub async fn verify_direct(
     identity: &dyn Identity,
     clock: &dyn Clock,
     revocations: &dyn RevocationCheck,
