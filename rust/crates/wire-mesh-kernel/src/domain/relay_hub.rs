@@ -5,7 +5,7 @@
 
 use core::future::poll_fn;
 use core::pin::Pin;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -371,7 +371,8 @@ struct HubState {
     device_order: Vec<String>,
     devices: HashMap<String, Registration>,
     connection_device: HashMap<u64, DeviceId>,
-    pairings: HashMap<u64, HashMap<String, HubConnection>>,
+    /// By device in an order of its own, so that a state exported before a restart and after it is the same.
+    pairings: HashMap<u64, BTreeMap<String, HubConnection>>,
     most_recent_pairing: HashMap<u64, HubConnection>,
     allowances: HashMap<u64, Allowance>,
     proofs: HashMap<u64, ConnectionProofs>,
