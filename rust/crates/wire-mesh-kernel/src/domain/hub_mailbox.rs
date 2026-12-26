@@ -213,19 +213,26 @@ impl HubMailbox {
 
     /// Notes that `devices` have announced themselves at `now_ms`, so that the log of one that has nothing new to write is not taken for abandoned.
     ///
+    /// It reads no log but theirs. A hub that sleeps between messages has none in memory when an announcement wakes it, and reading them all each time would cost far more than the announcement.
+    ///
     /// # Errors
     ///
     /// Propagates storage I/O failures from `KeyValueStorage`.
     pub async fn heard_from(&self, devices: &[DeviceId], now_ms: u64) -> Result<(), CoreError> {
         let mut writing = self.writing.lock().await;
-        let mut logs = match writing.take() {
-            Some(logs) => logs,
-            None => self.load(now_ms).await?,
-        };
-        for device in devices {
-            self.hear(&mut logs, device, now_ms).await?;
+        if let Some(mut logs) = writing.take() {
+            for device in devices {
+                self.hear(&mut logs, device, now_ms).await?;
+            }
+            *writing = Some(logs);
+            return Ok(());
         }
-        *writing = Some(logs);
+        for device in devices {
+            if let Some(log) = self.stored_log(device).await? {
+                self.hear(&mut Logs::from([(*device, log)]), device, now_ms)
+                    .await?;
+            }
+        }
         Ok(())
     }
 
@@ -292,11 +299,8 @@ impl HubMailbox {
             let Some(device) = device_of_bytes_key(&key) else {
                 continue;
             };
-            let info_key = log_info_key(&device);
-            let log = match self.storage.get(&info_key).await? {
-                Some(raw) => log_from_info(&raw).ok_or_else(|| {
-                    CoreError::Storage(format!("what is stored under {info_key} cannot be read"))
-                })?,
+            let log = match self.stored_log(&device).await? {
+                Some(log) => log,
                 None => {
                     let log = Log {
                         source: None,
@@ -310,6 +314,17 @@ impl HubMailbox {
             logs.insert(device, log);
         }
         Ok(logs)
+    }
+
+    /// What is stored about `device`'s log, or `None` when it has none or a version without this information wrote it.
+    async fn stored_log(&self, device: &DeviceId) -> Result<Option<Log>, CoreError> {
+        let info_key = log_info_key(device);
+        let Some(raw) = self.storage.get(&info_key).await? else {
+            return Ok(None);
+        };
+        log_from_info(&raw).map(Some).ok_or_else(|| {
+            CoreError::Storage(format!("what is stored under {info_key} cannot be read"))
+        })
     }
 
     async fn write_info(&self, device: &DeviceId, log: &Log) -> Result<(), CoreError> {
@@ -694,6 +709,63 @@ mod tests {
             .await
             .expect("handle");
         assert!(storage.keys("").await.expect("keys").is_empty());
+    }
+
+    /// Storage that cannot be listed.
+    struct Unlistable(Arc<MemoryStorage>);
+
+    #[async_trait::async_trait]
+    impl KeyValueStorage for Unlistable {
+        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, CoreError> {
+            self.0.get(key).await
+        }
+
+        async fn set(&self, key: &str, value: Vec<u8>) -> Result<(), CoreError> {
+            self.0.set(key, value).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), CoreError> {
+            self.0.delete(key).await
+        }
+
+        async fn keys(&self, _: &str) -> Result<Vec<String>, CoreError> {
+            Err(CoreError::Storage("listed".to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_announcement_to_a_hub_that_just_woke_reads_no_log_but_its_own() {
+        const NOW: u64 = 1_900_000_000_000;
+        let storage = Arc::new(MemoryStorage::new());
+        let key = log_info_key(&dev(1));
+        storage
+            .set(&key, NOW.to_string().into_bytes())
+            .await
+            .expect("set");
+        let woken = || {
+            HubMailbox::new(
+                Arc::new(Unlistable(Arc::clone(&storage))),
+                MailboxLimits::default(),
+            )
+        };
+        for (now_ms, heard_at_ms) in [
+            (NOW + HEARD_GRANULARITY_MS - 1, NOW),
+            (NOW + HEARD_GRANULARITY_MS, NOW + HEARD_GRANULARITY_MS),
+        ] {
+            woken()
+                .heard_from(&[dev(1), dev(2)], now_ms)
+                .await
+                .expect("heard without a listing");
+            assert_eq!(
+                storage.get(&key).await.expect("get"),
+                Some(heard_at_ms.to_string().into_bytes())
+            );
+        }
+        assert_eq!(
+            storage.get(&log_info_key(&dev(2))).await.expect("get"),
+            None,
+            "a device without a log gets none"
+        );
     }
 
     /// Storage that lets other tasks run before each operation, as one that does I/O does.
