@@ -564,9 +564,7 @@ async fn overlapping(meanwhile: impl FnOnce(&HibernatingHub<FakeSocket>, &Peer))
             inner: MemoryStorage::new(),
             gate: Arc::clone(&gate),
         }),
-        states: Arc::default(),
-        lines: Lines::default(),
-        required_for_writes: false,
+        ..Host::new()
     };
     let a = Peer::new(0);
     let hub = host.wake(&[&a]);
