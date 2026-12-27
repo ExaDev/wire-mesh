@@ -72,6 +72,8 @@ struct State {
     /// The end of the wait after its own last signature on a lease, before which it agrees to no other.
     waits_until: Option<Duration>,
     repeated: Option<Duration>,
+    /// Whether entries may have been agreed that this steward has not heard of, as while it was off.
+    behind: bool,
     removed: BTreeSet<DeviceId>,
 }
 
@@ -161,6 +163,7 @@ impl Steward {
                 wanted: Vec::new(),
                 waits_until: (!wait.is_zero()).then(|| now + wait),
                 repeated: None,
+                behind: true,
                 removed: BTreeSet::new(),
             }),
             terms,
@@ -274,6 +277,10 @@ impl Steward {
     pub async fn tick(&self, now: Duration) -> Result<Vec<Word>, StewardError> {
         let mut state = self.state.lock().await;
         let mut words = self.go_on(&mut state, now).await?;
+        if std::mem::take(&mut state.behind) {
+            let from = state.agreement.height();
+            words.push(Word::Ask { from });
+        }
         let due = state
             .repeated
             .is_none_or(|last| now >= last + self.timing.repeat);
@@ -298,6 +305,8 @@ impl Steward {
         }
         let last = state.standing.lease.map_or(0, |(number, _)| number);
         if ask.number > last {
+            // The host knows of an entry that this steward missed, and the next tick asks for it.
+            state.behind = true;
             return Err(GrantRefusal::NotYet.into());
         }
         let has_it = state.standing.lease == Some((ask.number, ask.holder));
@@ -339,9 +348,9 @@ impl Steward {
         Ok(words)
     }
 
-    async fn keep_stage(&self, state: &State) -> Result<(), StewardError> {
-        let said = state.agreement.own().cloned().collect::<Vec<_>>();
-        let stored = write_stage(state.agreement.height(), &state.agreement.stage, &said);
+    async fn keep_stage(&self, agreement: &Agreement) -> Result<(), StewardError> {
+        let said = agreement.own().cloned().collect::<Vec<_>>();
+        let stored = write_stage(agreement.height(), &agreement.stage, &said);
         Ok(self.storage.set(&stage_key(&self.name), stored).await?)
     }
 
@@ -389,19 +398,22 @@ impl Steward {
                 allows: &|entry| allowed.contains(&entry.hash()),
                 wanted: &state.wanted,
             };
-            let Some((round, says)) = state.agreement.next(&by) else {
+            // On a copy, which takes the place of the agreement only once it is in storage. Where signing or storage fails, or whoever called this gives up, nothing was said, and nothing is there to be repeated or counted that a restart would forget.
+            let mut agreement = state.agreement.clone();
+            let Some((round, says)) = agreement.next(&by) else {
+                state.agreement = agreement;
                 return Ok(words);
             };
             let claims = Claims {
                 terms: self.name,
-                height: state.agreement.height(),
+                height: agreement.height(),
                 round,
                 says,
             };
             let signed = Signed::sign(&*self.key, claims).await?;
-            state.agreement.hear(signed.clone(), &self.terms);
-            // It is kept before anyone hears it.
-            self.keep_stage(state).await?;
+            agreement.hear(signed.clone(), &self.terms);
+            self.keep_stage(&agreement).await?;
+            state.agreement = agreement;
             words.push(Word::Signed(signed));
         }
     }
