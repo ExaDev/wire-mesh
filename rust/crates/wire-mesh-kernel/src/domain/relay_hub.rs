@@ -130,6 +130,8 @@ pub enum AdvertRefusalReason {
     },
     /// Its device has proven itself to the hub, and this connection has not proven it speaks for the device.
     Unproven,
+    /// Its device is one of [`RelayHubOptions::banned`].
+    Banned,
 }
 
 /// An advert the hub did not take, or the first of those of one frame that it did not take because their connection was over its limits.
@@ -182,6 +184,8 @@ pub enum ProofRefusalReason {
     OverLimit,
     /// The proof does not hold.
     Rejected(DeviceProofRejection),
+    /// It holds, for one of [`RelayHubOptions::banned`].
+    Banned,
     /// It holds, and protects the device while this connection lasts, but the hub's record does not take the device.
     NotRemembered(Unrecorded),
 }
@@ -220,6 +224,8 @@ pub struct RelayHubOptions {
     /// What each connection but the uplink may gossip. An uplink announces a whole hub's devices: it may have as many as a session's directory holds, at any rate.
     pub advert_limits: AdvertLimits,
     pub extension_policy: Option<AdvertExtensionPolicy>,
+    /// Devices this hub does not announce, pair or keep a log of, whichever connection speaks for them. The connection itself stays open and is served for its other devices. A device id is a key anyone can make another of, so this ends the use of one identity and does not keep out whoever holds it.
+    pub banned: HashSet<DeviceId>,
     pub on_advert_refused: Option<AdvertRefusedHook>,
     pub mailbox: Option<HubMailbox>,
     pub on_mailbox_refused: Option<MailboxRefusedHook>,
@@ -238,6 +244,7 @@ impl RelayHubOptions {
             clock,
             advert_limits: AdvertLimits::default(),
             extension_policy: None,
+            banned: HashSet::new(),
             on_advert_refused: None,
             mailbox: None,
             on_mailbox_refused: None,
@@ -1079,6 +1086,10 @@ impl RelayHub {
                     return Ok(());
                 }
             };
+        if self.options.banned.contains(&device) {
+            self.report_proof(ProofRefusalReason::Banned);
+            return Ok(());
+        }
         self.record_proof(conn, device).await?;
         loop {
             let Some(held) = self.lock_state().take_ready(conn.id, &device) else {
@@ -1167,6 +1178,13 @@ impl RelayHub {
             });
         }
         for advert in offered {
+            if self.options.banned.contains(&advert.device) {
+                refused.push(AdvertRefusal {
+                    device: advert.device,
+                    reason: AdvertRefusalReason::Banned,
+                });
+                continue;
+            }
             if !is_admissible_length(advert) {
                 refused.push(AdvertRefusal {
                     device: advert.device,
@@ -1485,6 +1503,23 @@ impl RelayHub {
         let Some(mailbox) = &self.options.mailbox else {
             return Ok(());
         };
+        let of = match frame {
+            Frame::DataHave(have) => Some(have.peer),
+            Frame::DataRequest(request) => Some(request.peer),
+            Frame::DataEntries(entries) => Some(entries.peer),
+            Frame::DataReset(reset) => Some(reset.peer),
+            _ => None,
+        };
+        if of.is_some_and(|device| self.options.banned.contains(&device)) {
+            if let Some(cb) = &self.options.on_mailbox_refused {
+                let device = self.lock_state().connection_device.get(&conn.id).copied();
+                cb(MailboxRefusal {
+                    device,
+                    reason: MailboxRefusalReason::Banned,
+                });
+            }
+            return Ok(());
+        }
         let proving = self.proving.read().await;
         let written = match frame {
             Frame::DataHave(have) => Some(have.peer),
@@ -1603,9 +1638,14 @@ impl RelayHub {
         })
     }
 
-    /// Restores connections and pairings persisted from an earlier hub instance. Before the hub handles its next frame, a device that has proven itself is taken from every connection whose state does not say that it has proven the device.
+    /// Restores connections and pairings persisted from an earlier hub instance, without the devices that are banned here. A device two of them announced belongs to the one that announced it last, as its states need not have been persisted together. Before the hub handles its next frame, a device that has proven itself is taken from every connection whose state does not say that it has proven the device.
     pub fn restore_connections(&self, entries: &[RelayConnectionRestore]) {
         let now_ms = self.options.clock.now_unix_ms();
+        let banned = &self.options.banned;
+        let allowed = |devices: &[DeviceId]| -> Vec<DeviceId> {
+            let allowed = devices.iter().filter(|device| !banned.contains(*device));
+            allowed.copied().collect()
+        };
         let mut st = self.lock_state();
         st.restored_unchecked = true;
         let mut by_device: HashMap<String, HubConnection> = HashMap::new();
@@ -1617,19 +1657,36 @@ impl RelayHub {
                     entry.connection.id,
                     ConnectionProofs {
                         challenge: entry.state.challenge,
-                        devices: entry.state.proven_devices.clone(),
+                        devices: allowed(&entry.state.proven_devices),
                         source: entry.connection.conn.source(),
                         ..ConnectionProofs::default()
                     },
                 );
             }
-            if let Some(device) = entry.state.device {
+            let adverts: Vec<&PeerAdvert> = entry
+                .state
+                .adverts
+                .iter()
+                .filter(|advert| !banned.contains(&advert.device))
+                .collect();
+            let device = entry.state.device.filter(|device| !banned.contains(device));
+            let next = || adverts.first().map(|advert| advert.device);
+            if let Some(device) = device.or_else(next) {
                 st.connection_device.insert(entry.connection.id, device);
-                by_device.insert(device_id_to_hex(&device), entry.connection.clone());
             }
-            for advert in &entry.state.adverts {
+            for advert in adverts {
+                let key = device_id_to_hex(&advert.device);
+                let elsewhere = st
+                    .devices
+                    .get(&key)
+                    .filter(|reg| reg.connection.id != entry.connection.id);
+                if elsewhere
+                    .is_some_and(|reg| reg.advert.snapshot_seconds >= advert.snapshot_seconds)
+                {
+                    continue;
+                }
                 st.set_device_registration(
-                    device_id_to_hex(&advert.device),
+                    key,
                     Registration {
                         connection: entry.connection.clone(),
                         advert: advert.clone(),
@@ -1638,11 +1695,13 @@ impl RelayHub {
                 );
             }
         }
+        for (key, reg) in &st.devices {
+            by_device.insert(key.clone(), reg.connection.clone());
+        }
         for entry in entries {
-            for advert in &entry.state.adverts {
-                let key = device_id_to_hex(&advert.device);
+            if let Some(device) = st.connection_device.get(&entry.connection.id) {
                 by_device
-                    .entry(key)
+                    .entry(device_id_to_hex(device))
                     .or_insert_with(|| entry.connection.clone());
             }
         }
@@ -1852,6 +1911,148 @@ mod tests {
         let state = hub.export_connection(&client).expect("registered");
         assert_eq!(state.paired_devices, [behind[0].device]);
         assert_eq!(state.most_recent_device, Some(behind[0].device));
+    }
+
+    fn pair_with(target: &PeerAdvert) -> Frame {
+        Frame::RelayConnect(RelayConnectFrame {
+            target_device: target.device,
+            source_device: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_banned_device_is_neither_announced_paired_nor_proven() {
+        let [banned, other, client] = [(); 3].map(|()| NodeIdentity::generate_ed25519());
+        let refused = Arc::new(Mutex::new(Vec::new()));
+        let mut options = RelayHubOptions::new(
+            Arc::new(NodeIdentity::generate_ed25519()),
+            Arc::new(SystemClock),
+        );
+        options.banned = HashSet::from([*banned.device_id()]);
+        options.mailbox = Some(HubMailbox::new(
+            Arc::new(MemoryStorage::new()),
+            MailboxLimits::default(),
+        ));
+        let log = Arc::clone(&refused);
+        options.on_mailbox_refused = Some(Arc::new(move |refusal| {
+            log.lock().expect("refused").push(refusal.reason);
+        }));
+        let hub = RelayHub::new(options);
+        let hears = Recorded::default();
+        let gateway = hub.register_connection(Arc::new(Recorded::default()));
+        let client_connection = hub.register_connection(Arc::new(hears.clone()));
+        let adverts = [
+            make_advert(&banned, 10, None).await,
+            make_advert(&other, 10, None).await,
+        ];
+        gossip(&hub, &gateway, adverts.to_vec()).await;
+        assert_eq!(hears.adverts(), adverts[1..]);
+        let announced = make_advert(&client, 10, None).await;
+        gossip(&hub, &client_connection, vec![announced.clone()]).await;
+        for target in &adverts {
+            hub.on_frame(&client_connection, &pair_with(target))
+                .await
+                .expect("pair");
+        }
+        let state = hub.export_connection(&client_connection).expect("state");
+        assert_eq!(state.paired_devices, [adverts[1].device]);
+        hub.on_frame(&gateway, &have(&banned, 1))
+            .await
+            .expect("have");
+        assert_eq!(
+            *refused.lock().expect("refused"),
+            [MailboxRefusalReason::Banned]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ban_holds_for_connections_from_before_it() {
+        let [banned, other, client] = [(); 3].map(|()| NodeIdentity::generate_ed25519());
+        let adverts = [
+            make_advert(&banned, 10, None).await,
+            make_advert(&other, 10, None).await,
+        ];
+        let announced = make_advert(&client, 10, None).await;
+        let mut options = RelayHubOptions::new(
+            Arc::new(NodeIdentity::generate_ed25519()),
+            Arc::new(SystemClock),
+        );
+        options.banned = HashSet::from([*banned.device_id()]);
+        let hub = RelayHub::new(options);
+        let gateway = hub.register_connection(Arc::new(Recorded::default()));
+        let paired = hub.register_connection(Arc::new(Recorded::default()));
+        let state = |adverts: &[PeerAdvert], paired_devices: Vec<DeviceId>| RelayConnectionState {
+            device: adverts.first().map(|advert| advert.device),
+            adverts: adverts.to_vec(),
+            most_recent_device: paired_devices.first().copied(),
+            paired_devices,
+            challenge: Some([7; DEVICE_CHALLENGE_BYTES]),
+            proven_devices: adverts.iter().map(|advert| advert.device).collect(),
+        };
+        hub.restore_connections(&[
+            RelayConnectionRestore {
+                connection: gateway.clone(),
+                state: state(&adverts, vec![announced.device]),
+            },
+            RelayConnectionRestore {
+                connection: paired.clone(),
+                state: state(
+                    std::slice::from_ref(&announced),
+                    adverts.iter().map(|advert| advert.device).collect(),
+                ),
+            },
+        ]);
+        let kept = hub.export_connection(&gateway).expect("state");
+        assert_eq!(kept.device, Some(adverts[1].device));
+        assert_eq!(kept.adverts, adverts[1..]);
+        assert_eq!(kept.proven_devices, [adverts[1].device]);
+        let kept = hub.export_connection(&paired).expect("state");
+        assert_eq!(kept.paired_devices, [adverts[1].device]);
+        assert_eq!(kept.most_recent_device, None);
+    }
+
+    #[tokio::test]
+    async fn a_restored_device_belongs_to_whoever_announced_it_last() {
+        let (moved, client) = (
+            NodeIdentity::generate_ed25519(),
+            NodeIdentity::generate_ed25519(),
+        );
+        let (older, newer) = (
+            make_advert(&moved, 10, None).await,
+            make_advert(&moved, 11, None).await,
+        );
+        let announced = make_advert(&client, 10, None).await;
+        for newer_first in [false, true] {
+            let hub = plain_hub();
+            let [left, holds, peer] =
+                [(); 3].map(|()| hub.register_connection(Arc::new(Recorded::default())));
+            let entry = |connection: &HubConnection, advert: &PeerAdvert, paired_devices| {
+                RelayConnectionRestore {
+                    connection: connection.clone(),
+                    state: RelayConnectionState {
+                        device: Some(advert.device),
+                        adverts: vec![advert.clone()],
+                        paired_devices,
+                        most_recent_device: None,
+                        challenge: None,
+                        proven_devices: Vec::new(),
+                    },
+                }
+            };
+            let mut entries = vec![
+                entry(&left, &older, Vec::new()),
+                entry(&holds, &newer, vec![announced.device]),
+                entry(&peer, &announced, vec![newer.device]),
+            ];
+            if newer_first {
+                entries.swap(0, 1);
+            }
+            hub.restore_connections(&entries);
+            assert!(held(&hub, &left).is_empty());
+            assert_eq!(held(&hub, &holds), std::slice::from_ref(&newer));
+            let target = hub.lock_state().pairings[&peer.id][&device_id_to_hex(&newer.device)].id;
+            assert_eq!(target, holds.id);
+        }
     }
 
     #[tokio::test]
