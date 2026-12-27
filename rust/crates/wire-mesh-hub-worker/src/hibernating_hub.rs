@@ -74,7 +74,7 @@ pub trait HubSocket: Send + Sync + 'static {
 /// What a socket was found to keep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kept {
-    /// Nothing: it was accepted by a version that kept nothing until its client said which device it is.
+    /// Nothing: it was accepted by a version that kept nothing until its client said which device it is, or the hub closed it for a protocol error.
     Nothing,
     Value(CborValue),
     /// Something no hub this one knows of kept.
@@ -514,7 +514,10 @@ impl<S: HubSocket> HibernatingHub<S> {
             },
         };
         let Some(frame) = decoded else {
-            if let Err(error) = held.socket.close(CLOSE_PROTOCOL_ERROR, "protocol error") {
+            // The runtime may still hand the socket to the next hub until the client has answered, and it is no client by then.
+            let kept = held.socket.keep(None);
+            let closed = held.socket.close(CLOSE_PROTOCOL_ERROR, "protocol error");
+            for error in [kept, closed].into_iter().filter_map(Result::err) {
                 (self.report)(&error.to_string());
             }
             self.forget(id);
@@ -525,6 +528,19 @@ impl<S: HubSocket> HibernatingHub<S> {
             return Ok(());
         }
         self.hub.on_frame(&held.connection, &frame).await
+    }
+
+    /// Drops everything about a socket whose client is gone, and answers the client if it left by a close frame, as `was_clean` says.
+    ///
+    /// The runtime does not answer for a hibernating socket (<https://developers.cloudflare.com/durable-objects/best-practices/websockets/>). Without an answer the connection stays open as long as the object is in memory.
+    pub fn closed(&self, id: SocketId, was_clean: bool) {
+        let held = lock(&self.sockets).held.get(&id).cloned();
+        if let Some(held) = held.filter(|_| was_clean) {
+            if let Err(error) = held.socket.close(CLOSE_NORMAL, "") {
+                (self.report)(&error.to_string());
+            }
+        }
+        self.forget(id);
     }
 
     /// Drops everything about a socket that has closed or failed.

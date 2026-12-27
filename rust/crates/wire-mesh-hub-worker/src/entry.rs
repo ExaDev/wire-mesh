@@ -371,9 +371,11 @@ impl DurableObject for RelayHubDurableObject {
         socket: WebSocket,
         _code: usize,
         _reason: String,
-        _was_clean: bool,
+        was_clean: bool,
     ) -> Result<()> {
-        self.forget(&socket);
+        if let Some(id) = self.ids.release(&socket) {
+            self.hub.closed(id, was_clean);
+        }
         Ok(())
     }
 
