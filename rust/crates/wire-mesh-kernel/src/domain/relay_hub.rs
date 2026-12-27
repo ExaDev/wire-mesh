@@ -858,6 +858,10 @@ impl RelayHub {
             );
         }
         if let Some(device) = authenticated {
+            if self.options.banned.contains(&device) {
+                self.report_proof(ProofRefusalReason::Banned);
+                return Ok(());
+            }
             return self.record_proof(conn, device).await;
         }
         self.state_changed(conn);
@@ -1966,6 +1970,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_banned_device_its_transport_authenticated_is_not_recorded_as_proven() {
+        for banned in [false, true] {
+            let device = *NodeIdentity::generate_ed25519().device_id();
+            let (mut hub, proven) = proving_hub(ProvenLimits::default(), MailboxLimits::default());
+            if banned {
+                hub.options.banned = HashSet::from([device]);
+            }
+            let placed = Placed(Recorded::default(), None, Some(device));
+            let connection = hub.register_connection(Arc::new(placed));
+            hub.challenge(&connection).await.expect("challenge");
+            let recorded = proven.contains(&device).await.expect("contains");
+            assert_eq!(recorded, !banned);
+        }
+    }
+
+    #[tokio::test]
     async fn a_ban_holds_for_connections_from_before_it() {
         let [banned, other, client] = [(); 3].map(|()| NodeIdentity::generate_ed25519());
         let adverts = [
@@ -2188,9 +2208,9 @@ mod tests {
         ..ProvenLimits::default()
     };
 
-    /// A recorded connection that comes from somewhere.
+    /// A recorded connection that comes from somewhere, and whose transport may have authenticated its device.
     #[derive(Clone)]
-    struct Placed(Recorded, Option<SourceTag>);
+    struct Placed(Recorded, Option<SourceTag>, Option<DeviceId>);
 
     #[async_trait::async_trait]
     impl Connection for Placed {
@@ -2204,6 +2224,10 @@ mod tests {
 
         async fn close(&mut self) -> Result<(), CoreError> {
             Ok(())
+        }
+
+        fn peer_device_id(&self) -> Option<DeviceId> {
+            self.2
         }
 
         fn source(&self) -> Option<SourceTag> {
@@ -2221,7 +2245,7 @@ mod tests {
     impl Challenged {
         async fn by(hub: &RelayHub, source: Option<SourceTag>) -> Self {
             let sent = Recorded::default();
-            let connection = hub.register_connection(Arc::new(Placed(sent.clone(), source)));
+            let connection = hub.register_connection(Arc::new(Placed(sent.clone(), source, None)));
             hub.challenge(&connection).await.expect("challenge");
             let first = sent.0.lock().expect("frames").pop();
             let Some(Frame::DeviceChallenge(challenge)) = first else {
