@@ -153,6 +153,19 @@ impl Fields {
         usize::try_from(self.uint(key)?).map_err(|_| malformed(format!("{key} is too large")))
     }
 
+    /// Takes the `true` under `key`, if the map has it, and says whether it did. A map says that something is not so by leaving it out, which gives it one encoding.
+    ///
+    /// # Errors
+    ///
+    /// [`FieldError`], when it is not that.
+    pub fn flag(&mut self, key: &str) -> Result<bool, FieldError> {
+        match self.optional(key) {
+            None => Ok(false),
+            Some(CborValue::Bool(true)) => Ok(true),
+            Some(_) => Err(malformed(format!("{key} is there and is not true"))),
+        }
+    }
+
     /// Takes the list under `key`.
     ///
     /// # Errors

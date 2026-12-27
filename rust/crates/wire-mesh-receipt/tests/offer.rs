@@ -223,6 +223,38 @@ async fn an_offer_made_again_brings_the_signature_that_was_lost() {
     assert_eq!(dealings.lent().await.disputed, 0);
 }
 
+#[tokio::test]
+async fn a_requester_signs_no_second_receipt_when_the_host_makes_it_evidence() {
+    let dealings = Dealings::new(5, None).await;
+    let receipt = dealings.receipt(10, 5).await;
+    let request = receipt.claims().request.clone();
+    let hash = request.hash();
+    assert!(!dealings.offer(receipt).await.expect("offer").is_disputed());
+    let evidence =
+        Receipt::sign_as_evidence(&*dealings.host.device, None, request, NOW, NOW, card(5))
+            .await
+            .expect("sign");
+    let counts = dealings.offer(evidence.clone()).await.expect("offer");
+    assert_eq!(counts, evidence);
+    assert_eq!(dealings.judge.asked.load(Ordering::SeqCst), 1);
+    assert_eq!(dealings.lent().await, Tally::default());
+    let ledger = dealings.requester.ledger.ledger().await;
+    assert_eq!(ledger.receipt(&hash), Some(&evidence));
+}
+
+#[tokio::test]
+async fn evidence_is_signed_by_both_like_any_receipt() {
+    let dealings = Dealings::new(5, None).await;
+    let request = dealings.receipt(10, 5).await.claims().request.clone();
+    let evidence =
+        Receipt::sign_as_evidence(&*dealings.host.device, None, request, NOW, NOW, card(5))
+            .await
+            .expect("sign");
+    let settled = dealings.offer(evidence).await.expect("offer");
+    assert!(settled.is_evidence_only() && !settled.is_disputed());
+    assert_eq!(dealings.lent().await, Tally::default());
+}
+
 /// The first receipt never arrived, and the requester agrees to neither. Which of the two counts depends on their hashes, so it is tried often enough to see both.
 #[tokio::test]
 async fn a_correction_after_a_lost_offer_leaves_both_sides_with_one_balance() {

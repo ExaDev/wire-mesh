@@ -133,9 +133,13 @@ impl Entry {
         Ok(Entry { receipt, parties })
     }
 
-    /// Of two receipts for one request the one with the lower rank counts: one that both signed before one that only the host did, and then the one with the lower hash. Everyone who holds both therefore counts the same one.
-    pub(crate) fn rank(&self) -> (bool, [u8; 32]) {
-        (self.receipt.is_disputed(), self.receipt.hash())
+    /// Of two receipts for one request the one with the lower rank counts: one that is evidence only before any other, so that a host cannot take that back, then one that both signed before one that only the host did, and then the one with the lower hash. Everyone who holds both therefore counts the same one.
+    pub(crate) fn rank(&self) -> (bool, bool, [u8; 32]) {
+        (
+            !self.receipt.is_evidence_only(),
+            self.receipt.is_disputed(),
+            self.receipt.hash(),
+        )
     }
 }
 

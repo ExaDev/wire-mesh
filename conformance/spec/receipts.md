@@ -63,6 +63,7 @@ usage-receipt-claims = {
   started: uint,                    ; Unix ms, no later than the request's `expires`
   ended: uint,                      ; Unix ms, no earlier than `started`
   used: [* usage],                  ; as measured, whatever the request allows
+  ? evidence-only: true,            ; the host lends nothing by it
 }
 ```
 
@@ -85,10 +86,13 @@ A host MUST refuse a request that asks another device, that has expired by its o
 
 A balance is between two members, in each unit by itself: what the devices of each did for the other, and how much of that is disputed.
 
-1. At most one receipt counts for a request. One that both signed counts before one that only the host did, and then the one with the lower hash.
+1. At most one receipt counts for a request. One that is `evidence-only` counts before any that is not, then one that both signed before one that only the host did, and then the one with the lower hash.
 2. Every number in it counts up to the one in the request's `limits`, and what `limits` does not name counts for nothing. For storage each of the two numbers is limited, and then they are multiplied. This holds for a receipt both signed as well.
 3. A receipt that only the host signed counts, and what it counts for is **disputed**.
 4. A receipt between two devices of one member counts for nothing.
+5. An `evidence-only` receipt counts for nothing, so it also keeps every other receipt for its request from counting.
+
+A host marks its receipts `evidence-only` when it may lend nothing, as one whose hardware was paid for on terms that forbid it to earn by it. The mark is under the host's signature, so nobody can add it or take it off, and rule 1 keeps the host from claiming the work after all. The receipt still says what was used and is settled like any other. What the host's member uses of others is not marked and counts.
 
 A balance therefore follows from the set of receipts held and from nothing else. It does not fade with time, and no limit on what a member may owe keeps a receipt out of it: a rule of that kind would leave two members with different balances. A host that lost a receipt, or a member whose devices do not all hold the same ones, gets the same balance by taking the receipts that it lacks from anyone.
 
@@ -116,7 +120,7 @@ A host adds up the **points** of what each member used. An amount in one unit ma
 1. The receipt holds, and its two members are not the same one.
 2. The member whose device did the work is a member of the group. Someone outside it cannot say what a member used.
 3. The work ended no longer ago than `window`.
-4. It is the one that counts for its request, by rules 1 to 3 of a balance.
+4. It is the one that counts for its request, by the rules of a balance.
 
 Points order the requests that wait at a host and are nothing else. No balance is kept in them, nobody owes them, and what a member did for others takes none away. Hosts hold different receipts for as long as these take to spread, so two hosts can order the same requests differently. Members who sign receipts for work that was never done can move each other's place, which a group that keeps this order accepts.
 
@@ -141,6 +145,6 @@ usage-receipt-ok = {
 
 The requester MUST refuse an offer from any other device than the receipt's host (`not_the_host`), of a receipt for a request it did not make (`not_the_requester`), and of one that does not hold (`refused`). It answers bytes that are no receipt with `malformed`, and with `failed` when it could not keep what it was offered.
 
-It then keeps the receipt, also when it does not agree with it, for otherwise the two balances would differ. It signs the receipt when no receipt both signed counts for that request yet, everything in `used` is within the limits, and it agrees with what is stated by what it measured itself. It MUST store the receipt with its signature before the signature leaves the device, and MUST NOT sign two receipts for one request. Its answer is the receipt that counts for the request now, with both signatures or with the host's alone.
+It then keeps the receipt, also when it does not agree with it, for otherwise the two balances would differ. It signs the receipt when it holds none for that request that it signed before, everything in `used` is within the limits, and it agrees with what is stated by what it measured itself. It MUST store the receipt with its signature before the signature leaves the device, and MUST NOT sign two receipts for one request. Its answer is the receipt that counts for the request now, with both signatures or with the host's alone.
 
 The host takes that receipt into its own balance as it would any other. When another receipt of the host's goes on counting for the request, the host offers that one too, so that both hold it. An offer can be made again at any time: when the requester could not be reached, when its answer was lost, or, with another receipt for the same request, when the host finds that it had measured wrongly.
