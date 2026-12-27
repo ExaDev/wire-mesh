@@ -132,15 +132,18 @@ impl SqlStateStore {
     ///
     /// When the storage fails.
     pub fn source_key(&self) -> Result<Vec<u8>, CoreError> {
-        let drawn: [u8; SOURCE_KEY_BYTES] = rand::random();
-        self.run(
-            "INSERT INTO source_key (id, key) SELECT 0, ? WHERE NOT EXISTS (SELECT 1 FROM source_key)",
-            vec![SqlStorageValue::Blob(drawn.to_vec())],
-        )?;
         let rows = self.run("SELECT key FROM source_key", Vec::new())?;
         match rows.into_iter().flatten().next() {
             Some(SqlStorageValue::Blob(key)) => Ok(key),
-            _ => Err(unexpected()),
+            Some(_) => Err(unexpected()),
+            None => {
+                let drawn: [u8; SOURCE_KEY_BYTES] = rand::random();
+                self.run(
+                    "INSERT INTO source_key (id, key) VALUES (0, ?)",
+                    vec![SqlStorageValue::Blob(drawn.to_vec())],
+                )?;
+                Ok(drawn.to_vec())
+            }
         }
     }
 

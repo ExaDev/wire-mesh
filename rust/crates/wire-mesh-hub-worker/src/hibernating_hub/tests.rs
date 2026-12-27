@@ -21,7 +21,7 @@ use crate::mailbox_limits::{MAILBOX_LIMITS, PROVEN_LIMITS};
 
 const HUB: &str = "hub.example.com";
 /// What the hub reports when it refuses a frame for what its source has spent.
-const BEYOND_BUDGET: &str = "ignored a pairing or a proof beyond what a source may have saved";
+const BEYOND_BUDGET: &str = "ignored a pairing beyond what a source may have saved";
 
 const HUB_ADDRESS: &str = "wss://hub.example.com/";
 
@@ -35,7 +35,7 @@ struct Wire {
     closed: Option<u16>,
     kept: Option<Kept>,
     refuses_state: bool,
-    /// Whether it takes nothing but the number of a state, as if every state were too large.
+    /// Whether it takes no state, as if every one were too large, but only what stands for one.
     takes_numbers_only: bool,
     source: Option<SourceTag>,
 }
@@ -83,7 +83,9 @@ impl HubSocket for FakeSocket {
         let mut wire = self.wire();
         let size = state.map_or(0, |state| wire_mesh_kernel::wire::to_vec(state).len());
         let too_large = size > MAX_ATTACHMENT_BYTES
-            || wire.takes_numbers_only && state.and_then(stored_from_value).is_none();
+            || wire.takes_numbers_only
+                && state != Some(&unsaved_to_value())
+                && state.and_then(stored_from_value).is_none();
         if wire.refuses_state || too_large {
             return Err(CoreError::Transport("too large".to_owned()));
         }
@@ -889,7 +891,7 @@ async fn what_a_source_announces_and_proves_counts_against_its_budget() {
     deliver(&hub, &peer, &advert).await;
     assert_eq!(saves(), 1);
 
-    // Beyond the whole budget neither that nor a proof is stored.
+    // Beyond the whole budget neither that nor a proof is stored. The proof holds, and the next hub has the client connect again rather than forget it.
     spend_while(may_save);
     let another = Peer::new(0);
     let advert = another.advert(CanonicalMap::new()).await;
@@ -898,7 +900,109 @@ async fn what_a_source_announces_and_proves_counts_against_its_budget() {
     let proof = joined.proof(&peer.socket, HUB_ADDRESS).await;
     deliver(&hub, &peer, &proof).await;
     assert_eq!(saves(), 0);
-    assert_eq!(host.lines(), [BEYOND_BUDGET]);
+    assert!(host.lines().is_empty());
+    let state = hub.hub.export_connection(&hub_connection(&hub, &peer));
+    assert!(state
+        .expect("a state")
+        .proven_devices
+        .contains(&joined.device()));
+    host.wake(&[&peer]);
+    assert_eq!(peer.socket.wire().closed, Some(CLOSE_SERVICE_RESTART));
+}
+
+fn hub_connection(hub: &HibernatingHub<FakeSocket>, peer: &Peer) -> HubConnection {
+    lock(&hub.sockets).held[&peer.id].connection.clone()
+}
+
+/// A client whose state fits its socket pays for nothing, so what it does beyond its source's budget is all served.
+#[tokio::test]
+async fn a_small_client_proves_itself_whatever_its_source_has_spent() {
+    let host = Host::new();
+    let source = SourceTag::of([192, 0, 2, 1].into());
+    let peer = Peer::new(0);
+    peer.socket.wire().source = Some(source);
+    let spent = host.clock.now_unix_ms() * 2;
+    host.states.set_even_at(source, spent).expect("spend");
+    let hub = host.wake(&[]);
+    open(&hub, &peer).await;
+    gossip(&hub, &[&peer]).await;
+    prove(&hub, &peer).await;
+    let woken = host.wake(&[&peer]);
+    let state = woken.hub.export_connection(&hub_connection(&woken, &peer));
+    assert_eq!(state.expect("a state").proven_devices, [peer.device()]);
+    assert_eq!(peer.socket.wire().closed, None);
+}
+
+/// Pairs while both states fit their sockets, which is free, has the others grow and leaves. That a pairing ended is not worth a row.
+#[tokio::test]
+async fn a_client_that_leaves_has_nothing_saved_for_those_it_was_paired_with() {
+    let host = Host::new();
+    let source = |last| Some(SourceTag::of([192, 0, 2, last].into()));
+    let leaver = Peer::new(0);
+    leaver.socket.wire().source = source(1);
+    let others: Vec<Peer> = (1..=20).map(Peer::new).collect();
+    for other in &others {
+        other.socket.wire().source = source(2);
+    }
+    let everyone: Vec<&Peer> = std::iter::once(&leaver).chain(&others).collect();
+    let hub = host.wake(&everyone);
+    gossip(&hub, &everyone).await;
+    let saves = || host.states.saves.swap(0, Ordering::Relaxed);
+    for other in &others {
+        deliver(&hub, &leaver, &connect(other)).await;
+    }
+    assert_eq!(saves(), 0);
+    let later = 1_861_833_601;
+    for other in &others {
+        other.socket.wire().takes_numbers_only = true;
+        let advert = other.advert_at(later, CanonicalMap::new()).await;
+        deliver(&hub, other, &advert).await;
+    }
+    assert_eq!(saves(), others.len() as u64);
+    hub.forget(leaver.id);
+    assert_eq!(saves(), 0);
+
+    // It comes back without the pairings, and the next hub does not give it those the others were stored with.
+    let back = Peer {
+        socket: FakeSocket::default(),
+        ..leaver
+    };
+    hub.accept(back.id, back.socket.clone());
+    let advert = back.advert_at(later, CanonicalMap::new()).await;
+    deliver(&hub, &back, &advert).await;
+    let everyone: Vec<&Peer> = std::iter::once(&back).chain(&others).collect();
+    let woken = host.wake(&everyone);
+    quiet(&everyone);
+    deliver(&woken, &others[0], &data(Some(&back), None)).await;
+    assert!(back.socket.frames().is_empty());
+
+    // It can pair with them again.
+    deliver(&woken, &back, &connect(&others[0])).await;
+    deliver(&woken, &others[0], &data(Some(&back), None)).await;
+    assert_eq!(back.socket.frames(), [data(Some(&back), Some(&others[0]))]);
+}
+
+/// A device goes from one large connection to another and back within a minute.
+#[tokio::test]
+async fn a_device_that_moved_and_came_back_is_restored_where_it_is() {
+    let host = Host::new();
+    let gateways = [Peer::new(0), Peer::new(1)];
+    let (moves, client) = (Peer::new(0), Peer::new(2));
+    let everyone = [&gateways[0], &gateways[1], &client];
+    let hub = host.wake(&everyone);
+    for gateway in &gateways {
+        gateway.socket.wire().takes_numbers_only = true;
+    }
+    gossip(&hub, &everyone).await;
+    for (at, second) in [(0, 1), (1, 2), (0, 3)] {
+        let advert = moves.advert_at(1_861_833_600 + second, CanonicalMap::new());
+        deliver(&hub, &gateways[at], &advert.await).await;
+    }
+    let woken = host.wake(&everyone);
+    quiet(&everyone);
+    deliver(&woken, &client, &connect(&moves)).await;
+    assert_eq!(gateways[0].socket.frames().len(), 1);
+    assert!(gateways[1].socket.frames().is_empty());
 }
 
 #[tokio::test]
