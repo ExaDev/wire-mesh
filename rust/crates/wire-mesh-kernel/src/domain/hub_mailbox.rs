@@ -106,6 +106,8 @@ pub enum MailboxRefusalReason {
     UnregisteredSender,
     /// The writer has not proven it speaks for the log's device, and must.
     Unproven,
+    /// The hub's operator has banned the log's device.
+    Banned,
     LogLimit,
     /// As many logs as may come from the sender's source were started from it.
     SourceLimit,
@@ -123,6 +125,7 @@ impl MailboxRefusalReason {
             MailboxRefusalReason::NotTheOwner => "not-the-owner",
             MailboxRefusalReason::UnregisteredSender => "unregistered-sender",
             MailboxRefusalReason::Unproven => "unproven",
+            MailboxRefusalReason::Banned => "banned",
             MailboxRefusalReason::LogLimit => "log-limit",
             MailboxRefusalReason::SourceLimit => "source-limit",
             MailboxRefusalReason::SizeLimit => "size-limit",
