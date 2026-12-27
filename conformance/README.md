@@ -120,7 +120,16 @@ The outcomes are written by hand from the rules, never produced by an implementa
 
 The outcomes are written by hand from the rules, never produced by an implementation.
 
-The Rust binary checks every file: the round trip of each, `adverts.v1.json`'s extra fields, and each section named above, which it runs against `wire-mesh-kernel`, `wire-mesh-tokio` and `wire-mesh-group`. It fails on any section it does not read.
+## receipts.v1.json
+
+`receipts.v1.json` pins the receipts of what one member used of another's and the balance they make (`conformance/spec/receipts.md`). Its top-level `vectors` are receipts, each holding the request it is for, signed with fixed keys by a program that shares no code with an implementation. Some do not hold. The `receipts` section holds:
+
+- `claims`: for each receipt, its payload written out and the hash of the payload.
+- `cases`: the names of the `receipts` that a `member` and an `other` hold, those the member refuses, each with the reason, and what the member `lent` to the other and `borrowed` from it. An amount has its `unit`, the model or hardware it is `of` (`null` for storage), the `total` and the part that is `disputed`, both as decimal text because a product of two numbers can be larger than JSON readers hold exactly. The other has the same balance with the two sides swapped, and the order of the receipts changes neither.
+
+The outcomes are written by hand from the rules, never produced by an implementation.
+
+The Rust binary checks every file: the round trip of each, `adverts.v1.json`'s extra fields, and each section named above, which it runs against `wire-mesh-kernel`, `wire-mesh-tokio`, `wire-mesh-group` and `wire-mesh-receipt`. It fails on any section it does not read.
 
 ## Changing the specification or the vectors
 

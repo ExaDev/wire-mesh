@@ -1,0 +1,33 @@
+[package]
+name = "wire-mesh-receipt"
+description = "Usage receipts: what a request may use at most, what was used, signed by both sides, and the balance between two members in each unit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+
+[features]
+default = ["sessions"]
+# Offers a receipt to the requester over a session and answers such an offer. A program that only keeps receipts goes without it and the transports it brings.
+sessions = ["dep:wire-mesh-tokio"]
+
+[dependencies]
+async-trait = { workspace = true }
+wire-mesh-kernel = { path = "../wire-mesh-kernel", features = ["cbor"] }
+wire-mesh-tokio = { path = "../wire-mesh-tokio", optional = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+wire-mesh-tokio = { path = "../wire-mesh-tokio" }
+
+[[test]]
+name = "offer"
+required-features = ["sessions"]
+
+[lints]
+workspace = true

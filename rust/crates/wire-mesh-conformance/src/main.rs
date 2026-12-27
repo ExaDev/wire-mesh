@@ -45,6 +45,7 @@ use wire_mesh_kernel::wire::tokens::{CoseSign1, TokenClaims};
 use wire_mesh_kernel::wire::transport::{peer_advert_signing_input, PeerAdvert};
 use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
 use wire_mesh_kernel::wire::{decode_frame, encode_frame, minicbor};
+use wire_mesh_receipt::Receipt;
 
 mod bulk;
 mod coordinator_election;
@@ -59,11 +60,12 @@ mod introspection;
 mod mint;
 mod mint_notice;
 mod obj;
+mod receipts;
 mod room_params;
 mod specification;
 
 /// The vector files this binary checks, each with the top-level keys it reads.
-const CONSUMED: [&str; 17] = [
+const CONSUMED: [&str; 18] = [
     "frames.v1.json",
     "handshake.v1.json",
     "tokens.v1.json",
@@ -81,6 +83,7 @@ const CONSUMED: [&str; 17] = [
     GROUPS_FILE,
     FRESHNESS_FILE,
     GRANTS_FILE,
+    RECEIPTS_FILE,
 ];
 
 /// The vector file whose `bulk` section [`bulk`] checks.
@@ -119,11 +122,14 @@ const FRESHNESS_FILE: &str = "freshness.v1.json";
 /// The vector file whose `grants` section [`grants`] checks.
 const GRANTS_FILE: &str = "grants.v1.json";
 
+/// The vector file whose `receipts` section [`receipts`] checks.
+const RECEIPTS_FILE: &str = "receipts.v1.json";
+
 /// The top-level keys every consumed file may carry: the ones `validate_vector_file` reads.
 const CONSUMED_KEYS: [&str; 3] = ["protocol_version", "description", "vectors"];
 
 /// The top-level section a file carries besides the shared keys, with the file that carries it.
-const SECTIONS: [(&str, &str); 12] = [
+const SECTIONS: [(&str, &str); 13] = [
     (BULK_FILE, "bulk"),
     (MINT_FILE, "mint"),
     (ELECTION_FILE, "coordinator_election"),
@@ -136,6 +142,7 @@ const SECTIONS: [(&str, &str); 12] = [
     (GROUPS_FILE, "groups"),
     (FRESHNESS_FILE, "freshness"),
     (GRANTS_FILE, "grants"),
+    (RECEIPTS_FILE, "receipts"),
 ];
 
 /// Vector files this binary does not check yet, each with the issue that tracks checking it. The run reports them as not consumed and fails if a file is missing from here and from [`CONSUMED`].
@@ -293,6 +300,9 @@ async fn main() {
                     freshness::check_section(section, &wires, &specification).await
                 }
                 (GRANTS_FILE, _) => grants::check_section(section, &wires, &specification).await,
+                (RECEIPTS_FILE, _) => {
+                    receipts::check_section(section, &wires, &specification).await
+                }
                 (INTROSPECTION_FILE, _) => introspection::check_section(section, &wires).await,
                 _ => unreachable!("{file} is in SECTIONS with no check of its {section_key}"),
             };
@@ -452,6 +462,7 @@ fn check_against_specification(
         GROUPS_FILE => specification.check("group-record", &wire),
         FRESHNESS_FILE => specification.check(freshness::Offered::decode(&wire)?.rule(), &wire),
         GRANTS_FILE => specification.check(grants::Vectored::decode(&wire)?.rule(), &wire),
+        RECEIPTS_FILE => specification.check("usage-receipt", &wire),
         _ => {
             let kind = specification.check_frame(&wire)?;
             covered.insert(kind.to_owned());
@@ -488,6 +499,10 @@ async fn check_vector(file: &str, vector: Vector, verifier: &NodeIdentity) -> Re
         GRANTS_FILE => {
             let vectored = grants::Vectored::decode(&expected)?;
             report_first_divergence(&expected, &vectored.encode())?;
+        }
+        RECEIPTS_FILE => {
+            let receipt = Receipt::decode(&expected).map_err(|e| format!("decode failed: {e}"))?;
+            report_first_divergence(&expected, &receipt.encode())?;
         }
         GROUPS_FILE => {
             let record = Record::decode(&expected).map_err(|e| format!("decode failed: {e}"))?;
