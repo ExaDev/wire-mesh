@@ -214,7 +214,19 @@ pub type ProofRefusedHook = Arc<dyn Fn(ProofRefusalReason) + Send + Sync>;
 pub type AdvertRefusedHook = Arc<dyn Fn(AdvertRefusal) + Send + Sync>;
 pub type MailboxRefusedHook = Arc<dyn Fn(MailboxRefusal) + Send + Sync>;
 pub type ConnectionStateHook = Arc<dyn Fn(&HubConnection) + Send + Sync>;
-pub type PairingHook = Arc<dyn Fn(&HubConnection) -> bool + Send + Sync>;
+pub type PairingHook = Arc<dyn Fn(&Pairing) -> bool + Send + Sync>;
+
+/// A pairing that a relay-connect asks for.
+#[derive(Clone)]
+pub struct Pairing {
+    /// The connection the relay-connect came over.
+    pub from: HubConnection,
+    /// The device of that connection it is for.
+    pub initiator: DeviceId,
+    /// The connection of the device it names.
+    pub to: HubConnection,
+    pub target: DeviceId,
+}
 
 /// Construction options for [`RelayHub`].
 #[derive(Clone)]
@@ -233,7 +245,7 @@ pub struct RelayHubOptions {
     /// Without it no connection is challenged, and one speaks for the first device it announces.
     pub device_proof: Option<DeviceProofOptions>,
     pub on_proof_refused: Option<ProofRefusedHook>,
-    /// Asked before a relay-connect of the given connection, held for a proof or not, pairs it with another. If it says no, the relay-connect is ignored: to its client it is one that got no answer. When it says yes and a pairing is made, [`Self::on_connection_state_changed`] is called for both ends before it is asked again.
+    /// Asked before a relay-connect, held for a proof or not, pairs two connections, also when they are paired already. If it says no, the relay-connect is ignored: to its client it is one that got no answer. If it says yes, [`Self::on_connection_state_changed`] is called for the connection the relay-connect came over and then for the other, with nothing awaited from the question on. Only where frames are handled on several threads can either end be gone by then, and then neither call is made.
     pub may_pair: Option<PairingHook>,
     pub on_connection_state_changed: Option<ConnectionStateHook>,
 }
@@ -749,6 +761,21 @@ impl HubState {
                 .filter(|reg| reg.connection.id == conn_id)
                 .map(|_| *device),
         }
+    }
+
+    /// The pairing that `rc` asks for, or `None` when it can make none.
+    fn pairing_asked_for(&self, conn: &HubConnection, rc: &RelayConnectFrame) -> Option<Pairing> {
+        let target = self.devices.get(&device_id_to_hex(&rc.target_device))?;
+        let to = &target.connection;
+        if to.id == conn.id || self.uplink.as_ref().is_some_and(|u| u.id == conn.id) {
+            return None;
+        }
+        Some(Pairing {
+            from: conn.clone(),
+            initiator: self.initiator_of(conn.id, rc.source_device.as_ref())?,
+            to: to.clone(),
+            target: target.advert.device,
+        })
     }
 }
 
@@ -1381,45 +1408,41 @@ impl RelayHub {
         conn: &HubConnection,
         rc: &RelayConnectFrame,
     ) -> Result<(), CoreError> {
-        if self.options.may_pair.as_ref().is_some_and(|may| !may(conn)) {
-            return Ok(());
+        if let Some(may_pair) = &self.options.may_pair {
+            // Asked without the lock, so that the hook may ask the hub something.
+            let asked = self.lock_state().pairing_asked_for(conn, rc);
+            if asked.is_none_or(|pairing| !may_pair(&pairing)) {
+                return Ok(());
+            }
         }
-        let planned = {
+        let (target, frame) = {
             let mut st = self.lock_state();
-            let target_key = device_id_to_hex(&rc.target_device);
-            let Some(reg) = st.devices.get(&target_key).cloned() else {
+            let Some(pairing) = st.pairing_asked_for(conn, rc) else {
                 return Ok(());
             };
-            if reg.connection.id == conn.id {
-                return Ok(());
-            }
-            let Some(initiator) = st.initiator_of(conn.id, rc.source_device.as_ref()) else {
-                return Ok(());
-            };
-            if st.uplink.as_ref().is_some_and(|u| u.id == conn.id) {
-                return Ok(());
-            }
-            st.add_pairing(conn, &initiator, &reg.connection, &reg.advert.device);
-            let frame = if st
-                .uplink
-                .as_ref()
-                .is_some_and(|u| u.id == reg.connection.id)
-            {
+            let Pairing {
+                initiator,
+                to,
+                target,
+                ..
+            } = pairing;
+            st.add_pairing(conn, &initiator, &to, &target);
+            let frame = if st.uplink.as_ref().is_some_and(|u| u.id == to.id) {
                 Frame::RelayConnect(RelayConnectFrame {
-                    target_device: reg.advert.device,
+                    target_device: target,
                     source_device: Some(initiator),
                 })
             } else {
                 Frame::RelayInbound(RelayInboundFrame {
                     source_device: initiator,
-                    target_device: Some(reg.advert.device),
+                    target_device: Some(target),
                 })
             };
-            (reg.connection, frame)
+            (to, frame)
         };
         self.state_changed(conn);
-        self.state_changed(&planned.0);
-        forward(&planned.0, planned.1).await;
+        self.state_changed(&target);
+        forward(&target, frame).await;
         Ok(())
     }
 
@@ -1649,7 +1672,7 @@ impl RelayHub {
         })
     }
 
-    /// Restores connections and pairings persisted from an earlier hub instance, without the devices that are banned here. A device two of them announced belongs to the one that announced it last, as its states need not have been persisted together. For the same reason a pairing that only one of its ends has is not restored: it ended, and the other end was persisted since. Before the hub handles its next frame, a device that has proven itself is taken from every connection whose state does not say that it has proven the device.
+    /// Restores connections and pairings persisted from an earlier hub instance, without the devices that are banned here. A device two of them announced belongs to the one that announced it last, as its states need not have been persisted together. For the same reason two connections of which only one has a pairing with the other are not paired: it ended, and the other was persisted since. A state does not say which of its own devices a pairing is of, so while two connections share one pairing, another of theirs that ended can come back with it. Before the hub handles its next frame, a device that has proven itself is taken from every connection whose state does not say that it has proven the device.
     pub fn restore_connections(&self, entries: &[RelayConnectionRestore]) {
         let now_ms = self.options.clock.now_unix_ms();
         let banned = &self.options.banned;
@@ -2131,6 +2154,54 @@ mod tests {
                 assert_eq!(state.paired_devices.len(), usize::from(both));
                 assert_eq!(state.most_recent_device.is_some(), both);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pairing_is_asked_for_when_it_can_be_made_and_then_both_ends_change() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let answer = Arc::new(Mutex::new(false));
+        let identity = Arc::new(NodeIdentity::generate_ed25519());
+        let mut options = RelayHubOptions::new(identity, Arc::new(SystemClock));
+        let (log, may) = (Arc::clone(&events), Arc::clone(&answer));
+        options.may_pair = Some(Arc::new(move |pairing| {
+            let ends = (pairing.from.id(), pairing.to.id());
+            let devices = (pairing.initiator, pairing.target);
+            let mut log = log.lock().expect("events");
+            log.push(format!("asked {ends:?} {devices:?}"));
+            *may.lock().expect("answer")
+        }));
+        let log = Arc::clone(&events);
+        options.on_connection_state_changed = Some(Arc::new(move |connection| {
+            let mut log = log.lock().expect("events");
+            log.push(format!("changed {}", connection.id()));
+        }));
+        let hub = RelayHub::new(options);
+        let [from, to] = [(); 2].map(|()| hub.register_connection(Arc::new(Recorded::default())));
+        let adverts = adverts_of(3).await;
+        let [initiator, target, unknown] = [0, 1, 2].map(|at| adverts[at].device);
+        gossip(&hub, &from, adverts[..1].to_vec()).await;
+        gossip(&hub, &to, adverts[1..2].to_vec()).await;
+        events.lock().expect("events").clear();
+        let asked = format!("asked {:?} {:?}", (from.id(), to.id()), (initiator, target));
+        let changed = [&from, &to].map(|end| format!("changed {}", end.id()));
+        // Neither a device nobody announced nor one of its own can be paired with.
+        for (target_device, may_pair, expected) in [
+            (unknown, true, vec![]),
+            (initiator, true, vec![]),
+            (target, false, vec![asked.clone()]),
+            (target, true, [vec![asked], changed.to_vec()].concat()),
+        ] {
+            *answer.lock().expect("answer") = may_pair;
+            let connect = Frame::RelayConnect(RelayConnectFrame {
+                target_device,
+                source_device: None,
+            });
+            hub.on_frame(&from, &connect).await.expect("connect");
+            let events = std::mem::take(&mut *events.lock().expect("events"));
+            assert_eq!(events, expected);
+            let state = hub.export_connection(&from).expect("a state");
+            assert_eq!(state.paired_devices.is_empty(), expected.len() < 2);
         }
     }
 
