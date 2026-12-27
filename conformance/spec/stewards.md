@@ -84,7 +84,7 @@ Two things differ from the paper, and neither touches what its proof of safety r
 
 A steward MUST store what it signs, with the round, the step and the entry it is locked on, before the signature leaves its device. One that signs from a restored old copy of its store may vote against itself, and counts as dishonest.
 
-**Hearing of it later.** `steward-ask` asks for the entries agreed from a height on. The answer is a `steward-decided` for each, with the answerer's own vote in the phase `agreed`, at round 0. A receiver takes an entry as agreed on either of these:
+**Hearing of it later.** `steward-ask` asks for the entries agreed from a height on. A steward that starts anew SHOULD ask, and so SHOULD one that a host asks for a grant of a lease it does not know, because a job may need its word while another steward is away. The answer is a `steward-decided` for each, with the answerer's own vote in the phase `agreed`, at round 0. A receiver takes an entry as agreed on either of these:
 
 1. 2f+1 stewards that were not removed voted for it in the phase `precommit` of one round, or
 2. f+1 stewards that were not removed voted for it in the phase `agreed`, since one of them is honest.

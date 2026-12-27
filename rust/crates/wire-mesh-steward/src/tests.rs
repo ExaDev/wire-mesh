@@ -7,7 +7,7 @@ use std::time::Duration;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity};
-use wire_mesh_kernel::ports::Identity;
+use wire_mesh_kernel::ports::{CoreError, Identity, KeyValueStorage};
 use wire_mesh_kernel::wire::identity::DeviceId;
 
 use crate::message::{Claims, Phase, Says, Signed};
@@ -292,10 +292,8 @@ async fn with_one_steward_off_a_job_is_leased_and_leased_again_and_an_old_result
             assert!(!table.granted(&ask).await);
         }
 
-        // The one that was off hears of it all when it is back.
+        // The one that was off asks for it all when it is back.
         table.switch_on(off).await;
-        let ask = Word::Ask { from: 0 };
-        table.send(off, &[ask]);
         table.pass(SOON).await;
         assert_eq!(table.all_agreed().await.len(), 4);
     }
@@ -464,7 +462,6 @@ async fn an_entry_agreed_with_a_steward_removed_since_is_learned_from_those_left
     for name in &names[..3] {
         table.steward(*name).exclude(removed).await;
     }
-    table.send(late, &[Word::Ask { from: 0 }]);
     table.pass(SOON).await;
     assert_eq!(table.agreed(late).await, [lease(1, A)]);
     let log = table.steward(late).log().await;
@@ -506,6 +503,85 @@ async fn the_old_stewards_sign_nothing_after_a_handover() {
     let opened = opened.await.expect("open");
     assert_eq!(opened.next_lease(table.now + WAIT - TICK).await, (1, false));
     assert_eq!(opened.next_lease(table.now + WAIT).await, (1, true));
+}
+
+/// Storage that takes nothing while it is told to fail.
+#[derive(Default)]
+struct Failing {
+    kept: MemoryStorage,
+    fails: Mutex<bool>,
+}
+
+#[async_trait::async_trait]
+impl KeyValueStorage for Failing {
+    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, CoreError> {
+        self.kept.get(key).await
+    }
+
+    async fn set(&self, key: &str, value: Vec<u8>) -> Result<(), CoreError> {
+        if *self.fails.lock().expect("lock") {
+            return Err(CoreError::Storage("it is full".to_owned()));
+        }
+        self.kept.set(key, value).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), CoreError> {
+        self.kept.delete(key).await
+    }
+
+    async fn keys(&self, prefix: &str) -> Result<Vec<String>, CoreError> {
+        self.kept.keys(prefix).await
+    }
+}
+
+/// What a steward could not store it has not said, neither at once nor when it repeats what it said. After a restart it may then say something else.
+#[tokio::test]
+async fn a_steward_says_nothing_that_it_could_not_store() {
+    let table = Table::new(4, 8).await;
+    let first = table.names()[0];
+    let seat = &table.seats[&first];
+    let storage = Arc::new(Failing::default());
+    let open = || {
+        Steward::open(
+            table.terms.clone(),
+            Timing::default(),
+            Arc::clone(&seat.key) as Arc<dyn Identity>,
+            Arc::clone(&storage) as _,
+            Arc::clone(&seat.judge) as _,
+            table.now,
+            Duration::ZERO,
+        )
+    };
+    let signed = |words: &[Word]| words.iter().any(|word| matches!(word, Word::Signed(_)));
+    let steward = open().await.expect("open");
+    *storage.fails.lock().expect("lock") = true;
+    // It is its turn, so it would propose and vote.
+    let wanted = steward.want(lease(1, A), table.now).await;
+    assert!(matches!(wanted, Err(StewardError::Core(_))), "{wanted:?}");
+    for later in 0..4 {
+        let words = steward.tick(table.now + later * TICK * 4).await;
+        assert!(!words.is_ok_and(|words| signed(&words)));
+    }
+    *storage.fails.lock().expect("lock") = false;
+    let steward = open().await.expect("open");
+    let words = steward.want(lease(1, B), table.now).await.expect("want");
+    assert!(signed(&words));
+    let kept = storage.keys("").await.expect("keys");
+    assert_eq!(kept.len(), 1, "{kept:?}");
+}
+
+/// One that missed a lease while it was off is needed for its grants once another is off, and has asked for it by then.
+#[tokio::test]
+async fn a_steward_that_comes_back_grants_a_lease_it_missed() {
+    let mut table = Table::new(4, 9).await;
+    let names = table.names();
+    table.switch_off(names[0]);
+    table.lease(1, A).await;
+    table.switch_on(names[0]).await;
+    table.pass(2 * TICK).await;
+    table.switch_off(names[1]);
+    let ask = table.ask(1, A);
+    assert!(table.granted(&ask).await);
 }
 
 /// Stewards that are switched off and on at any moment never vote against what they said before.
@@ -558,6 +634,10 @@ async fn a_host_that_may_not_have_the_job_gets_no_lease_and_loses_the_one_it_has
 async fn a_word_is_read_as_it_was_written_and_a_changed_one_is_not_taken() {
     let table = Table::new(4, 7).await;
     let names = table.names();
+    // The first tick asks for what was missed.
+    let steward = table.steward(names[1]);
+    let first = steward.tick(table.now).await.expect("tick");
+    assert_eq!(first, [Word::Ask { from: 0 }]);
     let says = Says::Vote {
         phase: Phase::Precommit,
         entry: None,
