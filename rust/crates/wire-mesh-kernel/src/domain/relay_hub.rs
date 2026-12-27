@@ -214,6 +214,7 @@ pub type ProofRefusedHook = Arc<dyn Fn(ProofRefusalReason) + Send + Sync>;
 pub type AdvertRefusedHook = Arc<dyn Fn(AdvertRefusal) + Send + Sync>;
 pub type MailboxRefusedHook = Arc<dyn Fn(MailboxRefusal) + Send + Sync>;
 pub type ConnectionStateHook = Arc<dyn Fn(&HubConnection) + Send + Sync>;
+pub type PairingHook = Arc<dyn Fn(&HubConnection) -> bool + Send + Sync>;
 
 /// Construction options for [`RelayHub`].
 #[derive(Clone)]
@@ -232,6 +233,8 @@ pub struct RelayHubOptions {
     /// Without it no connection is challenged, and one speaks for the first device it announces.
     pub device_proof: Option<DeviceProofOptions>,
     pub on_proof_refused: Option<ProofRefusedHook>,
+    /// Asked before a relay-connect of the given connection, held for a proof or not, pairs it with another. If it says no, the relay-connect is ignored: to its client it is one that got no answer. When it says yes and a pairing is made, [`Self::on_connection_state_changed`] is called for both ends before it is asked again.
+    pub may_pair: Option<PairingHook>,
     pub on_connection_state_changed: Option<ConnectionStateHook>,
 }
 
@@ -250,6 +253,7 @@ impl RelayHubOptions {
             on_mailbox_refused: None,
             device_proof: None,
             on_proof_refused: None,
+            may_pair: None,
             on_connection_state_changed: None,
         }
     }
@@ -1377,6 +1381,9 @@ impl RelayHub {
         conn: &HubConnection,
         rc: &RelayConnectFrame,
     ) -> Result<(), CoreError> {
+        if self.options.may_pair.as_ref().is_some_and(|may| !may(conn)) {
+            return Ok(());
+        }
         let planned = {
             let mut st = self.lock_state();
             let target_key = device_id_to_hex(&rc.target_device);
@@ -1642,7 +1649,7 @@ impl RelayHub {
         })
     }
 
-    /// Restores connections and pairings persisted from an earlier hub instance, without the devices that are banned here. A device two of them announced belongs to the one that announced it last, as its states need not have been persisted together. Before the hub handles its next frame, a device that has proven itself is taken from every connection whose state does not say that it has proven the device.
+    /// Restores connections and pairings persisted from an earlier hub instance, without the devices that are banned here. A device two of them announced belongs to the one that announced it last, as its states need not have been persisted together. For the same reason a pairing that only one of its ends has is not restored: it ended, and the other end was persisted since. Before the hub handles its next frame, a device that has proven itself is taken from every connection whose state does not say that it has proven the device.
     pub fn restore_connections(&self, entries: &[RelayConnectionRestore]) {
         let now_ms = self.options.clock.now_unix_ms();
         let banned = &self.options.banned;
@@ -1720,12 +1727,23 @@ impl RelayHub {
                 }
             }
         }
+        let paired: HashSet<(u64, u64)> = st
+            .pairings
+            .iter()
+            .flat_map(|(id, own)| own.values().map(|peer| (*id, peer.id)))
+            .collect();
+        for (id, own) in &mut st.pairings {
+            own.retain(|_, peer| paired.contains(&(peer.id, *id)));
+        }
         for entry in entries {
-            if let Some(recent) = &entry.state.most_recent_device {
-                if let Some(peer) = by_device.get(&device_id_to_hex(recent)) {
-                    st.most_recent_pairing
-                        .insert(entry.connection.id, peer.clone());
-                }
+            let id = entry.connection.id;
+            let recent = entry.state.most_recent_device.as_ref();
+            let peer = recent.and_then(|recent| {
+                let own = st.pairings.get(&id)?;
+                own.get(&device_id_to_hex(recent)).cloned()
+            });
+            if let Some(peer) = peer {
+                st.most_recent_pairing.insert(id, peer);
             }
         }
     }
@@ -2072,6 +2090,47 @@ mod tests {
             assert_eq!(held(&hub, &holds), std::slice::from_ref(&newer));
             let target = hub.lock_state().pairings[&peer.id][&device_id_to_hex(&newer.device)].id;
             assert_eq!(target, holds.id);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pairing_only_one_end_still_has_is_not_restored() {
+        let (left, stayed) = (
+            NodeIdentity::generate_ed25519(),
+            NodeIdentity::generate_ed25519(),
+        );
+        let adverts = [
+            make_advert(&left, 10, None).await,
+            make_advert(&stayed, 10, None).await,
+        ];
+        for both in [false, true] {
+            let hub = plain_hub();
+            let connections =
+                [(); 2].map(|()| hub.register_connection(Arc::new(Recorded::default())));
+            // The first connected again since the other was persisted, which still has them paired.
+            let paired = [both.then_some(adverts[1].device), Some(adverts[0].device)];
+            let entries: Vec<_> = connections
+                .iter()
+                .zip(&adverts)
+                .zip(paired)
+                .map(|((connection, advert), paired)| RelayConnectionRestore {
+                    connection: connection.clone(),
+                    state: RelayConnectionState {
+                        device: Some(advert.device),
+                        adverts: vec![advert.clone()],
+                        paired_devices: paired.into_iter().collect(),
+                        most_recent_device: paired,
+                        challenge: None,
+                        proven_devices: Vec::new(),
+                    },
+                })
+                .collect();
+            hub.restore_connections(&entries);
+            for connection in &connections {
+                let state = hub.export_connection(connection).expect("a state");
+                assert_eq!(state.paired_devices.len(), usize::from(both));
+                assert_eq!(state.most_recent_device.is_some(), both);
+            }
         }
     }
 
