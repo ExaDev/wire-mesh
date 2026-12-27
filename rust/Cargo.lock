@@ -2773,6 +2773,7 @@ dependencies = [
  "wire-mesh-group",
  "wire-mesh-invite",
  "wire-mesh-kernel",
+ "wire-mesh-receipt",
  "wire-mesh-threshold",
  "wire-mesh-tokio",
 ]
@@ -2900,6 +2901,19 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "zeroize",
+]
+
+[[package]]
+name = "wire-mesh-receipt"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "rand 0.8.8",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "wire-mesh-kernel",
+ "wire-mesh-tokio",
 ]
 
 [[package]]

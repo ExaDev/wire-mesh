@@ -46,6 +46,8 @@ crates/
                                admissions and removals per admin, and who is a member by them (see Groups).
   wire-mesh-introduce/         Peers learned from a peer or a group marked as an introducer, given no more than
                                the host set for it (see Introductions).
+  wire-mesh-receipt/           Receipts of what one member used of another's, signed by both, and the balance in
+                               each unit (conformance/spec/receipts.md).
   wire-mesh-hub-worker/        The hosted relay hub as a Cloudflare Worker: RelayHub and HubMailbox over
                                the hibernating WebSockets and storage of one Durable Object.
   wire-mesh-hub-deploy/        The hub-deploy binary: rolls a hub version out in stages and checks a
@@ -75,7 +77,7 @@ The root `justfile` already dispatches the workspace checks (`just build`, `just
 
 ## Checking across machines
 
-`cross-host` runs identity, tokens and delegation, revocation, gossip, data sync, the hub mailbox, the relay, the channel between two devices through it, bulk transfer, streams, the kernel transport, threshold signing, group records and their removals, and what one group grants another, between separate processes, each with the cases it must refuse. CI runs it on one machine, which cannot show what a network does. To run it across machines, start a hub and two nodes, each on an address the others can reach, then the check:
+`cross-host` runs identity, tokens and delegation, revocation, gossip, data sync, the hub mailbox, the relay, the channel between two devices through it, bulk transfer, streams, the kernel transport, threshold signing, group records and their removals, what one group grants another, and usage receipts, between separate processes, each with the cases it must refuse. CI runs it on one machine, which cannot show what a network does. To run it across machines, start a hub and two nodes, each on an address the others can reach, then the check:
 
 ```
 cross-host hub 192.0.2.1:7000
@@ -197,6 +199,12 @@ Keep a signer's key and store on one device as well, and never put back an old c
 - `Records::take` keeps what proves itself. `Records::peers` says whom the host may deal with now, and with what rights.
 
 The rules and the records are the application's to keep. Both take the `Freshness` of each group you marked, and a group whose records are not known to be current introduces nobody.
+
+## Usage receipts
+
+`wire-mesh-receipt` keeps account of what members use of each other's devices. The requester's device signs a `UsageRequest` with the most the work may use. The host checks it with `UsageRequest::verify`, does the work, signs a `Receipt` of what it measured and calls `offer`, which puts the receipt in the host's own `LedgerStore` and asks the requester to sign it too. The requester answers with an `OfferHandler`, registered for `USAGE_RECEIPT_VERB`, whose `Judge` compares the receipt with what the requester measured itself.
+
+A receipt that the requester did not sign counts on both sides, marked disputed. No receipt counts for more than its request allows. `Ledger::balance` gives each unit by itself, tokens of one model never added to those of another, and says how much of it is disputed. Both members have the same balance once they hold the same receipts, so offer the disputed ones again when a requester that was away comes back. The balance is a record: whether to work for a member who is far ahead is the application's decision.
 
 ## The hosted hub
 

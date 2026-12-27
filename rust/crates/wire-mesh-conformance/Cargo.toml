@@ -13,6 +13,7 @@ wire-mesh-kernel = { path = "../wire-mesh-kernel", features = ["cbor"] }
 wire-mesh-tokio = { path = "../wire-mesh-tokio", features = ["hole-punching", "websocket"] }
 wire-mesh-group = { path = "../wire-mesh-group" }
 wire-mesh-invite = { path = "../wire-mesh-invite" }
+wire-mesh-receipt = { path = "../wire-mesh-receipt" }
 wire-mesh-threshold = { path = "../wire-mesh-threshold" }
 # The types of the kernel transport's own interface, at the revision wire-mesh-tokio uses.
 fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "40e90da7d2a3db60086acb404dfcbee41755589e" }

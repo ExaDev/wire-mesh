@@ -10,6 +10,7 @@ The normative description of the CBOR wire protocol that `wire-mesh-kernel` impl
 - [`freshness.md`](freshness.md): how a device knows that it has heard of every removal from a group, and when a removal can no longer be kept from it.
 - [`grants.md`](grants.md): how a group lets another group or person do something, how far that can be passed on and what ends it.
 - [`introductions.md`](introductions.md): how a host learns a peer from one it marked as an introducer, and how little that gives.
+- [`receipts.md`](receipts.md): what a request may use at most, the receipt of what was used, and the balance between two members in each unit.
 - [`discovery.md`](discovery.md), [`data-domain.md`](data-domain.md), [`room.md`](room.md), [`bulk.md`](bulk.md), [`streaming.md`](streaming.md), [`exec.md`](exec.md), [`forward.md`](forward.md), [`webrtc.md`](webrtc.md), [`threshold.md`](threshold.md) and the retired [`federation.md`](federation.md): the domains built on them.
 - [`CONVENTIONS.md`](CONVENTIONS.md) collects idioms to reuse when adding a structure, and [`PATTERNS.md`](PATTERNS.md) ways to compose the existing ones.
 - [`registry/`](registry/core-domains.md) holds the append-only lists of core domain names and [capability verbs](registry/core-capabilities.md).
