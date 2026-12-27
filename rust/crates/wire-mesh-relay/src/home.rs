@@ -46,6 +46,14 @@ impl Home {
 
     /// Writes the recovery copy of this peer's key to a new file that only its owner can read. The copy is the key itself, so it goes to a second holder and the file is deleted.
     pub fn backup_key(&self, to: &Path) -> Outcome<()> {
+        // `identity` makes a key where there is none, and the copy of a key nobody has used would pass for the peer's own.
+        let path = self.0.join("identity.key");
+        if !path
+            .try_exists()
+            .map_err(|error| format!("{}: {error}", path.display()))?
+        {
+            return Err(format!("{}: this peer has no key to back up", path.display()).into());
+        }
         let copy = self.identity()?.recovery_copy();
         write_secret(to, copy.expose_secret().as_bytes())
             .map_err(|error| format!("{}: {error}", to.display()).into())
