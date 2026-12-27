@@ -50,3 +50,15 @@ fn a_new_home_restores_the_key_without_it_being_printed() {
 
     std::fs::remove_dir_all(&directory).expect("clean up");
 }
+
+#[test]
+fn a_home_with_no_key_has_nothing_to_back_up() {
+    let directory = std::env::temp_dir().join(format!("relay-key-absent-{}", std::process::id()));
+    let (home, copy) = (directory.join("home"), directory.join("copy"));
+    let output = relay(&home, &["backup-key", copy.to_str().expect("path")]);
+    assert!(!output.status.success(), "a key was made to be backed up");
+    assert!(!copy.exists());
+    assert!(!home.join("identity.key").exists());
+
+    std::fs::remove_dir_all(&directory).expect("clean up");
+}
