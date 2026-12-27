@@ -86,6 +86,17 @@ hub-test:
     curl -fsS http://localhost:8787/ | grep 'wire-mesh console'
     curl -fsS http://localhost:8787/manifest.webmanifest | grep 'wire-mesh console'
     curl -fsS http://localhost:8787/any/other/page | grep 'wire-mesh console'
+    # A client that says goodbye is answered. The runtime does not do it for a hibernating socket.
+    node --input-type=module -e '
+        const socket = new WebSocket("ws://localhost:8787/");
+        await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
+        const closed = new Promise((resolve) => { socket.onclose = resolve; });
+        socket.close(1000);
+        const late = new Promise((resolve) => setTimeout(resolve, 5000, { wasClean: false }));
+        if (!(await Promise.race([closed, late])).wasClean) throw new Error("the hub did not answer a close");
+        console.log("ok: a close was answered");
+        process.exit(0);
+    '
     # Both leave the hub quiet at the same time, so that its object is evicted under both.
     just hub-check-released ws://localhost:8787/ 40 taken &
     released=$!
