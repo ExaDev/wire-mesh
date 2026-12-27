@@ -14,6 +14,7 @@ members = [
     "crates/wire-mesh-group",
     "crates/wire-mesh-introduce",
     "crates/wire-mesh-receipt",
+    "crates/wire-mesh-steward",
     "crates/wire-mesh-hub-worker",
     "crates/wire-mesh-hub-deploy",
     "crates/xtask",

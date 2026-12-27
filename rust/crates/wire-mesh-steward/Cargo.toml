@@ -1,0 +1,23 @@
+[package]
+name = "wire-mesh-steward"
+description = "Stewards of a job: 3f+1 devices that agree who has its lease and what it made, though f of them are dishonest, and hold shares of its key"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+
+[dependencies]
+aes-gcm = { workspace = true }
+async-trait = { workspace = true }
+hkdf = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+wire-mesh-kernel = { path = "../wire-mesh-kernel", features = ["cbor"] }
+wire-mesh-threshold = { path = "../wire-mesh-threshold" }
+zeroize = { workspace = true }
+
+[lints]
+workspace = true
