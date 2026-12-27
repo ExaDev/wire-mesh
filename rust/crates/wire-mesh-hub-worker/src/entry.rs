@@ -19,6 +19,7 @@ use worker::{
     WorkerVersionMetadata,
 };
 
+use crate::banned_devices::{banned_devices, BannedDevices};
 use crate::durable_storage::DurableStorage;
 use crate::hibernating_hub::{HibernatingHub, HubSocket, Kept, Message, SocketId, Surroundings};
 use crate::js_value::{from_js, to_js};
@@ -33,6 +34,9 @@ const HUB_NAME: &str = "relay-hub";
 /// The variables of `wrangler.toml` that name the hub to its clients and say whether every log needs a proof.
 const HUB_NAME_VARIABLE: &str = "HUB_NAME";
 const REQUIRE_PROOF_VARIABLE: &str = "REQUIRE_PROOF_FOR_WRITES";
+
+/// The secret that lists the devices the hub refuses, in the form [`banned_devices`] reads. It is a secret since it says whom the operator has trouble with. Without it no device is banned.
+const BANNED_DEVICES_SECRET: &str = "BANNED_DEVICES";
 
 /// Where the Worker itself answers for its health, and where the hub's object does. The two differ while a rollout moves the object to a new version.
 const HEALTH_PATH: &str = "/health";
@@ -256,11 +260,23 @@ impl DurableObject for RelayHubDurableObject {
         // The runtime reports the panic, and the rollout sees the hub's health fail and puts the previous version back.
         let device_proof = device_proof(&env, Arc::clone(&storage))
             .unwrap_or_else(|error| panic!("the hub's variables: {error}"));
+        // Reading it fails only when there is none.
+        let banned = env.secret(BANNED_DEVICES_SECRET).map_or_else(
+            |_| BannedDevices::default(),
+            |list| banned_devices(&list.to_string()),
+        );
+        if banned.unreadable > 0 {
+            console_error!(
+                "{} entries of {BANNED_DEVICES_SECRET} are not device ids and ban nothing",
+                banned.unreadable
+            );
+        }
         let hub = HibernatingHub::new(
             survivors,
             Surroundings {
                 mailbox: HubMailbox::new(storage, MAILBOX_LIMITS),
                 device_proof,
+                banned: banned.devices,
                 states: Arc::new(SqlStateStore::new(state.storage().sql())),
                 clock: Arc::new(RuntimeClock),
                 report: Arc::new(|line: &str| console_warn!("{line}")),

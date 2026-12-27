@@ -152,6 +152,7 @@ type Lines = Arc<Mutex<Vec<String>>>;
 #[derive(Default)]
 struct States {
     stored: Mutex<HashMap<StateId, StoredState>>,
+    even_at: Mutex<HashMap<SourceTag, u64>>,
     saves: AtomicU64,
 }
 
@@ -180,6 +181,22 @@ impl StateStore for States {
     fn ids(&self) -> Result<Vec<StateId>, CoreError> {
         Ok(self.stored().keys().copied().collect())
     }
+
+    fn even_at(&self, source: SourceTag) -> Result<u64, CoreError> {
+        let even_at = self.even_at.lock().expect("spent");
+        Ok(even_at.get(&source).copied().unwrap_or(0))
+    }
+
+    fn set_even_at(&self, source: SourceTag, at_ms: u64) -> Result<(), CoreError> {
+        self.even_at.lock().expect("spent").insert(source, at_ms);
+        Ok(())
+    }
+
+    fn forget_even(&self, now_ms: u64) -> Result<(), CoreError> {
+        let mut even_at = self.even_at.lock().expect("spent");
+        even_at.retain(|_, at_ms| *at_ms > now_ms);
+        Ok(())
+    }
 }
 
 /// A clock that stands still until it is moved.
@@ -203,12 +220,14 @@ struct Host {
     clock: Arc<StoppedClock>,
     lines: Lines,
     required_for_writes: bool,
+    banned: HashSet<DeviceId>,
 }
 
 impl Host {
     fn new() -> Self {
         Self {
             required_for_writes: false,
+            banned: HashSet::new(),
             storage: Arc::new(MemoryStorage::new()),
             states: Arc::default(),
             clock: Arc::new(StoppedClock(AtomicU64::new(1_861_833_600_000))),
@@ -231,6 +250,7 @@ impl Host {
                     proven: ProvenDevices::new(Arc::clone(&self.storage), PROVEN_LIMITS),
                     required_for_writes: self.required_for_writes,
                 },
+                banned: self.banned.clone(),
                 states: self.states.clone(),
                 clock: self.clock.clone(),
                 report: Arc::new(move |line: &str| {
@@ -682,7 +702,7 @@ async fn adverts_at(fronted: &[Peer], snapshot_seconds: i64) -> Frame {
 }
 
 #[tokio::test]
-async fn a_refresh_is_stored_once_a_minute_and_a_change_at_once() {
+async fn what_is_announced_is_stored_once_a_minute_and_a_pairing_at_once() {
     let host = Host::new();
     let (gateway, fronted, _) = gateway(0).await;
     let others: Vec<Peer> = (1..=8).map(Peer::new).collect();
@@ -698,7 +718,7 @@ async fn a_refresh_is_stored_once_a_minute_and_a_change_at_once() {
         assert_eq!(saves(), 1, "pairing {paired}");
     }
 
-    // For a minute no refresh is stored, though the object is evicted meanwhile.
+    // For a minute no advert is stored, though the object is evicted meanwhile.
     for second in 1..60 {
         host.clock.pass(1000);
         if second % 5 == 0 {
@@ -713,20 +733,101 @@ async fn a_refresh_is_stored_once_a_minute_and_a_change_at_once() {
     deliver(&hub, &gateway, &refresh).await;
     assert_eq!(saves(), 1);
 
-    // What is new is stored at once: a device, a pairing, and an advert that says something else.
-    let joined = Peer::new(0).advert(CanonicalMap::new()).await;
-    deliver(&hub, &gateway, &joined).await;
-    assert_eq!(saves(), 1);
-    let late = Peer::new(9);
-    hub.accept(late.id, late.socket.clone());
-    gossip(&hub, &[&late]).await;
-    deliver(&hub, &late, &connect(&fronted[0])).await;
-    assert_eq!(saves(), 1);
+    // Nor is a new device, or an advert that says something else.
+    let joined = Peer::new(0);
+    let advert = joined.advert(CanonicalMap::new()).await;
+    deliver(&hub, &gateway, &advert).await;
     let busy = CborValue::Text("busy".to_owned());
     let extra = [("presence/status".to_owned(), busy)].into_iter().collect();
     let changed = fronted[0].advert_at(start + 61, extra).await;
     deliver(&hub, &gateway, &changed).await;
+    assert_eq!(saves(), 0);
+
+    // A pairing is, and the new device with it.
+    let late = Peer::new(9);
+    hub.accept(late.id, late.socket.clone());
+    gossip(&hub, &[&late]).await;
+    deliver(&hub, &late, &connect(&joined)).await;
     assert_eq!(saves(), 1);
+    let woken = host.wake(&[&gateway, &late]);
+    quiet(&[&gateway, &late]);
+    deliver(&woken, &late, &data(Some(&joined), None)).await;
+    assert_eq!(gateway.socket.frames(), [data(Some(&joined), Some(&late))]);
+}
+
+#[tokio::test]
+async fn a_source_that_keeps_pairing_stops_at_its_budget_and_nobody_else_does() {
+    let host = Host::new();
+    let from = |id, address: &str| {
+        let peer = Peer::new(id);
+        peer.socket.wire().source = Some(SourceTag::of(address.parse().expect("an address")));
+        peer
+    };
+    let (gateway, fronted, adverts) = gateway(0).await;
+    gateway.socket.wire().source = Some(SourceTag::of([192, 0, 2, 1].into()));
+    // The gateway's state, which is stored, says which of the two paired with it last.
+    let busy = [from(1, "192.0.2.2"), from(2, "192.0.2.2")];
+    let calm = from(3, "192.0.2.3");
+    let hub = host.wake(&[&gateway, &busy[0], &busy[1], &calm]);
+    deliver(&hub, &gateway, &adverts).await;
+    gossip(&hub, &[&busy[0], &busy[1], &calm]).await;
+    let saves = || host.states.saves.swap(0, Ordering::Relaxed);
+    saves();
+    quiet(&[&gateway]);
+    let most = 100_000;
+    let mut made = 0;
+    for client in busy.iter().cycle().take(most) {
+        deliver(&hub, client, &connect(&fronted[0])).await;
+        if gateway.socket.frames().is_empty() {
+            break;
+        }
+        made += 1;
+    }
+    assert!(made > 100, "{made}");
+    assert!(made < most);
+    assert_eq!(saves(), made as u64);
+    let refusal = "ignored a pairing beyond what a source may have saved";
+    assert_eq!(host.lines(), [refusal]);
+
+    // Neither a new object, a new connection nor a new device changes that.
+    let hub = host.wake(&[&gateway, &calm]);
+    let again = from(4, "192.0.2.2");
+    hub.accept(again.id, again.socket.clone());
+    gossip(&hub, &[&again]).await;
+    quiet(&[&gateway, &calm]);
+    deliver(&hub, &again, &connect(&fronted[0])).await;
+    assert!(gateway.socket.frames().is_empty());
+    // Others can still pair with the same gateway, and it with them.
+    deliver(&hub, &calm, &connect(&fronted[0])).await;
+    assert_eq!(gateway.socket.frames().len(), 1);
+    let back = Frame::RelayConnect(RelayConnectFrame {
+        target_device: calm.device(),
+        source_device: Some(fronted[1].device()),
+    });
+    deliver(&hub, &gateway, &back).await;
+    assert_eq!(calm.socket.frames().len(), 1);
+
+    // A minute later it may pair again.
+    host.clock.pass(60_000);
+    deliver(&hub, &again, &connect(&fronted[0])).await;
+    assert_eq!(gateway.socket.frames().len(), 1);
+}
+
+#[tokio::test]
+async fn a_ban_reaches_the_sockets_a_new_object_inherits() {
+    let mut host = Host::new();
+    let (_, a, b) = paired(&host).await;
+    host.banned = HashSet::from([a.device()]);
+    let woken = host.wake(&[&a, &b]);
+    quiet(&[&a, &b]);
+    deliver(&woken, &a, &data(Some(&b), None)).await;
+    deliver(&woken, &b, &data(Some(&a), None)).await;
+    gossip(&woken, &[&a]).await;
+    deliver(&woken, &a, &connect(&b)).await;
+    deliver(&woken, &b, &connect(&a)).await;
+    assert!(b.socket.frames().is_empty());
+    assert!(a.socket.frames().is_empty());
+    assert_eq!(host.lines(), ["refused an advert of a banned device"]);
 }
 
 /// Connects `peer` as the runtime does, so that it is challenged.
