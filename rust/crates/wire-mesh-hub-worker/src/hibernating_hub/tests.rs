@@ -1564,3 +1564,34 @@ async fn a_source_stores_entries_within_its_budget_and_can_still_pair() {
     deliver(&hub, &owner, &appended(stored - batch as u64, batch)).await;
     assert!(host.lines().is_empty());
 }
+
+#[tokio::test]
+async fn a_client_that_closes_is_answered_and_forgotten() {
+    // Without a close frame there is nothing to answer.
+    for (was_clean, answer) in [(true, Some(CLOSE_NORMAL)), (false, None)] {
+        let host = Host::new();
+        let (hub, a, b) = paired(&host).await;
+        hub.closed(a.id, was_clean);
+        assert_eq!(a.socket.wire().closed, answer);
+        deliver(&hub, &b, &data(Some(&a), None)).await;
+        assert!(a.socket.frames().is_empty());
+        // One the hub has already forgotten is left alone.
+        a.socket.wire().closed = None;
+        hub.closed(a.id, true);
+        assert_eq!(a.socket.wire().closed, None);
+        assert!(host.lines().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_client_the_hub_has_closed_is_none_to_the_next_hub() {
+    let host = Host::new();
+    let (hub, a, b) = paired(&host).await;
+    hub.message(a.id, Message::Text).await.expect("message");
+    assert_eq!(a.socket.wire().closed, Some(CLOSE_PROTOCOL_ERROR));
+    // The object is evicted before the client has answered.
+    let hub = host.wake(&[&a, &b]);
+    deliver(&hub, &b, &data(Some(&a), None)).await;
+    deliver(&hub, &b, &connect(&a)).await;
+    assert!(a.socket.frames().is_empty());
+}
