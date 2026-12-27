@@ -1612,7 +1612,7 @@ impl Session {
         send_frame(&self.connection, frame.into_frame()).await
     }
 
-    /// Asks the hub this session is connected to to remove what it holds of the log of `device`, which the session must have proven it speaks for, so that the device can write it anew. The hub answers with a `data-have` that gives the log's head as 0 ([`SessionEvent::Data`]). One that does not know the request passes over it.
+    /// Asks the hub this session is connected to to remove what it holds of the log of `device`, which the session must have proven it speaks for, so that the device can write it anew. The hub answers with a `data-have` that gives the log's head as 0 ([`SessionEvent::Data`]). One that does not know the request passes over it, and one that bounds how much its clients have it write may leave it unanswered until it is sent again later.
     ///
     /// # Errors
     ///
