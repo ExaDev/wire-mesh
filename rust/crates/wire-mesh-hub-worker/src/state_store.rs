@@ -2,7 +2,7 @@
 //!
 //! A socket is written and read within one call of the runtime's, and so is the object's SQLite database, whose tables are apart from the key-value storage of the mailbox.
 
-use wire_mesh_kernel::ports::CoreError;
+use wire_mesh_kernel::ports::{CoreError, SourceTag};
 use worker::{SqlStorage, SqlStorageValue};
 
 /// The number a state is stored under. No two sockets of one Durable Object share one.
@@ -45,6 +45,27 @@ pub trait StateStore: Send + Sync + 'static {
     ///
     /// When the storage fails.
     fn ids(&self) -> Result<Vec<StateId>, CoreError>;
+
+    /// When `source` will have earned back what its pairings cost ([`pairing_budget`](crate::pairing_budget)), in Unix milliseconds, or 0 when nothing is noted of it.
+    ///
+    /// # Errors
+    ///
+    /// When the storage fails.
+    fn even_at(&self, source: SourceTag) -> Result<u64, CoreError>;
+
+    /// Notes that time for `source`, in place of an earlier one.
+    ///
+    /// # Errors
+    ///
+    /// When the storage fails.
+    fn set_even_at(&self, source: SourceTag, at_ms: u64) -> Result<(), CoreError>;
+
+    /// Forgets every such time that is not after `now_ms`.
+    ///
+    /// # Errors
+    ///
+    /// When the storage fails.
+    fn forget_even(&self, now_ms: u64) -> Result<(), CoreError>;
 }
 
 /// The most of a state put in one row, which SQLite in a Durable Object holds no more than 2 MB of (<https://developers.cloudflare.com/durable-objects/platform/limits/>).
@@ -52,6 +73,9 @@ const PART_BYTES: usize = 1024 * 1024;
 
 /// The table the states are in. The account is charged for each row written, and for each entry of an index apart from its table, so there is no such index and a state is updated in place.
 const CREATE: &str = "CREATE TABLE IF NOT EXISTS connection_states (id INTEGER, part INTEGER, saved_at INTEGER NOT NULL, state BLOB NOT NULL, PRIMARY KEY (id, part)) WITHOUT ROWID";
+
+/// The table of what sources have spent on pairing. As above, it has no index apart from it.
+const CREATE_SPENT: &str = "CREATE TABLE IF NOT EXISTS pairing_spent (source TEXT PRIMARY KEY, even_at INTEGER NOT NULL) WITHOUT ROWID";
 
 /// Takes over what an earlier version stored in a table of its own, whose sockets still refer to it. It did not note when, so the first change to such a state is saved at once.
 const TAKE_OVER: [&str; 3] = [
@@ -75,6 +99,7 @@ impl SqlStateStore {
 
     fn prepare(&self) -> Result<(), CoreError> {
         self.run(CREATE, Vec::new())?;
+        self.run(CREATE_SPENT, Vec::new())?;
         let earlier = self.run(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'connection_state'",
             Vec::new(),
@@ -175,5 +200,35 @@ impl StateStore for SqlStateStore {
                 _ => Err(unexpected()),
             })
             .collect()
+    }
+
+    fn even_at(&self, source: SourceTag) -> Result<u64, CoreError> {
+        let rows = self.run(
+            "SELECT even_at FROM pairing_spent WHERE source = ?",
+            vec![SqlStorageValue::String(source.to_string())],
+        )?;
+        match rows.first().map(Vec::as_slice) {
+            None => Ok(0),
+            Some([SqlStorageValue::Integer(at_ms)]) => {
+                u64::try_from(*at_ms).map_err(|_| unexpected())
+            }
+            Some(_) => Err(unexpected()),
+        }
+    }
+
+    fn set_even_at(&self, source: SourceTag, at_ms: u64) -> Result<(), CoreError> {
+        self.run(
+            "INSERT INTO pairing_spent (source, even_at) VALUES (?, ?) ON CONFLICT (source) DO UPDATE SET even_at = excluded.even_at",
+            vec![SqlStorageValue::String(source.to_string()), number(at_ms)?],
+        )
+        .map(|_| ())
+    }
+
+    fn forget_even(&self, now_ms: u64) -> Result<(), CoreError> {
+        self.run(
+            "DELETE FROM pairing_spent WHERE even_at <= ?",
+            vec![number(now_ms)?],
+        )
+        .map(|_| ())
     }
 }

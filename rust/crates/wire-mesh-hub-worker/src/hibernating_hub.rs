@@ -15,6 +15,7 @@ use wire_mesh_kernel::domain::{
     Unrecorded,
 };
 use wire_mesh_kernel::ports::{Clock, Connection, CoreError, SourceTag};
+use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::value::CborValue;
 use wire_mesh_kernel::wire::{
     decode_exact, decode_message, encode_frame, to_vec, Frame, MessageFault,
@@ -22,6 +23,7 @@ use wire_mesh_kernel::wire::{
 
 use crate::advert_policy::public_hub_advert_policy;
 use crate::attachment::{state_from_value, state_to_value, stored_from_value, stored_to_value};
+use crate::pairing_budget::{even_after, may_pair};
 use crate::state_store::{StateId, StateStore, StoredState};
 use crate::verifier::Verifier;
 
@@ -30,7 +32,7 @@ const CLOSE_NORMAL: u16 = 1000;
 const CLOSE_PROTOCOL_ERROR: u16 = 1002;
 const CLOSE_SERVICE_RESTART: u16 = 1012;
 
-/// How long a state in storage may lack a refresh of its adverts, in milliseconds. A device announces itself again and again with nothing new but the time and a signature over it, and each save is charged to the account. A hub built from storage gives out adverts at most this much older than the last it had.
+/// How long a state in storage may lack what its connection has announced since, in milliseconds. Devices announce themselves again and again, and each save is charged to the account. A hub built from storage gives out adverts at most this much older than the last it had, and learns of a device that is newer than the state when that announces itself again. A pairing is saved at once, with every device the connection has by then.
 const REFRESH_SAVE_INTERVAL_MS: u64 = 60_000;
 
 /// The number the host knows a socket by, unique for the life of one hub.
@@ -132,16 +134,14 @@ impl<S> Clone for Held<S> {
 struct Saved {
     id: StateId,
     at_ms: u64,
-    /// It, without what a refresh changes. `None` when it is not known, so that the next one is saved.
+    /// It, without what an advert changes. `None` when it is not known, so that the next one is saved.
     lasting: Option<RelayConnectionState>,
 }
 
-/// `state` without what changes when a device announces the same again.
+/// What of `state` its client cannot make good by announcing its devices again: the pairings, the challenge and the proofs.
 fn lasting(mut state: RelayConnectionState) -> RelayConnectionState {
-    for advert in &mut state.adverts {
-        advert.snapshot_seconds = 0;
-        advert.signature.clear();
-    }
+    state.device = None;
+    state.adverts.clear();
     state
 }
 
@@ -153,6 +153,8 @@ struct Sockets<S> {
     stored: HashMap<u64, Saved>,
     /// Above every number in use.
     next_stored: StateId,
+    /// How many states this hub has put in storage.
+    saves: u64,
 }
 
 /// What a hub needs of the object it runs in.
@@ -161,6 +163,8 @@ pub struct Surroundings {
     pub mailbox: HubMailbox,
     /// How clients prove which devices they speak for.
     pub device_proof: DeviceProofOptions,
+    /// The devices the hub has nothing to do with.
+    pub banned: HashSet<DeviceId>,
     /// Where the state of a connection goes that its socket cannot hold.
     pub states: Arc<dyn StateStore>,
     /// The time.
@@ -180,6 +184,7 @@ pub struct HibernatingHub<S> {
     hub: Arc<RelayHub>,
     sockets: Shared<S>,
     states: Arc<dyn StateStore>,
+    clock: Arc<dyn Clock>,
     report: Report,
 }
 
@@ -192,6 +197,7 @@ impl<S: HubSocket> HibernatingHub<S> {
         let Surroundings {
             mailbox,
             device_proof,
+            banned,
             states,
             clock,
             report,
@@ -201,12 +207,14 @@ impl<S: HubSocket> HibernatingHub<S> {
             by_connection: HashMap::new(),
             stored: HashMap::new(),
             next_stored: 0,
+            saves: 0,
         }));
         let hub = Arc::new_cyclic(|hub: &Weak<RelayHub>| {
             let mut options = RelayHubOptions::new(Arc::new(Verifier::new()), Arc::clone(&clock));
             options.extension_policy = Some(public_hub_advert_policy());
             options.mailbox = Some(mailbox);
             options.device_proof = Some(device_proof);
+            options.banned = banned;
             let refused = Arc::clone(&report);
             options.on_proof_refused = Some(Arc::new(move |reason| {
                 refused(match reason {
@@ -220,6 +228,7 @@ impl<S: HubSocket> HibernatingHub<S> {
                     ProofRefusalReason::Rejected(DeviceProofRejection::BadSignature) => {
                         "refused a proof whose signature does not verify"
                     }
+                    ProofRefusalReason::Banned => "refused the proof of a banned device",
                     ProofRefusalReason::NotRemembered(Unrecorded::Full) => {
                         "the record of proven devices is full, so one was not added"
                     }
@@ -241,6 +250,9 @@ impl<S: HubSocket> HibernatingHub<S> {
                     AdvertRefusalReason::OverLimit { adverts } => {
                         format!("ignored {adverts} adverts beyond what a connection may send")
                     }
+                    AdvertRefusalReason::Banned => {
+                        "refused an advert of a banned device".to_owned()
+                    }
                     AdvertRefusalReason::Unproven => {
                         "refused an advert of a device its connection has not proven".to_owned()
                     }
@@ -253,6 +265,7 @@ impl<S: HubSocket> HibernatingHub<S> {
                     refusal.reason.as_str()
                 ));
             }));
+            let clock = Arc::clone(&clock);
             let (hub, held, states, refused) = (
                 Weak::clone(hub),
                 Arc::clone(&sockets),
@@ -271,6 +284,7 @@ impl<S: HubSocket> HibernatingHub<S> {
             hub,
             sockets,
             states,
+            clock,
             report,
         };
         let mut restored = Vec::new();
@@ -314,6 +328,9 @@ impl<S: HubSocket> HibernatingHub<S> {
             }
         }
         this.sweep(&referred);
+        if let Err(error) = this.states.forget_even(this.clock.now_unix_ms()) {
+            (this.report)(&error.to_string());
+        }
         this.hub.restore_connections(&restored);
         this
     }
@@ -411,7 +428,49 @@ impl<S: HubSocket> HibernatingHub<S> {
         if !lock(&self.sockets).held.contains_key(&id) {
             return Ok(());
         }
-        self.hub.on_frame(&held.connection, &frame).await
+        // A relay-connect may wait for a proof, and then pairs when that arrives.
+        let payer = match &frame {
+            Frame::RelayConnect(_) | Frame::DeviceProof(_) => held.socket.source(),
+            _ => None,
+        };
+        if let Some(source) = payer.filter(|_| matches!(frame, Frame::RelayConnect(_))) {
+            // To its client this is a pairing with a device that is not here, which it asks for again.
+            if !self.may_pair(source) {
+                (self.report)("ignored a pairing beyond what a source may have saved");
+                return Ok(());
+            }
+        }
+        // A frame of another socket that is handled while this one waits on storage has its saves counted here too, which costs its sender nothing.
+        let before = lock(&self.sockets).saves;
+        let handled = self.hub.on_frame(&held.connection, &frame).await;
+        let saves = lock(&self.sockets).saves - before;
+        if let Some(source) = payer.filter(|_| saves > 0) {
+            self.charge(source, saves);
+        }
+        handled
+    }
+
+    /// Whether `source` may have another pairing made. The bound is on what a source costs, so when that cannot be read it turns nobody away.
+    fn may_pair(&self, source: SourceTag) -> bool {
+        match self.states.even_at(source) {
+            Ok(even_at_ms) => may_pair(even_at_ms, self.clock.now_unix_ms()),
+            Err(error) => {
+                (self.report)(&error.to_string());
+                true
+            }
+        }
+    }
+
+    /// Has `source` pay for `saves` states its pairings had saved. It is stored, so that neither a new connection nor a new object lets a source start afresh.
+    fn charge(&self, source: SourceTag, saves: u64) {
+        let now_ms = self.clock.now_unix_ms();
+        let charged = self.states.even_at(source).and_then(|even_at_ms| {
+            self.states
+                .set_even_at(source, even_after(even_at_ms, now_ms, saves))
+        });
+        if let Err(error) = charged {
+            (self.report)(&error.to_string());
+        }
     }
 
     /// Drops everything about a socket that has closed or failed.
@@ -494,7 +553,11 @@ fn keep_value<S: HubSocket>(
         lasting: None,
     };
     // Noted before it is written, so that what a failure leaves behind is still removed with its connection.
-    lock(sockets).stored.insert(connection, unsaved);
+    {
+        let mut sockets = lock(sockets);
+        sockets.stored.insert(connection, unsaved);
+        sockets.saves += 1;
+    }
     states.put(
         id,
         &StoredState {
