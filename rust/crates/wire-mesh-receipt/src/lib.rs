@@ -4,6 +4,8 @@
 //!
 //! [`Ledger`] adds up the receipts between one member and the others, in each [`Unit`] by itself. The balance depends on which receipts it holds and never on the order they came in or on the time, so two members who hold the same receipts have the same balance. [`LedgerStore`] keeps one in storage.
 //!
+//! A host that may lend nothing signs its receipts as evidence only, and they count for nothing anywhere.
+//!
 //! A balance is a record and nothing more. What a host does about a peer who used more than they gave is its owner's own rule.
 //!
 //! Members of a group can show each other their receipts, which [`SharedReceipts`] adds up for each of them, so that every host can serve first whoever was served least. A [`FairOrder`] says what the units are worth beside each other for that and for nothing else.

@@ -236,12 +236,15 @@ impl OfferHandler {
         }
         let request = request.hash();
         let _signing = self.signing.lock().await;
+        // Looked at before the offer is taken, since one that is evidence only takes the place of one signed here.
+        let signed = {
+            let ledger = self.ledger.ledger().await;
+            let held = ledger.receipt(&request);
+            held.is_some_and(|held| !held.is_disputed())
+        };
         self.record(offered.clone()).await?;
         let counts = counting(&self.ledger, &request).await;
-        if !counts.is_disputed()
-            || !offered.is_within_limits()
-            || !self.judge.agrees(&offered).await
-        {
+        if signed || !offered.is_within_limits() || !self.judge.agrees(&offered).await {
             return Ok(counts);
         }
         let signed = offered

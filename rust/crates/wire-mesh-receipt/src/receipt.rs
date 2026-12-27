@@ -63,6 +63,8 @@ pub struct ReceiptClaims {
     pub ended: u64,
     /// What it used, as it was measured and whatever the request allows.
     pub used: Usages,
+    /// Whether the host lends nothing by it: the receipt shows what was used and counts for nothing.
+    pub evidence_only: bool,
 }
 
 /// Why a receipt counts for nothing.
@@ -155,6 +157,10 @@ impl ReceiptClaims {
             ("started", Some(CborValue::UInt(self.started))),
             ("ended", Some(CborValue::UInt(self.ended))),
             ("used", Some(self.used.value())),
+            (
+                "evidence-only",
+                self.evidence_only.then_some(CborValue::Bool(true)),
+            ),
         ])
     }
 
@@ -170,6 +176,7 @@ impl ReceiptClaims {
             started: fields.uint("started")?,
             ended: fields.uint("ended")?,
             used: Usages::read(fields.array("used")?)?,
+            evidence_only: fields.flag("evidence-only")?,
         };
         fields.finish()?;
         claims.check()?;
@@ -198,7 +205,37 @@ impl Receipt {
             started,
             ended,
             used,
+            evidence_only: false,
         };
+        Self::sign_claims(host, claims).await
+    }
+
+    /// The same for a host that lends nothing by its work, as when the terms it holds its hardware under forbid that. The receipt says what was used and counts for nothing: neither in a balance nor in the order that a group serves its members in.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Receipt::sign`].
+    pub async fn sign_as_evidence(
+        host: &dyn Identity,
+        certificate: Option<CoseSign1>,
+        request: UsageRequest,
+        started: u64,
+        ended: u64,
+        used: Usages,
+    ) -> Result<Self, SignError> {
+        let claims = ReceiptClaims {
+            request,
+            host: host.identity_key().clone(),
+            host_certificate: certificate,
+            started,
+            ended,
+            used,
+            evidence_only: true,
+        };
+        Self::sign_claims(host, claims).await
+    }
+
+    async fn sign_claims(host: &dyn Identity, claims: ReceiptClaims) -> Result<Self, SignError> {
         claims.check().map_err(SignError::Form)?;
         let payload = to_vec(&claims.value());
         let host_signature = host
@@ -272,9 +309,18 @@ impl Receipt {
             .within(&self.claims.request.claims().limits)
     }
 
-    /// What it counts for in each unit, which is no more than the request allows.
+    /// Whether it shows what was used and counts for nothing.
+    #[must_use]
+    pub fn is_evidence_only(&self) -> bool {
+        self.claims.evidence_only
+    }
+
+    /// What it counts for in each unit, which is no more than the request allows, and nothing when it is evidence only. What was used is in [`Receipt::claims`].
     #[must_use]
     pub fn counted(&self) -> BTreeMap<Unit, u128> {
+        if self.claims.evidence_only {
+            return BTreeMap::new();
+        }
         self.claims
             .used
             .counted(&self.claims.request.claims().limits)

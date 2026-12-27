@@ -11,8 +11,9 @@ use wire_mesh_kernel::domain::{device_certificate_id, issue_device_certificate, 
 use wire_mesh_kernel::ports::{Clock, Identity, KeyValueStorage};
 use wire_mesh_kernel::wire::fields::{bytes, map, Fields};
 use wire_mesh_kernel::wire::identity::DeviceId;
-use wire_mesh_kernel::wire::to_vec;
 use wire_mesh_kernel::wire::tokens::CoseSign1;
+use wire_mesh_kernel::wire::value::CborValue;
+use wire_mesh_kernel::wire::{decode_exact, to_vec};
 use wire_mesh_receipt::{
     Balance, FormError, Ledger, LedgerRefusal, LedgerStore, Receipt, ReceiptRefusal, Recorded,
     RequestRefusal, SignError, StoreError, Tally, Unit, Usage, UsageRequest, Usages,
@@ -83,6 +84,19 @@ impl Pair {
 
     async fn receipt(&self, request: &UsageRequest, used: u64) -> Receipt {
         Receipt::sign(
+            &self.host,
+            None,
+            request.clone(),
+            NOW,
+            NOW + 1,
+            output(used),
+        )
+        .await
+        .expect("sign")
+    }
+
+    async fn evidence(&self, request: &UsageRequest, used: u64) -> Receipt {
+        Receipt::sign_as_evidence(
             &self.host,
             None,
             request.clone(),
@@ -293,6 +307,74 @@ async fn of_two_receipts_a_host_signed_for_one_request_all_count_the_same() {
         let (balance, _) = pair.balances(&receipts).await;
         assert_eq!(balance.lent, tally(used.into(), 0));
     }
+}
+
+#[tokio::test]
+async fn evidence_counts_for_nothing_and_says_what_was_used() {
+    let pair = Pair::new();
+    let evidence = pair.evidence(&pair.request(100).await, 5).await;
+    let settled = evidence.countersign(&pair.requester).await.expect("sign");
+    for receipt in [evidence, settled] {
+        let read = Receipt::decode(&receipt.encode()).expect("decode");
+        assert_eq!(read, receipt);
+        assert!(receipt.is_evidence_only());
+        assert_eq!(receipt.claims().used, output(5));
+        let (host, requester) = pair.balances(&[receipt]).await;
+        assert_eq!((host, requester), Default::default());
+    }
+}
+
+#[tokio::test]
+async fn a_host_cannot_claim_what_it_gave_as_evidence() {
+    let pair = Pair::new();
+    let request = pair.request(100).await;
+    let mut receipts = vec![
+        pair.evidence(&request, 5).await,
+        pair.receipt(&request, 5).await,
+        pair.signed(&request, 5).await,
+    ];
+    for _ in 0..receipts.len() {
+        receipts.rotate_left(1);
+        let (host, requester) = pair.balances(&receipts).await;
+        assert_eq!((host, requester), Default::default());
+    }
+    // Work the other way is not touched by it.
+    let borrowed = pair.request(100).await;
+    receipts.push(pair.receipt(&borrowed, 7).await);
+    assert_eq!(pair.balances(&receipts).await.0.lent, tally(7, 7));
+}
+
+#[tokio::test]
+async fn the_mark_is_signed_and_has_one_form() {
+    let pair = Pair::new();
+    let request = pair.request(100).await;
+    let evidence = pair.evidence(&request, 5).await;
+    let counted = pair.receipt(&request, 5).await;
+    // The payload of the one under the signature of the other.
+    let taken_off = with_field(&evidence, "payload", Some(counted.payload()));
+    let put_on = with_field(&counted, "payload", Some(evidence.payload()));
+    for forged in [taken_off, put_on] {
+        assert_eq!(
+            forged.verify(&pair.host).await,
+            Err(ReceiptRefusal::HostSignature)
+        );
+    }
+    let CborValue::Map(mut claims) = decode_exact(evidence.payload()).expect("claims") else {
+        panic!("not a map");
+    };
+    let mark = CborValue::Text("evidence-only".to_owned());
+    assert_eq!(claims.remove(&mark), Some(CborValue::Bool(true)));
+    claims
+        .insert(mark, CborValue::Bool(false))
+        .expect("a new key");
+    let encoded = to_vec(&map([
+        ("payload", Some(bytes(&to_vec(&CborValue::Map(claims))))),
+        ("host-signature", Some(bytes(&[0; 64]))),
+    ]));
+    assert!(matches!(
+        Receipt::decode(&encoded),
+        Err(FormError::Malformed(_))
+    ));
 }
 
 #[tokio::test]

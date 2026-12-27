@@ -152,6 +152,24 @@ async fn one_receipt_counts_for_a_request_in_whatever_order_they_come() {
 }
 
 #[tokio::test]
+async fn evidence_makes_nobody_better_served() {
+    let [host, ann] = std::array::from_fn(|_| NodeIdentity::generate_ed25519());
+    let request = request(&ann, &host, "small").await;
+    let evidence =
+        Receipt::sign_as_evidence(&host, None, request.clone(), NOW, NOW, tokens("small", 9))
+            .await
+            .expect("sign");
+    let claimed = Receipt::sign(&host, None, request, NOW, NOW, tokens("small", 9))
+        .await
+        .expect("sign");
+    let mut shared = SharedReceipts::default();
+    for receipt in [claimed, evidence] {
+        shared.record(&host, receipt).await.expect("record");
+    }
+    assert_eq!(shared.used(ann.device_id(), &small(), NOW, |_| true), 0);
+}
+
+#[tokio::test]
 async fn a_receipt_that_does_not_hold_or_is_for_own_use_is_refused() {
     let [host, ann, stranger] = std::array::from_fn(|_| NodeIdentity::generate_ed25519());
     let mut shared = SharedReceipts::default();
