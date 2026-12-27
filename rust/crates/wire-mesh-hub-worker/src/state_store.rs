@@ -46,7 +46,7 @@ pub trait StateStore: Send + Sync + 'static {
     /// When the storage fails.
     fn ids(&self) -> Result<Vec<StateId>, CoreError>;
 
-    /// When `source` will have earned back what its pairings cost ([`pairing_budget`](crate::pairing_budget)), in Unix milliseconds, or 0 when nothing is noted of it.
+    /// When `source` will have earned back what it had the hub write ([`row_budget`](crate::row_budget)), in Unix milliseconds, or 0 when nothing is noted of it.
     ///
     /// # Errors
     ///
@@ -68,14 +68,27 @@ pub trait StateStore: Send + Sync + 'static {
     fn forget_even(&self, now_ms: u64) -> Result<(), CoreError>;
 }
 
-/// The most of a state put in one row, which SQLite in a Durable Object holds no more than 2 MB of (<https://developers.cloudflare.com/durable-objects/platform/limits/>).
+/// The most of a state put in one row, whose number [`rows_of`] gives, which SQLite in a Durable Object holds no more than 2 MB of (<https://developers.cloudflare.com/durable-objects/platform/limits/>).
 const PART_BYTES: usize = 1024 * 1024;
 
 /// The table the states are in. The account is charged for each row written, and for each entry of an index apart from its table, so there is no such index and a state is updated in place.
 const CREATE: &str = "CREATE TABLE IF NOT EXISTS connection_states (id INTEGER, part INTEGER, saved_at INTEGER NOT NULL, state BLOB NOT NULL, PRIMARY KEY (id, part)) WITHOUT ROWID";
 
-/// The table of what sources have spent on pairing. As above, it has no index apart from it.
-const CREATE_SPENT: &str = "CREATE TABLE IF NOT EXISTS pairing_spent (source TEXT PRIMARY KEY, even_at INTEGER NOT NULL) WITHOUT ROWID";
+/// How many rows `state` takes.
+#[must_use]
+pub fn rows_of(state: &[u8]) -> u64 {
+    state.len().div_ceil(PART_BYTES) as u64
+}
+
+/// How long the key of this object's [`SourceTag`]s is.
+const SOURCE_KEY_BYTES: usize = 32;
+
+/// The table of that key, which is its one row.
+const CREATE_KEY: &str =
+    "CREATE TABLE IF NOT EXISTS source_key (id INTEGER PRIMARY KEY, key BLOB NOT NULL)";
+
+/// The table of what sources have spent. As above, it has no index apart from it.
+const CREATE_SPENT: &str = "CREATE TABLE IF NOT EXISTS rows_spent (source TEXT PRIMARY KEY, even_at INTEGER NOT NULL) WITHOUT ROWID";
 
 /// Takes over what an earlier version stored in a table of its own, whose sockets still refer to it. It did not note when, so the first change to such a state is saved at once.
 const TAKE_OVER: [&str; 3] = [
@@ -100,6 +113,7 @@ impl SqlStateStore {
     fn prepare(&self) -> Result<(), CoreError> {
         self.run(CREATE, Vec::new())?;
         self.run(CREATE_SPENT, Vec::new())?;
+        self.run(CREATE_KEY, Vec::new())?;
         let earlier = self.run(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'connection_state'",
             Vec::new(),
@@ -110,6 +124,24 @@ impl SqlStateStore {
             }
         }
         Ok(())
+    }
+
+    /// The key this object makes its [`SourceTag`]s with, drawn when it is first asked for. It outlives the object, so that a source has the same tag in the next.
+    ///
+    /// # Errors
+    ///
+    /// When the storage fails.
+    pub fn source_key(&self) -> Result<Vec<u8>, CoreError> {
+        let drawn: [u8; SOURCE_KEY_BYTES] = rand::random();
+        self.run(
+            "INSERT INTO source_key (id, key) SELECT 0, ? WHERE NOT EXISTS (SELECT 1 FROM source_key)",
+            vec![SqlStorageValue::Blob(drawn.to_vec())],
+        )?;
+        let rows = self.run("SELECT key FROM source_key", Vec::new())?;
+        match rows.into_iter().flatten().next() {
+            Some(SqlStorageValue::Blob(key)) => Ok(key),
+            _ => Err(unexpected()),
+        }
     }
 
     /// Runs `query` and gives its rows.
@@ -204,7 +236,7 @@ impl StateStore for SqlStateStore {
 
     fn even_at(&self, source: SourceTag) -> Result<u64, CoreError> {
         let rows = self.run(
-            "SELECT even_at FROM pairing_spent WHERE source = ?",
+            "SELECT even_at FROM rows_spent WHERE source = ?",
             vec![SqlStorageValue::String(source.to_string())],
         )?;
         match rows.first().map(Vec::as_slice) {
@@ -218,7 +250,7 @@ impl StateStore for SqlStateStore {
 
     fn set_even_at(&self, source: SourceTag, at_ms: u64) -> Result<(), CoreError> {
         self.run(
-            "INSERT INTO pairing_spent (source, even_at) VALUES (?, ?) ON CONFLICT (source) DO UPDATE SET even_at = excluded.even_at",
+            "INSERT INTO rows_spent (source, even_at) VALUES (?, ?) ON CONFLICT (source) DO UPDATE SET even_at = excluded.even_at",
             vec![SqlStorageValue::String(source.to_string()), number(at_ms)?],
         )
         .map(|_| ())
@@ -226,7 +258,7 @@ impl StateStore for SqlStateStore {
 
     fn forget_even(&self, now_ms: u64) -> Result<(), CoreError> {
         self.run(
-            "DELETE FROM pairing_spent WHERE even_at <= ?",
+            "DELETE FROM rows_spent WHERE even_at <= ?",
             vec![number(now_ms)?],
         )
         .map(|_| ())

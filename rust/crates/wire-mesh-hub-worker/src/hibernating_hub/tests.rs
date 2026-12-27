@@ -20,6 +20,9 @@ use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
 use crate::mailbox_limits::{MAILBOX_LIMITS, PROVEN_LIMITS};
 
 const HUB: &str = "hub.example.com";
+/// What the hub reports when it refuses a frame for what its source has spent.
+const BEYOND_BUDGET: &str = "ignored a pairing or a proof beyond what a source may have saved";
+
 const HUB_ADDRESS: &str = "wss://hub.example.com/";
 
 /// The most the runtime keeps on a socket (<https://developers.cloudflare.com/durable-objects/api/websockets/>).
@@ -32,6 +35,8 @@ struct Wire {
     closed: Option<u16>,
     kept: Option<Kept>,
     refuses_state: bool,
+    /// Whether it takes nothing but the number of a state, as if every state were too large.
+    takes_numbers_only: bool,
     source: Option<SourceTag>,
 }
 
@@ -77,7 +82,9 @@ impl HubSocket for FakeSocket {
     fn keep(&self, state: Option<&CborValue>) -> Result<(), CoreError> {
         let mut wire = self.wire();
         let size = state.map_or(0, |state| wire_mesh_kernel::wire::to_vec(state).len());
-        if wire.refuses_state || size > MAX_ATTACHMENT_BYTES {
+        let too_large = size > MAX_ATTACHMENT_BYTES
+            || wire.takes_numbers_only && state.and_then(stored_from_value).is_none();
+        if wire.refuses_state || too_large {
             return Err(CoreError::Transport("too large".to_owned()));
         }
         wire.kept = state.cloned().map(Kept::Value);
@@ -733,17 +740,28 @@ async fn what_is_announced_is_stored_once_a_minute_and_a_pairing_at_once() {
     deliver(&hub, &gateway, &refresh).await;
     assert_eq!(saves(), 1);
 
-    // Nor is a new device, or an advert that says something else.
+    // A new device is stored at once. A pairing with it by a client the gateway is already paired with changes nothing the gateway's state says, and still outlives the object.
     let joined = Peer::new(0);
     let advert = joined.advert(CanonicalMap::new()).await;
     deliver(&hub, &gateway, &advert).await;
+    assert_eq!(saves(), 1);
+    let earlier = &others[others.len() - 1];
+    deliver(&hub, earlier, &connect(&joined)).await;
+    assert_eq!(saves(), 0);
+    hub = host.wake(&everyone);
+    quiet(&everyone);
+    deliver(&hub, earlier, &data(Some(&joined), None)).await;
+    let inbound = data(Some(&joined), Some(earlier));
+    assert_eq!(gateway.socket.frames(), [inbound]);
+
+    // An advert that says something else waits like any other.
     let busy = CborValue::Text("busy".to_owned());
     let extra = [("presence/status".to_owned(), busy)].into_iter().collect();
     let changed = fronted[0].advert_at(start + 61, extra).await;
     deliver(&hub, &gateway, &changed).await;
     assert_eq!(saves(), 0);
 
-    // A pairing is, and the new device with it.
+    // A pairing that changes the gateway's state is stored at once.
     let late = Peer::new(9);
     hub.accept(late.id, late.socket.clone());
     gossip(&hub, &[&late]).await;
@@ -786,7 +804,7 @@ async fn a_source_that_keeps_pairing_stops_at_its_budget_and_nobody_else_does() 
     assert!(made > 100, "{made}");
     assert!(made < most);
     assert_eq!(saves(), made as u64);
-    let refusal = "ignored a pairing beyond what a source may have saved";
+    let refusal = BEYOND_BUDGET;
     assert_eq!(host.lines(), [refusal]);
 
     // Neither a new object, a new connection nor a new device changes that.
@@ -814,6 +832,76 @@ async fn a_source_that_keeps_pairing_stops_at_its_budget_and_nobody_else_does() 
 }
 
 #[tokio::test]
+async fn a_state_that_keeps_crossing_the_limit_of_its_socket_is_stored_once_a_minute() {
+    let host = Host::new();
+    let peer = Peer::new(0);
+    let hub = host.wake(&[&peer]);
+    gossip(&hub, &[&peer]).await;
+    for second in 1..60 {
+        peer.socket.wire().takes_numbers_only = second % 2 == 1;
+        let advert = peer.advert_at(1_861_833_600 + second, CanonicalMap::new());
+        deliver(&hub, &peer, &advert.await).await;
+        host.clock.pass(1000);
+    }
+    assert_eq!(host.states.saves.load(Ordering::Relaxed), 1);
+    hub.forget(peer.id);
+    assert!(host.states.ids().expect("ids").is_empty());
+}
+
+#[tokio::test]
+async fn what_a_source_announces_and_proves_counts_against_its_budget() {
+    let host = Host::new();
+    let source = SourceTag::of([192, 0, 2, 1].into());
+    let peer = Peer::new(0);
+    peer.socket.wire().source = Some(source);
+    let hub = host.wake(&[]);
+    open(&hub, &peer).await;
+    peer.socket.wire().takes_numbers_only = true;
+    let now_ms = || host.clock.now_unix_ms();
+    let spend_while = |may: fn(u64, u64) -> bool| {
+        let mut even_at_ms = 0;
+        while may(even_at_ms, now_ms()) {
+            even_at_ms = even_after(even_at_ms, now_ms(), 1);
+        }
+        host.states.set_even_at(source, even_at_ms).expect("spend");
+    };
+    let even_at = || host.states.even_at(source).expect("spent");
+    let saves = || host.states.saves.swap(0, Ordering::Relaxed);
+
+    gossip(&hub, &[&peer]).await;
+    let announced = even_at();
+    assert!(announced > now_ms());
+    prove(&hub, &peer).await;
+    assert!(even_at() > announced);
+    assert_eq!(saves(), 2);
+
+    // An advert is still served when it is no longer stored, and leaves room for a new device.
+    host.clock.pass(REFRESH_SAVE_INTERVAL_MS);
+    spend_while(may_refresh);
+    let reader = Peer::new(1);
+    hub.accept(reader.id, reader.socket.clone());
+    let refresh = peer.advert_at(1_861_833_660, CanonicalMap::new()).await;
+    deliver(&hub, &peer, &refresh).await;
+    assert_eq!(reader.socket.frames(), [refresh]);
+    assert_eq!(saves(), 0);
+    let joined = Peer::new(0);
+    let advert = joined.advert(CanonicalMap::new()).await;
+    deliver(&hub, &peer, &advert).await;
+    assert_eq!(saves(), 1);
+
+    // Beyond the whole budget neither that nor a proof is stored.
+    spend_while(may_save);
+    let another = Peer::new(0);
+    let advert = another.advert(CanonicalMap::new()).await;
+    deliver(&hub, &peer, &advert).await;
+    assert!(host.lines().is_empty());
+    let proof = joined.proof(&peer.socket, HUB_ADDRESS).await;
+    deliver(&hub, &peer, &proof).await;
+    assert_eq!(saves(), 0);
+    assert_eq!(host.lines(), [BEYOND_BUDGET]);
+}
+
+#[tokio::test]
 async fn a_ban_reaches_the_sockets_a_new_object_inherits() {
     let mut host = Host::new();
     let (_, a, b) = paired(&host).await;
@@ -828,6 +916,27 @@ async fn a_ban_reaches_the_sockets_a_new_object_inherits() {
     assert!(b.socket.frames().is_empty());
     assert!(a.socket.frames().is_empty());
     assert_eq!(host.lines(), ["refused an advert of a banned device"]);
+}
+
+#[tokio::test]
+async fn a_banned_device_proves_nothing_and_its_log_is_not_served() {
+    let mut host = Host::new();
+    let (owner, reader) = (Peer::new(0), Peer::new(1));
+    let hub = host.wake(&[&owner, &reader]);
+    gossip(&hub, &[&owner, &reader]).await;
+    deliver(&hub, &owner, &have(&owner)).await;
+    deliver(&hub, &owner, &entry(&owner, b"one")).await;
+    quiet(&[&reader]);
+    deliver(&hub, &reader, &request(&owner)).await;
+    assert_eq!(reader.socket.frames(), [entry(&owner, b"one")]);
+
+    host.banned = HashSet::from([owner.device()]);
+    let woken = host.wake(&[&owner, &reader]);
+    prove(&woken, &owner).await;
+    assert_eq!(host.lines(), ["refused the proof of a banned device"]);
+    deliver(&woken, &reader, &request(&owner)).await;
+    assert!(reader.socket.frames().is_empty());
+    assert_eq!(host.lines(), ["refused a data frame: banned"]);
 }
 
 /// Connects `peer` as the runtime does, so that it is challenged.
