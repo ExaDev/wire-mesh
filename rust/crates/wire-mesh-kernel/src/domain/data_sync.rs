@@ -237,7 +237,12 @@ pub async fn handle_data_entries(
 }
 
 /// How many entries [`clear_log`] removes at a time.
-const CLEARED_AT_ONCE: u64 = 128;
+pub(crate) const CLEARED_AT_ONCE: u64 = 128;
+
+/// How many records [`clear_log`] writes or removes for a log of `head` entries, besides the entries.
+pub(crate) fn records_to_clear(head: u64) -> u64 {
+    head.div_ceil(CLEARED_AT_ONCE).saturating_add(1)
+}
 
 /// Removes `peer`'s log. The caller must keep it from being written meanwhile, as [`handle_data_entries`] says.
 ///
@@ -249,13 +254,23 @@ const CLEARED_AT_ONCE: u64 = 128;
 pub async fn clear_log(storage: &dyn KeyValueStorage, peer: &DeviceId) -> Result<(), CoreError> {
     let mut head = read_head_seq(storage, peer).await?;
     while head > 0 {
-        let kept = head.saturating_sub(CLEARED_AT_ONCE);
-        write_head_seq(storage, peer, kept).await?;
-        let removed: Vec<String> = (kept + 1..=head).map(|seq| entry_key(peer, seq)).collect();
-        storage.delete_all(&removed).await?;
-        head = kept;
+        head = shorten_log(storage, peer, head, 0).await?;
     }
     storage.delete(&head_key(peer)).await
+}
+
+/// Removes the newest entries of `peer`'s log, whose head is `head`: [`CLEARED_AT_ONCE`] of them, or fewer when that leaves `least`. Gives the new head.
+pub(crate) async fn shorten_log(
+    storage: &dyn KeyValueStorage,
+    peer: &DeviceId,
+    head: u64,
+    least: u64,
+) -> Result<u64, CoreError> {
+    let kept = head.saturating_sub(CLEARED_AT_ONCE).max(least);
+    write_head_seq(storage, peer, kept).await?;
+    let removed: Vec<String> = (kept + 1..=head).map(|seq| entry_key(peer, seq)).collect();
+    storage.delete_all(&removed).await?;
+    Ok(kept)
 }
 
 /// The entries this store holds for `peer` after `from_seq_exclusive`, in sequence order: the local read side of [`append_own_entry`] and [`handle_data_entries`], for replaying a log directly rather than syncing it.

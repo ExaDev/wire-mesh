@@ -46,7 +46,7 @@ pub use device_certificate::{
 pub use device_proof::{hub_name, prove_device, verify_device_proof, DeviceProofRejection};
 pub use handshake::{negotiate, NegotiationResult, SUPPORTED_PROTOCOL_VERSION};
 pub use hub_mailbox::{
-    is_data_frame, HubMailbox, MailboxLimits, MailboxRefusalReason, MailboxSender,
+    is_data_frame, HubMailbox, MailboxLimits, MailboxRefusalReason, MailboxSender, WriteBudget,
 };
 pub use peer_advert::{
     sign_peer_advert, verify_peer_advert, PeerAdvertRejection, PeerAdvertVerdict,

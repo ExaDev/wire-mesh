@@ -24,7 +24,7 @@ data-reset-frame = { type: "data-reset", peer: device-id }
 ```
 
 1. A hub MUST NOT act on one unless the connection it arrived on has proven that it speaks for `peer`, whatever the hub asks of other writes. It MAY hold one until the proof has come, as it does other frames.
-2. It removes every entry it holds for `peer` and answers with a `data-have` whose `head-seq` is 0. From then on it takes entries from sequence 1.
+2. It removes every entry it holds for `peer` and answers with a `data-have` whose `head-seq` is 0. From then on it takes entries from sequence 1. A hub that bounds how much its clients have it write MAY leave one unanswered, with some or all of the entries still there, and the device sends it again later.
 3. A hub MUST NOT remove a log because its device proves itself. The entries are most often the device's own.
 
 Any other receiver ignores the frame. A replica elsewhere keeps what it holds, so an application that lets others replicate its log from a hub tells them itself when it has started over.

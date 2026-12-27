@@ -8,7 +8,8 @@
 //! any registered peer may read from it (`data-request`). The hub says which
 //! device a frame comes from, and decides how sure of that it must be. Configurable bounds prevent unbounded
 //! growth: max log count, max total bytes and entries per log, and max single
-//! entry size.
+//! entry size. A hub that pays for what it writes can bound that too, with a
+//! [`WriteBudget`].
 //!
 //! A log is never dropped for being full or old alone. When a new one needs
 //! room, one that has gone unheard for long enough makes way for it, unless its
@@ -23,7 +24,7 @@ use crate::wire::Frame;
 
 use crate::domain::data_sync::{
     clear_log, handle_data_entries, handle_data_have, handle_data_request, head_seq_for,
-    DataEntriesOutcome,
+    read_entries, records_to_clear, shorten_log, DataEntriesOutcome, CLEARED_AT_ONCE,
 };
 use crate::domain::proven_devices::ProvenDevices;
 use crate::domain::room_path::{device_id_from_hex, device_id_to_hex};
@@ -45,6 +46,11 @@ fn device_of_bytes_key(key: &str) -> Option<DeviceId> {
 /// Under it is when the log's device was last heard from, in Unix milliseconds, followed by the source the log was started from when that is known.
 fn log_info_key(peer: &DeviceId) -> String {
     format!("mailbox/{}/info", device_id_to_hex(peer))
+}
+
+/// Under it are the number of the log's entries, the oldest, that were stored without paying for their removal ([`WriteBudget`]), and their size in bytes. All of them were when a log has no such note: nothing bounded its writes. Entries stored by a version that knows no budget, after this one noted something, pass for paid.
+fn log_unpaid_key(peer: &DeviceId) -> String {
+    format!("mailbox/{}/unpaid", device_id_to_hex(peer))
 }
 
 fn encode_count(value: usize) -> Vec<u8> {
@@ -99,6 +105,24 @@ impl Default for MailboxLimits {
     }
 }
 
+/// Bounds how much the senders of one source have a [`HubMailbox`] write, for a hub whose storage charges for each record written or removed.
+pub trait WriteBudget: Send + Sync {
+    /// Whether a sender from `source` may, at `now_ms` in Unix milliseconds, have `records` more records written or removed. When it may, they count as spent.
+    fn spend(&self, source: Option<SourceTag>, now_ms: u64, records: u64) -> bool;
+}
+
+/// What an entry costs: it is written, and removed again when its log is. Paying for both at once leaves little to pay when a log is emptied or makes way.
+const RECORDS_PER_ENTRY: u64 = 2;
+
+/// What a frame of entries costs besides them: the head and the size of the log.
+const RECORDS_PER_APPEND: u64 = 2;
+
+/// What a new log costs besides its entries: its information, its size, its note of unpaid entries, the number of logs and the record of its proven device are written, and the first three removed again.
+const RECORDS_PER_LOG: u64 = 8;
+
+/// What emptying a log costs besides its entries and its head: its size is written before and after, and its note of unpaid entries.
+const RECORDS_PER_CLEARING: u64 = 3;
+
 /// Reason a mailbox refused an incoming `core/data` frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MailboxRefusalReason {
@@ -114,6 +138,8 @@ pub enum MailboxRefusalReason {
     SizeLimit,
     /// The log would hold more bytes or more entries than it may.
     EntryLimit,
+    /// The sender's source has had the hub write as much as its [`WriteBudget`] allows for now.
+    WriteBudget,
     Gap,
 }
 
@@ -130,6 +156,7 @@ impl MailboxRefusalReason {
             MailboxRefusalReason::SourceLimit => "source-limit",
             MailboxRefusalReason::SizeLimit => "size-limit",
             MailboxRefusalReason::EntryLimit => "entry-limit",
+            MailboxRefusalReason::WriteBudget => "write-budget",
             MailboxRefusalReason::Gap => "gap",
         }
     }
@@ -167,6 +194,13 @@ struct Log {
     proven: bool,
 }
 
+/// The oldest entries of a log, whose removal is not paid for.
+#[derive(Debug, Clone, Copy)]
+struct Unpaid {
+    entries: u64,
+    bytes: usize,
+}
+
 type Logs = HashMap<DeviceId, Log>;
 
 /// Whether a new log has a place.
@@ -182,6 +216,7 @@ enum Room {
 pub struct HubMailbox {
     storage: Arc<dyn KeyValueStorage>,
     limits: MailboxLimits,
+    budget: Option<Arc<dyn WriteBudget>>,
     /// Held while a log is written, by every clone: what a write is checked against must still hold when it is recorded. It holds the logs there are, once they have been read from the storage.
     writing: Arc<tokio::sync::Mutex<Option<Logs>>>,
 }
@@ -201,8 +236,23 @@ impl HubMailbox {
         Self {
             storage,
             limits,
+            budget: None,
             writing: Arc::default(),
         }
+    }
+
+    /// Has every entry, every reset and every log that makes way spend from `budget`, and refuses what it does not allow. What has been removed of a log when the budget ends stays removed, and the next attempt goes on from there. Reading a log costs nothing. Neither does noting that its device was heard from, which is done once a day at most, or for a log of an earlier version that has no such note, once.
+    #[must_use]
+    pub fn with_budget(mut self, budget: Arc<dyn WriteBudget>) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    /// Whether `sender` may have `records` written or removed, which it has then spent.
+    fn spend(&self, sender: &MailboxSender<'_>, records: u64) -> bool {
+        self.budget
+            .as_ref()
+            .is_none_or(|budget| budget.spend(sender.source, sender.now_ms, records))
     }
 
     /// Whether the mailbox holds a log of `device`, which it does from the first entry on, also once the log has been reset.
@@ -285,7 +335,7 @@ impl HubMailbox {
         let handled = match frame {
             Frame::DataHave(have) => self.handle_have(&mut logs, sender, have).await?,
             Frame::DataEntries(entries) => self.handle_entries(&mut logs, sender, entries).await?,
-            Frame::DataReset(reset) => Ok(Some(self.reset(&mut logs, sender, reset).await?)),
+            Frame::DataReset(reset) => self.reset(&mut logs, sender, reset).await?,
             _ => Ok(None),
         };
         *writing = Some(logs);
@@ -385,27 +435,134 @@ impl HubMailbox {
         }
     }
 
-    async fn remove(&self, logs: &mut Logs, device: &DeviceId) -> Result<(), CoreError> {
-        clear_log(self.storage.as_ref(), device).await?;
-        self.storage.delete(&log_info_key(device)).await?;
-        self.storage.delete(&log_bytes_key(device)).await?;
-        logs.remove(device);
-        Ok(())
+    /// What is noted of the unpaid entries of `device`'s log.
+    async fn unpaid(&self, device: &DeviceId) -> Result<Option<Unpaid>, CoreError> {
+        let key = log_unpaid_key(device);
+        let Some(raw) = self.storage.get(&key).await? else {
+            return Ok(None);
+        };
+        let noted = std::str::from_utf8(&raw)
+            .ok()
+            .and_then(|text| text.split_once(' '))
+            .and_then(|(entries, bytes)| {
+                Some(Unpaid {
+                    entries: entries.parse().ok()?,
+                    bytes: bytes.parse().ok()?,
+                })
+            });
+        noted
+            .map(Some)
+            .ok_or_else(|| CoreError::Storage(format!("what is stored under {key} cannot be read")))
     }
 
-    /// Starts the sender's log, empty, or says why it cannot.
-    async fn start(
+    /// Whether the note of the unpaid entries of `device`'s log is missing or names more than `head`, the number it holds.
+    async fn lacks_unpaid_note(&self, device: &DeviceId, head: u64) -> Result<bool, CoreError> {
+        if self.budget.is_none() {
+            return Ok(false);
+        }
+        let noted = self.unpaid(device).await?;
+        Ok(noted.is_none_or(|unpaid| unpaid.entries > head))
+    }
+
+    async fn note_bytes(&self, device: &DeviceId, bytes: usize) -> Result<(), CoreError> {
+        self.storage
+            .set(&log_bytes_key(device), encode_count(bytes))
+            .await
+    }
+
+    async fn note_unpaid(&self, device: &DeviceId, unpaid: Unpaid) -> Result<(), CoreError> {
+        let Unpaid { entries, bytes } = unpaid;
+        self.storage
+            .set(
+                &log_unpaid_key(device),
+                format!("{entries} {bytes}").into_bytes(),
+            )
+            .await
+    }
+
+    /// Removes the entries of `device`'s log as far as `sender` may have that done, and says whether that was all of them. What it removed stays removed, so that asking again goes on from there, and what is left is a shorter log.
+    async fn clear(
+        &self,
+        sender: &MailboxSender<'_>,
+        device: &DeviceId,
+    ) -> Result<bool, CoreError> {
+        let storage = self.storage.as_ref();
+        let mut head = head_seq_for(storage, device).await?;
+        let noted = self.unpaid(device).await?;
+        // The entries that are paid for are the newest.
+        let mut unpaid = match noted.filter(|unpaid| unpaid.entries <= head) {
+            Some(unpaid) => unpaid,
+            None => Unpaid {
+                entries: head,
+                bytes: read_count(storage, &log_bytes_key(device)).await?,
+            },
+        };
+        // The size and the head are written besides.
+        let next_step = |entries: u64| match entries.min(CLEARED_AT_ONCE) {
+            0 => 0,
+            removed => removed + 2,
+        };
+        // With the first step, so that whatever is spent gets the log shorter.
+        let records = records_to_clear(head - unpaid.entries)
+            .saturating_add(RECORDS_PER_CLEARING)
+            .saturating_add(next_step(unpaid.entries));
+        if !self.spend(sender, records) {
+            return Ok(false);
+        }
+        // The size goes down before the entries it counted are removed, so that a failure part way leaves one that keeps nobody from writing on.
+        if head > unpaid.entries {
+            self.note_bytes(device, unpaid.bytes).await?;
+        }
+        while head > unpaid.entries {
+            head = shorten_log(storage, device, head, unpaid.entries).await?;
+        }
+        while head > 0 {
+            let kept = head.saturating_sub(CLEARED_AT_ONCE);
+            let removed = read_entries(storage, device, kept).await?;
+            let bytes: usize = removed.iter().map(Vec::len).sum();
+            unpaid = Unpaid {
+                entries: kept,
+                bytes: unpaid.bytes.saturating_sub(bytes),
+            };
+            self.note_bytes(device, unpaid.bytes).await?;
+            head = shorten_log(storage, device, head, kept).await?;
+            if head > 0 && !self.spend(sender, next_step(head)) {
+                self.note_unpaid(device, unpaid).await?;
+                return Ok(false);
+            }
+        }
+        clear_log(storage, device).await?;
+        Ok(true)
+    }
+
+    /// Has idle logs make way until there is a place for a log of `sender`'s, which has none, or says why there is none.
+    async fn make_room(
         &self,
         logs: &mut Logs,
         sender: &MailboxSender<'_>,
     ) -> Result<Result<(), MailboxRefusalReason>, CoreError> {
         loop {
-            match self.room(logs, sender).await? {
-                Room::Free => break,
-                Room::InPlaceOf(idle) => self.remove(logs, &idle).await?,
+            let idle = match self.room(logs, sender).await? {
+                Room::Free => return Ok(Ok(())),
+                Room::InPlaceOf(idle) => idle,
                 Room::None(reason) => return Ok(Err(reason)),
+            };
+            if !self.clear(sender, &idle).await? {
+                return Ok(Err(MailboxRefusalReason::WriteBudget));
             }
+            for key in [
+                log_info_key(&idle),
+                log_unpaid_key(&idle),
+                log_bytes_key(&idle),
+            ] {
+                self.storage.delete(&key).await?;
+            }
+            logs.remove(&idle);
         }
+    }
+
+    /// Starts the sender's log, empty, in the place there is for it.
+    async fn start(&self, logs: &mut Logs, sender: &MailboxSender<'_>) -> Result<(), CoreError> {
         let log = Log {
             source: sender.source,
             heard_at_ms: sender.now_ms,
@@ -418,8 +575,7 @@ impl HubMailbox {
         logs.insert(sender.device, log);
         self.storage
             .set(LOG_COUNT_KEY, encode_count(logs.len()))
-            .await?;
-        Ok(Ok(()))
+            .await
     }
 
     async fn handle_have(
@@ -467,10 +623,35 @@ impl HubMailbox {
         if frame.from_seq != head {
             return Ok(Err(MailboxRefusalReason::Gap));
         }
-        if logs.contains_key(&frame.peer) {
+        let starts = !logs.contains_key(&frame.peer);
+        if starts {
+            if let Err(reason) = self.make_room(logs, sender).await? {
+                return Ok(Err(reason));
+            }
+        }
+        let lacks_note = self.lacks_unpaid_note(&frame.peer, head).await?;
+        let besides = if starts {
+            RECORDS_PER_LOG
+        } else {
+            u64::from(lacks_note)
+        };
+        let records = (frame.entries.len() as u64)
+            .saturating_mul(RECORDS_PER_ENTRY)
+            .saturating_add(RECORDS_PER_APPEND + besides);
+        if !self.spend(sender, records) {
+            return Ok(Err(MailboxRefusalReason::WriteBudget));
+        }
+        if starts {
+            self.start(logs, sender).await?;
+        } else {
             self.hear(logs, &sender.device, sender.now_ms).await?;
-        } else if let Err(reason) = self.start(logs, sender).await? {
-            return Ok(Err(reason));
+        }
+        if lacks_note {
+            let unpaid = Unpaid {
+                entries: head,
+                bytes: held,
+            };
+            self.note_unpaid(&frame.peer, unpaid).await?;
         }
         if handle_data_entries(self.storage.as_ref(), frame).await? != DataEntriesOutcome::Applied {
             return Ok(Err(MailboxRefusalReason::Gap));
@@ -490,18 +671,27 @@ impl HubMailbox {
         logs: &mut Logs,
         sender: &MailboxSender<'_>,
         frame: &DataResetFrame,
-    ) -> Result<Frame, CoreError> {
-        clear_log(self.storage.as_ref(), &frame.peer).await?;
+    ) -> Result<Result<Option<Frame>, MailboxRefusalReason>, CoreError> {
+        if !self.clear(sender, &frame.peer).await? {
+            return Ok(Err(MailboxRefusalReason::WriteBudget));
+        }
         if logs.contains_key(&frame.peer) {
             self.storage
                 .set(&log_bytes_key(&frame.peer), encode_count(0))
                 .await?;
+            if self.lacks_unpaid_note(&frame.peer, 0).await? {
+                let none = Unpaid {
+                    entries: 0,
+                    bytes: 0,
+                };
+                self.note_unpaid(&frame.peer, none).await?;
+            }
             self.hear(logs, &sender.device, sender.now_ms).await?;
         }
-        Ok(Frame::DataHave(DataHaveFrame {
+        Ok(Ok(Some(Frame::DataHave(DataHaveFrame {
             peer: frame.peer,
             head_seq: 0,
-        }))
+        }))))
     }
 }
 
@@ -1049,5 +1239,240 @@ mod tests {
             );
         }
         assert_eq!(append(&mailbox, &by(dev(1)), 0).await, None);
+    }
+
+    /// Allows a number of records, whoever asks.
+    struct Purse(std::sync::Mutex<u64>);
+
+    impl Purse {
+        fn holding(records: u64) -> Arc<Self> {
+            Arc::new(Self(std::sync::Mutex::new(records)))
+        }
+
+        fn left(&self) -> u64 {
+            *self.0.lock().expect("purse")
+        }
+    }
+
+    impl WriteBudget for Purse {
+        fn spend(&self, _: Option<SourceTag>, _: u64, records: u64) -> bool {
+            let mut left = self.0.lock().expect("purse");
+            let rest = left.checked_sub(records);
+            *left = rest.unwrap_or(*left);
+            rest.is_some()
+        }
+    }
+
+    /// A storage that counts the records written and removed.
+    struct Counting(MemoryStorage, std::sync::atomic::AtomicU64);
+
+    impl Counting {
+        fn count(&self, records: usize) {
+            self.1
+                .fetch_add(records as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn counted(&self) -> u64 {
+            self.1.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl KeyValueStorage for Counting {
+        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, CoreError> {
+            self.0.get(key).await
+        }
+
+        async fn set(&self, key: &str, value: Vec<u8>) -> Result<(), CoreError> {
+            self.count(1);
+            self.0.set(key, value).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), CoreError> {
+            self.count(1);
+            self.0.delete(key).await
+        }
+
+        async fn delete_all(&self, keys: &[String]) -> Result<(), CoreError> {
+            self.count(keys.len());
+            self.0.delete_all(keys).await
+        }
+
+        async fn keys(&self, prefix: &str) -> Result<Vec<String>, CoreError> {
+            self.0.keys(prefix).await
+        }
+    }
+
+    /// What became of `frame`.
+    async fn refusal(
+        mailbox: &HubMailbox,
+        sender: &MailboxSender<'_>,
+        frame: &Frame,
+    ) -> Option<MailboxRefusalReason> {
+        let mut refused = None;
+        mailbox
+            .handle(Some(sender), frame, |reason| refused = Some(reason))
+            .await
+            .expect("handle");
+        refused
+    }
+
+    #[tokio::test]
+    async fn whatever_is_written_and_removed_was_paid_for() {
+        const PURSE: u64 = 1_000_000;
+        let storage = Arc::new(Counting(MemoryStorage::new(), Default::default()));
+        let purse = Purse::holding(PURSE);
+        let limits = MailboxLimits {
+            max_logs: 1,
+            idle_ms: MS_PER_DAY,
+            ..MailboxLimits::default()
+        };
+        let mailbox = HubMailbox::new(storage.clone(), limits).with_budget(purse.clone());
+        // Each device takes the place of the one before.
+        for device in 1..=4 {
+            let sender = MailboxSender {
+                now_ms: u64::from(device) * limits.idle_ms,
+                ..by(dev(device))
+            };
+            // Enough that emptying the log takes more than one step.
+            let (many, one) = (vec![vec![1]; 300], vec![vec![1]]);
+            for frame in [
+                entries(sender.device, 0, many.clone()),
+                entries(sender.device, 300, one),
+                Frame::DataReset(DataResetFrame {
+                    peer: sender.device,
+                }),
+                entries(sender.device, 0, many),
+            ] {
+                assert_eq!(refusal(&mailbox, &sender, &frame).await, None);
+                assert!(storage.counted() <= PURSE - purse.left());
+            }
+        }
+        assert_eq!(storage.keys(PREFIX).await.expect("keys").len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_budget_that_is_spent_stops_writes_and_no_reads() {
+        let storage = Arc::new(Counting(MemoryStorage::new(), Default::default()));
+        let cost = RECORDS_PER_LOG + RECORDS_PER_APPEND + RECORDS_PER_ENTRY;
+        let purse = Purse::holding(cost);
+        let mailbox =
+            HubMailbox::new(storage.clone(), MailboxLimits::default()).with_budget(purse.clone());
+        let (owner, other) = (by(dev(1)), by(dev(2)));
+        // One entry more than there is for writes nothing at all.
+        let two = entries(owner.device, 0, vec![Vec::new(); 2]);
+        let spent = Some(MailboxRefusalReason::WriteBudget);
+        assert_eq!(refusal(&mailbox, &owner, &two).await, spent);
+        assert_eq!((storage.counted(), purse.left()), (0, cost));
+        assert_eq!(append(&mailbox, &owner, 0).await, None);
+        assert_eq!(purse.left(), 0);
+
+        let written = storage.counted();
+        let reset = Frame::DataReset(DataResetFrame { peer: owner.device });
+        assert_eq!(append(&mailbox, &owner, 1).await, spent);
+        assert_eq!(append(&mailbox, &other, 0).await, spent);
+        assert_eq!(refusal(&mailbox, &owner, &reset).await, spent);
+        assert_eq!(storage.counted(), written);
+        let read = Frame::DataRequest(DataRequestFrame {
+            peer: owner.device,
+            from_seq: 0,
+        });
+        let reply = mailbox.handle(Some(&other), &read, |_| {}).await;
+        assert_eq!(reply, Ok(Some(entries(owner.device, 0, vec![vec![1]]))));
+    }
+
+    #[tokio::test]
+    async fn entries_stored_before_there_was_a_budget_pay_for_their_removal() {
+        let storage = Arc::new(Counting(MemoryStorage::new(), Default::default()));
+        let limits = MailboxLimits::default();
+        let owner = by(dev(1));
+        let many = entries(owner.device, 0, vec![vec![1]; 300]);
+        let unbounded = HubMailbox::new(storage.clone(), limits);
+        assert_eq!(refusal(&unbounded, &owner, &many).await, None);
+        let before = storage.counted();
+
+        let (first, second) = (Purse::holding(200), Purse::holding(1_000));
+        let mailbox = HubMailbox::new(storage.clone(), limits).with_budget(first.clone());
+        assert_eq!(append(&mailbox, &owner, 300).await, None);
+        let reset = Frame::DataReset(DataResetFrame { peer: owner.device });
+        let spent = Some(MailboxRefusalReason::WriteBudget);
+        assert_eq!(refusal(&mailbox, &owner, &reset).await, spent);
+        assert!(storage.counted() - before <= 200 - first.left());
+        let head = head_seq_for(storage.as_ref(), &owner.device).await;
+        assert_eq!(head, Ok(300 - CLEARED_AT_ONCE));
+
+        // The next object goes on from there.
+        let mailbox = HubMailbox::new(storage.clone(), limits).with_budget(second.clone());
+        assert_eq!(refusal(&mailbox, &owner, &reset).await, None);
+        let paid = (200 - first.left()) + (1_000 - second.left());
+        assert!(storage.counted() - before <= paid);
+        assert!(storage.keys("data/").await.expect("keys").is_empty());
+
+        // What is stored from now on has paid.
+        assert_eq!(refusal(&mailbox, &owner, &many).await, None);
+        let left = second.left();
+        assert_eq!(refusal(&mailbox, &owner, &reset).await, None);
+        assert_eq!(
+            left - second.left(),
+            records_to_clear(300) + RECORDS_PER_CLEARING
+        );
+    }
+
+    #[tokio::test]
+    async fn a_log_that_made_way_in_part_can_be_written_on() {
+        let storage = Arc::new(Counting(MemoryStorage::new(), Default::default()));
+        let limits = MailboxLimits {
+            max_logs: 1,
+            max_log_bytes: 300,
+            ..MailboxLimits::default()
+        };
+        let owner = by(dev(1));
+        let unbounded = HubMailbox::new(storage.clone(), limits);
+        let full = entries(owner.device, 0, vec![vec![1]; 300]);
+        assert_eq!(refusal(&unbounded, &owner, &full).await, None);
+
+        let newcomer = MailboxSender {
+            now_ms: limits.idle_ms,
+            ..by(dev(2))
+        };
+        let step = records_to_clear(0) + RECORDS_PER_CLEARING + CLEARED_AT_ONCE + 2;
+        let spent = Some(MailboxRefusalReason::WriteBudget);
+        // Too little for one step costs nothing, and whatever costs something removes something.
+        for (held, left, head) in [(step - 1, step - 1, 300), (step + 5, 5, 172)] {
+            let purse = Purse::holding(held);
+            let mailbox = HubMailbox::new(storage.clone(), limits).with_budget(purse.clone());
+            assert_eq!(append(&mailbox, &newcomer, 0).await, spent);
+            assert_eq!(purse.left(), left);
+            let now = head_seq_for(storage.as_ref(), &owner.device).await;
+            assert_eq!(now, Ok(head));
+            let bytes = read_count(storage.as_ref(), &log_bytes_key(&owner.device)).await;
+            assert_eq!(bytes.map(|bytes| bytes as u64), Ok(head));
+            let noted = mailbox.unpaid(&owner.device).await.expect("note");
+            assert!(
+                noted.is_none_or(|unpaid| (unpaid.entries, unpaid.bytes as u64) == (head, head))
+            );
+        }
+
+        let mailbox = HubMailbox::new(storage, limits).with_budget(Purse::holding(1_000));
+        let rest = entries(owner.device, 172, vec![vec![1]; 128]);
+        assert_eq!(refusal(&mailbox, &owner, &rest).await, None);
+        let full = Some(MailboxRefusalReason::EntryLimit);
+        assert_eq!(append(&mailbox, &owner, 300).await, full);
+    }
+
+    #[tokio::test]
+    async fn a_log_that_cannot_be_started_costs_nothing() {
+        let limits = MailboxLimits {
+            max_logs: 1,
+            ..MailboxLimits::default()
+        };
+        let purse = Purse::holding(1_000);
+        let mailbox =
+            HubMailbox::new(Arc::new(MemoryStorage::new()), limits).with_budget(purse.clone());
+        assert_eq!(append(&mailbox, &by(dev(1)), 0).await, None);
+        let left = purse.left();
+        let refused = Some(MailboxRefusalReason::LogLimit);
+        assert_eq!(append(&mailbox, &by(dev(2)), 0).await, refused);
+        assert_eq!(purse.left(), left);
     }
 }
