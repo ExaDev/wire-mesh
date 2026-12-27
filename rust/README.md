@@ -48,6 +48,8 @@ crates/
                                the host set for it (see Introductions).
   wire-mesh-receipt/           Receipts of what one member used of another's, signed by both, and the balance in
                                each unit (conformance/spec/receipts.md).
+  wire-mesh-steward/           Devices that look after a job while its submitter is away: they agree on its
+                               lease and results by 2f+1 of 3f+1, and hold its key in parts (see Stewards).
   wire-mesh-hub-worker/        The hosted relay hub as a Cloudflare Worker: RelayHub and HubMailbox over
                                the hibernating WebSockets and storage of one Durable Object.
   wire-mesh-hub-deploy/        The hub-deploy binary: rolls a hub version out in stages and checks a
@@ -208,6 +210,17 @@ The rules and the records are the application's to keep. Both take the `Freshnes
 `wire-mesh-receipt` keeps account of what members use of each other's devices. The requester's device signs a `UsageRequest` with the most the work may use. The host checks it with `UsageRequest::verify`, does the work, signs a `Receipt` of what it measured and calls `offer`, which puts the receipt in the host's own `LedgerStore` and asks the requester to sign it too. The requester answers with an `OfferHandler`, registered for `USAGE_RECEIPT_VERB`, whose `Judge` compares the receipt with what the requester measured itself.
 
 A receipt that the requester did not sign counts on both sides, marked disputed. No receipt counts for more than its request allows. `Ledger::balance` gives each unit by itself, tokens of one model never added to those of another, and says how much of it is disputed. Both members have the same balance once they hold the same receipts, so offer the disputed ones again when a requester that was away comes back. The balance is a record: whether to work for a member who is far ahead is the application's decision.
+
+## Stewards
+
+`wire-mesh-steward` lets 3f+1 devices look after a job whose submitter is away, though f of them are dishonest or off (`conformance/spec/stewards.md`). `Terms` name the job, its stewards and how long a lease lasts. Each of them opens a `Steward`, which agrees with the others on one order of `Entry`s: leases under numbers that only go up, checkpoints, one result, and a handover to others.
+
+- It does no networking. `want`, `receive` and `tick` return the `Word`s to send to every other steward, by any channel, and a word can be lost, repeated or late. Call `tick` about once a second.
+- The application's `Judge` says which host may have the job and whether content is stored where it should be.
+- A host asks every steward for a grant with an `Ask`, merges what they sign into one `Grant` and checks it with `Grant::holds`. It counts its lease from before it asked.
+- `share_key` seals the job's key and makes a part for each steward, and `open_key` opens it with 2f+1 of them. Send a part only over an encrypted session.
+
+What a steward promised is in its storage, so run one on one device only and never put an old copy of its storage back.
 
 ## The hosted hub
 

@@ -2934,6 +2934,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "wire-mesh-steward"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "async-trait",
+ "hkdf",
+ "rand 0.8.8",
+ "sha2 0.11.3",
+ "tokio",
+ "wire-mesh-kernel",
+ "wire-mesh-threshold",
+ "zeroize",
+]
+
+[[package]]
 name = "wire-mesh-threshold"
 version = "0.1.0"
 dependencies = [
