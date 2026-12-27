@@ -28,6 +28,9 @@ use wire_mesh_kernel::wire::management::{ManageCommand, ManageOutcome, ManagePar
 use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 use wire_mesh_kernel::wire::value::CborValue;
 use wire_mesh_kernel::wire::Frame;
+use wire_mesh_receipt::{
+    Judge, LedgerStore, OfferHandler, Receipt, Usage, UsageRequest, Usages, USAGE_RECEIPT_VERB,
+};
 use wire_mesh_threshold::keygen_network::{
     handle_keygen_confirm, handle_keygen_round1, handle_keygen_round2, run_fresh_threshold_dkg,
     KeygenRoundCollectors, RunFreshThresholdDkg,
@@ -173,8 +176,63 @@ struct Counters {
     gaps: u64,
 }
 
+/// The hardware that the usage receipts of a check are about.
+pub const CHECKED_HARDWARE: &str = "cross-host check";
+
+/// How long a request in a check may be waited for.
+const REQUEST_LIFETIME_MS: u64 = 60_000;
+
+/// Time on [`CHECKED_HARDWARE`].
+pub fn held_for(milliseconds: u64) -> Outcome<Usages> {
+    Ok(Usages::new([Usage::Hardware {
+        hardware: CHECKED_HARDWARE.to_owned(),
+        milliseconds,
+    }])?)
+}
+
+/// Asks `host` for work that holds the hardware for `limit` milliseconds at most.
+pub async fn ask_for_work(
+    identity: &NodeIdentity,
+    host: DeviceId,
+    limit: u64,
+) -> Outcome<UsageRequest> {
+    let now = SystemClock.now_unix_ms();
+    let expires = now + REQUEST_LIFETIME_MS;
+    Ok(UsageRequest::sign(identity, None, host, held_for(limit)?, now, expires).await?)
+}
+
+/// The receipt of `identity`, which `request` asked, for work that held the hardware for `used` milliseconds.
+pub async fn did_work(
+    identity: &NodeIdentity,
+    request: UsageRequest,
+    used: u64,
+) -> Outcome<Receipt> {
+    let now = SystemClock.now_unix_ms();
+    request
+        .verify(identity, &RevocationView::new(), *identity.device_id(), now)
+        .await?;
+    Ok(Receipt::sign(identity, None, request, now, now, held_for(used)?).await?)
+}
+
+/// What a device that asked for work measured of it, by the hash of the request.
+#[derive(Default)]
+struct Measured(Mutex<HashMap<[u8; 32], u64>>);
+
+#[async_trait::async_trait]
+impl Judge for Measured {
+    async fn agrees(&self, receipt: &Receipt) -> bool {
+        let measured = lock(&self.0).get(&receipt.request_hash().0).copied();
+        measured
+            .and_then(|measured| held_for(measured).ok())
+            .is_some_and(|measured| receipt.claims().used == measured)
+    }
+}
+
 struct Node {
     identity: Arc<NodeIdentity>,
+    ledger_storage: Arc<MemoryStorage>,
+    ledger: Arc<LedgerStore>,
+    measured: Arc<Measured>,
     hub: String,
     logs: MemoryStorage,
     revocations: RevocationStore,
@@ -242,6 +300,14 @@ fn accept_all() -> BulkOfferHandler {
 }
 
 impl Node {
+    fn offers(&self) -> OfferHandler {
+        OfferHandler::new(
+            Arc::clone(&self.ledger),
+            Arc::clone(&self.identity) as Arc<dyn Identity>,
+            Arc::clone(&self.measured) as Arc<dyn Judge>,
+        )
+    }
+
     fn hub_session(&self) -> Outcome<Arc<Session>> {
         Ok(Arc::clone(self.hub_session.get().ok_or("not on the hub")?))
     }
@@ -702,6 +768,37 @@ impl Driver {
                     Err(other) => Err(other.into()),
                 }
             }
+            // Asks the check's device for work, of which this node then finds that it held the hardware for `measured` milliseconds.
+            "usage-ask" => {
+                let (host, limit) = (fields.device("host")?, fields.uint("limit")?);
+                let request = ask_for_work(&node.identity, host, limit).await?;
+                lock(&node.measured.0).insert(request.hash().0, fields.uint("measured")?);
+                ok(vec![("request", bytes(request.encode()))])
+            }
+            // Does the work of a request for this node.
+            "usage-work" => {
+                let request = UsageRequest::decode(&fields.bytes("request")?)?;
+                let receipt = did_work(&node.identity, request, fields.uint("used")?).await?;
+                node.ledger.record(receipt.clone()).await?;
+                ok(vec![("receipt", bytes(receipt.encode()))])
+            }
+            "usage-record" => {
+                node.ledger
+                    .record(Receipt::decode(&fields.bytes("receipt")?)?)
+                    .await?;
+                ok(vec![])
+            }
+            // The balance with `peer`, read afresh from what this node stored.
+            "usage-balance" => {
+                let ledger = LedgerStore::open(
+                    Arc::clone(&node.ledger_storage) as Arc<dyn KeyValueStorage>,
+                    Arc::clone(&node.identity) as Arc<dyn Identity>,
+                    *node.identity.device_id(),
+                )
+                .await?;
+                let balance = ledger.ledger().await.balance(&fields.device("peer")?);
+                ok(vec![("balance", CborValue::Text(balance.to_string()))])
+            }
             "fetch-mailbox" => {
                 let (head, digest) = node.fetch_mailbox(fields.device("owner")?).await?;
                 ok(vec![
@@ -926,6 +1023,12 @@ async fn serve_direct(node: Arc<Node>, connection: Box<dyn Connection>) -> Outco
                 peer,
             }),
         );
+    let registry = match peer {
+        Some(peer) => {
+            registry.register(USAGE_RECEIPT_VERB, Arc::new(node.offers().with_peer(peer)))
+        }
+        None => registry,
+    };
     let (session, events) = direct_session(connection, registry).await?;
     link.attach(Arc::clone(&session));
     // The slot was made in this call, so nothing has set it.
@@ -942,7 +1045,17 @@ pub async fn run(listen: &str, hub: &str) -> Outcome<()> {
     let kernel = TokioMeshTransport::new(tls.clone(), REGION, [REGION.to_owned()])?;
     let kernel_issuer = SigningKey::from_bytes(&NodeIdentity::generate_ed25519().export_secret());
     kernel.trust_issuer(kernel.local_host_id(), kernel_issuer.verifying_key())?;
+    let ledger_storage = Arc::new(MemoryStorage::new());
+    let ledger = LedgerStore::open(
+        Arc::clone(&ledger_storage) as Arc<dyn KeyValueStorage>,
+        Arc::clone(&identity) as Arc<dyn Identity>,
+        *identity.device_id(),
+    )
+    .await?;
     let node = Arc::new(Node {
+        ledger_storage,
+        ledger: Arc::new(ledger),
+        measured: Arc::default(),
         hub: hub.to_owned(),
         logs: MemoryStorage::new(),
         revocations: RevocationStore::load(Arc::new(MemoryStorage::new()), identity.as_ref())
@@ -1003,7 +1116,8 @@ pub async fn run(listen: &str, hub: &str) -> Outcome<()> {
                 node: Arc::clone(&node),
                 peer: None,
             }),
-        );
+        )
+        .register(USAGE_RECEIPT_VERB, Arc::new(node.offers()));
     // The hub may be starting at the same time as this node.
     let joined = eventually("reaching the hub", || async {
         match TcpTransport::new().connect(hub).await {
