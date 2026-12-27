@@ -36,6 +36,7 @@ use wire_mesh_kernel::wire::transport::{
 };
 use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
 use wire_mesh_kernel::wire::{encode_frame, Frame};
+use wire_mesh_receipt::{offer, LedgerStore, Receipt, Tally, Unit, UsageRequest};
 use wire_mesh_threshold::identifiers::identifier_for_device;
 use wire_mesh_threshold::identity::ThresholdCoordinator;
 use wire_mesh_threshold::keygen_network::{
@@ -60,8 +61,9 @@ use wire_mesh_tokio::{read_kernel_frame, write_kernel_frame, TokioMeshTransport,
 
 use crate::hub::AUDIT_OFFSET;
 use crate::node::{
-    deliver_keygen, pooled_work, KeptGroup, RelaySender, GRANTED_ROOT, GRANTED_VERB, KERNEL_OFFSET,
-    LOG_BATCH, REGION, STREAM_WINDOW, TLS_OFFSET, TOKEN_LIFETIME_MS,
+    ask_for_work, deliver_keygen, did_work, pooled_work, KeptGroup, RelaySender, CHECKED_HARDWARE,
+    GRANTED_ROOT, GRANTED_VERB, KERNEL_OFFSET, LOG_BATCH, REGION, STREAM_WINDOW, TLS_OFFSET,
+    TOKEN_LIFETIME_MS,
 };
 use crate::support::{
     direct_session, drive, drive_command, eventually, hex, join_hub, node_scope, sha256, shifted,
@@ -1719,6 +1721,91 @@ async fn group_grants(cx: &Context) -> Outcome<String> {
     Ok("a host works for a member of another group by a grant once it has a statement of each, and for whom the member passed it on to; a removal there, heard of over the relay, ends both, and a withdrawal ends the rest".to_owned())
 }
 
+/// The check works for each node and each node for it. The first node is asked directly, the second over the relay.
+async fn usage_receipts(cx: &Context) -> Outcome<String> {
+    let own = *cx.identity.device_id();
+    let ledger = LedgerStore::open(
+        Arc::new(MemoryStorage::new()),
+        Arc::clone(&cx.identity) as Arc<dyn Identity>,
+        own,
+    )
+    .await?;
+    let (node, _events) =
+        tls_session(&cx.identity, &cx.node, cx.node_id, HandlerRegistry::new()).await?;
+    let hub = join_hub(&cx.hub, &cx.identity, HandlerRegistry::new()).await?;
+    let unit = Unit::HardwareMilliseconds(CHECKED_HARDWARE.to_owned());
+    for (session, via, peer) in [
+        (&node, None, cx.node_id),
+        (&hub.session, Some(cx.second_id), cx.second_id),
+    ] {
+        // Each a limit, what the node measured, what the check says it used and whether the node signs that.
+        for (limit, measured, used, agreed) in [
+            (1_000, 400, 400, true),
+            (1_000, 30, 90, false),
+            (1_000, 5_000, 5_000, false),
+        ] {
+            let asked = vec![
+                ("host", bytes(own.0)),
+                ("limit", CborValue::UInt(limit)),
+                ("measured", CborValue::UInt(measured)),
+            ];
+            let request = drive(session, via, "usage-ask", asked, None)
+                .await?
+                .bytes("request")?;
+            let receipt = did_work(&cx.identity, UsageRequest::decode(&request)?, used).await?;
+            let settled = offer(&ledger, session, via, receipt).await?;
+            ensure(
+                settled.is_disputed() != agreed,
+                format!("{used} ms of {limit}, measured as {measured}, came back signed: {agreed}"),
+            )?;
+        }
+        // Work the other way, first with the node's signature alone.
+        for (used, signs) in [(200, true), (7_000, false)] {
+            let request = ask_for_work(&cx.identity, peer, 300).await?;
+            let work = vec![
+                ("request", bytes(request.encode())),
+                ("used", CborValue::UInt(used)),
+            ];
+            let receipt = drive(session, via, "usage-work", work, None)
+                .await?
+                .bytes("receipt")?;
+            let receipt = Receipt::decode(&receipt)?;
+            ledger.record(receipt.clone()).await?;
+            if signs {
+                let signed = receipt.countersign(cx.identity.as_ref()).await?;
+                ledger.record(signed.clone()).await?;
+                let signed = vec![("receipt", bytes(signed.encode()))];
+                drive(session, via, "usage-record", signed, None).await?;
+            }
+        }
+        // Nobody else can do the work asked of the node.
+        let request = ask_for_work(&cx.identity, peer, 1).await?;
+        let stranger = NodeIdentity::generate_es256();
+        ensure(
+            did_work(&stranger, request, 1).await.is_err(),
+            "a device did the work asked of another",
+        )?;
+
+        let balance = ledger.ledger().await.balance(&peer);
+        let tally = |total, disputed| Some(Tally { total, disputed });
+        ensure(
+            balance.lent.get(&unit).copied() == tally(1_490, 1_090)
+                && balance.borrowed.get(&unit).copied() == tally(500, 300),
+            format!("the balance is not what was agreed and capped: {balance}"),
+        )?;
+        let of_check = vec![("peer", bytes(own.0))];
+        let theirs = drive(session, via, "usage-balance", of_check, None)
+            .await?
+            .text("balance")?;
+        let ours = balance.mirrored().to_string();
+        ensure(
+            theirs == ours,
+            format!("the two sides disagree: {theirs} is not {ours}"),
+        )?;
+    }
+    Ok("each side reads the same balance from its own store, directly and over the relay; what the requester would not sign is disputed and counts up to the limit it signed".to_owned())
+}
+
 /// Runs every check against the hub and the nodes, printing a line for each, and returns whether all went as expected.
 pub async fn run(hub: &str, node: &str, second: &str) -> Outcome<bool> {
     let mut ids = Vec::new();
@@ -1795,5 +1882,6 @@ pub async fn run(hub: &str, node: &str, second: &str) -> Outcome<bool> {
     check!("groups", groups);
     check!("group removal", group_removal);
     check!("group grants", group_grants);
+    check!("usage receipts", usage_receipts);
     Ok(as_expected)
 }
