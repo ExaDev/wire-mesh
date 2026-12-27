@@ -23,8 +23,8 @@ use wire_mesh_kernel::wire::{
 
 use crate::advert_policy::public_hub_advert_policy;
 use crate::attachment::{state_from_value, state_to_value, stored_from_value, stored_to_value};
-use crate::pairing_budget::{even_after, may_pair};
-use crate::state_store::{StateId, StateStore, StoredState};
+use crate::row_budget::{even_after, may_refresh, may_save};
+use crate::state_store::{rows_of, StateId, StateStore, StoredState};
 use crate::verifier::Verifier;
 
 /// RFC 6455 close codes.
@@ -32,7 +32,7 @@ const CLOSE_NORMAL: u16 = 1000;
 const CLOSE_PROTOCOL_ERROR: u16 = 1002;
 const CLOSE_SERVICE_RESTART: u16 = 1012;
 
-/// How long a state in storage may lack what its connection has announced since, in milliseconds. Devices announce themselves again and again, and each save is charged to the account. A hub built from storage gives out adverts at most this much older than the last it had, and learns of a device that is newer than the state when that announces itself again. A pairing is saved at once, with every device the connection has by then.
+/// How long a state in storage may lack what its connection has announced since, in milliseconds. Devices announce themselves again and again, and each save is charged to the account. A hub built from storage gives out adverts at most this much older than the last it had, as long as the source has not used up its [`row_budget`](crate::row_budget). A pairing is saved at once, and so is a device the state lacks, within that budget.
 const REFRESH_SAVE_INTERVAL_MS: u64 = 60_000;
 
 /// The number the host knows a socket by, unique for the life of one hub.
@@ -130,31 +130,47 @@ impl<S> Clone for Held<S> {
     }
 }
 
-/// A connection's state as it was last put in storage.
-struct Saved {
-    id: StateId,
-    at_ms: u64,
-    /// It, without what an advert changes. `None` when it is not known, so that the next one is saved.
-    lasting: Option<RelayConnectionState>,
+/// What a hub built now would find kept of a connection, on its socket or in storage.
+#[derive(Default)]
+struct KeptState {
+    /// Where it was last put in storage, which its socket may no longer refer to: a state that fits the socket again leaves its row until the connection ends, since one that kept crossing the limit would be charged for each time.
+    row: Option<StateId>,
+    /// When that was, or 0.
+    stored_at_ms: u64,
+    /// `None` when it is not known, so that the next one is saved.
+    essence: Option<Essence>,
 }
 
-/// What of `state` its client cannot make good by announcing its devices again: the pairings, the challenge and the proofs.
-fn lasting(mut state: RelayConnectionState) -> RelayConnectionState {
-    state.device = None;
-    state.adverts.clear();
-    state
+/// What of a connection's state is saved before its clients could miss it.
+struct Essence {
+    /// It, without what an advert changes: the pairings, the challenge and the proofs, which no client knows to renew.
+    lasting: RelayConnectionState,
+    /// The devices it announces. A pairing with one the next hub does not know would be lost to the other side for good.
+    devices: HashSet<DeviceId>,
+}
+
+impl Essence {
+    fn of(mut state: RelayConnectionState) -> Self {
+        let devices = state.adverts.iter().map(|advert| advert.device).collect();
+        state.device = None;
+        state.adverts.clear();
+        Self {
+            lasting: state,
+            devices,
+        }
+    }
 }
 
 /// The sockets this hub holds, by their own number and by their connection's.
 struct Sockets<S> {
     held: HashMap<SocketId, Held<S>>,
     by_connection: HashMap<u64, Arc<S>>,
-    /// Where the states too large for their sockets are stored, by connection.
-    stored: HashMap<u64, Saved>,
+    /// What is kept of each connection.
+    kept: HashMap<u64, KeptState>,
     /// Above every number in use.
     next_stored: StateId,
-    /// How many states this hub has put in storage.
-    saves: u64,
+    /// How many rows this hub has stored of what no client could make good. Whoever's frame made it do so pays for them.
+    essential_rows: u64,
 }
 
 /// What a hub needs of the object it runs in.
@@ -205,9 +221,9 @@ impl<S: HubSocket> HibernatingHub<S> {
         let sockets: Shared<S> = Arc::new(Mutex::new(Sockets {
             held: HashMap::new(),
             by_connection: HashMap::new(),
-            stored: HashMap::new(),
+            kept: HashMap::new(),
             next_stored: 0,
-            saves: 0,
+            essential_rows: 0,
         }));
         let hub = Arc::new_cyclic(|hub: &Weak<RelayHub>| {
             let mut options = RelayHubOptions::new(Arc::new(Verifier::new()), Arc::clone(&clock));
@@ -274,8 +290,12 @@ impl<S: HubSocket> HibernatingHub<S> {
             );
             options.on_connection_state_changed = Some(Arc::new(move |connection| {
                 if let Some(hub) = hub.upgrade() {
-                    let now_ms = clock.now_unix_ms();
-                    keep_state(&hub, &held, &*states, now_ms, &refused, connection);
+                    let budget = Budget {
+                        states: &*states,
+                        now_ms: clock.now_unix_ms(),
+                        report: &refused,
+                    };
+                    keep_state(&hub, &held, &budget, connection);
                 }
             }));
             RelayHub::new(options)
@@ -290,18 +310,16 @@ impl<S: HubSocket> HibernatingHub<S> {
         let mut restored = Vec::new();
         let mut referred = HashSet::new();
         for (id, socket) in survivors {
-            let mut stored = None;
+            let (mut row, mut stored_at_ms) = (None, 0);
             let state = match socket.kept() {
                 Kept::Nothing => None,
                 Kept::Value(value) => match stored_from_value(&value) {
                     Some(id) => {
                         let found = this.stored_state(id);
-                        stored = found.as_ref().map(|(at_ms, state)| Saved {
-                            id,
-                            at_ms: *at_ms,
-                            lasting: Some(lasting(state.clone())),
-                        });
-                        Some(found.map(|(_, state)| state))
+                        Some(found.map(|(at_ms, state)| {
+                            (row, stored_at_ms) = (Some(id), at_ms);
+                            state
+                        }))
                     }
                     None => Some(state_from_value(&value)),
                 },
@@ -313,10 +331,13 @@ impl<S: HubSocket> HibernatingHub<S> {
                 }
                 Some(Some(state)) => {
                     let connection = this.accept(id, socket);
-                    if let Some(stored) = stored {
-                        referred.insert(stored.id);
-                        lock(&this.sockets).stored.insert(connection.id(), stored);
-                    }
+                    referred.extend(row);
+                    let kept = KeptState {
+                        row,
+                        stored_at_ms,
+                        essence: Some(Essence::of(state.clone())),
+                    };
+                    lock(&this.sockets).kept.insert(connection.id(), kept);
                     restored.push(RelayConnectionRestore { connection, state });
                 }
                 Some(None) => {
@@ -400,7 +421,7 @@ impl<S: HubSocket> HibernatingHub<S> {
 
     /// Handles one message from a socket, after every earlier one from it.
     ///
-    /// Bytes that are not canonical CBOR, or a text message, close the socket. A frame outside the schema is dropped, since a newer peer may send one. A message for a socket this hub has forgotten is ignored, as is one still waiting its turn when the socket is forgotten.
+    /// A relay-connect or a proof of a source that has had more saved than its [`row_budget`](crate::row_budget) is ignored: to its client it is one that got no answer. Bytes that are not canonical CBOR, or a text message, close the socket. A frame outside the schema is dropped, since a newer peer may send one. A message for a socket this hub has forgotten is ignored, as is one still waiting its turn when the socket is forgotten.
     ///
     /// # Errors
     ///
@@ -428,48 +449,28 @@ impl<S: HubSocket> HibernatingHub<S> {
         if !lock(&self.sockets).held.contains_key(&id) {
             return Ok(());
         }
-        // A relay-connect may wait for a proof, and then pairs when that arrives.
-        let payer = match &frame {
-            Frame::RelayConnect(_) | Frame::DeviceProof(_) => held.socket.source(),
-            _ => None,
-        };
-        if let Some(source) = payer.filter(|_| matches!(frame, Frame::RelayConnect(_))) {
-            // To its client this is a pairing with a device that is not here, which it asks for again.
-            if !self.may_pair(source) {
-                (self.report)("ignored a pairing beyond what a source may have saved");
-                return Ok(());
-            }
+        let source = held.socket.source();
+        // What these two change is saved whatever it costs, so they are refused before they do. A relay-connect may wait for a proof, and then pairs when that arrives.
+        if matches!(frame, Frame::RelayConnect(_) | Frame::DeviceProof(_))
+            && !self.budget().allows(source, may_save)
+        {
+            (self.report)("ignored a pairing or a proof beyond what a source may have saved");
+            return Ok(());
         }
-        // A frame of another socket that is handled while this one waits on storage has its saves counted here too, which costs its sender nothing.
-        let before = lock(&self.sockets).saves;
+        let before = lock(&self.sockets).essential_rows;
         let handled = self.hub.on_frame(&held.connection, &frame).await;
-        let saves = lock(&self.sockets).saves - before;
-        if let Some(source) = payer.filter(|_| saves > 0) {
-            self.charge(source, saves);
+        let rows = lock(&self.sockets).essential_rows - before;
+        if rows > 0 {
+            self.budget().charge(source, rows);
         }
         handled
     }
 
-    /// Whether `source` may have another pairing made. The bound is on what a source costs, so when that cannot be read it turns nobody away.
-    fn may_pair(&self, source: SourceTag) -> bool {
-        match self.states.even_at(source) {
-            Ok(even_at_ms) => may_pair(even_at_ms, self.clock.now_unix_ms()),
-            Err(error) => {
-                (self.report)(&error.to_string());
-                true
-            }
-        }
-    }
-
-    /// Has `source` pay for `saves` states its pairings had saved. It is stored, so that neither a new connection nor a new object lets a source start afresh.
-    fn charge(&self, source: SourceTag, saves: u64) {
-        let now_ms = self.clock.now_unix_ms();
-        let charged = self.states.even_at(source).and_then(|even_at_ms| {
-            self.states
-                .set_even_at(source, even_after(even_at_ms, now_ms, saves))
-        });
-        if let Err(error) = charged {
-            (self.report)(&error.to_string());
+    fn budget(&self) -> Budget<'_> {
+        Budget {
+            states: &*self.states,
+            now_ms: self.clock.now_unix_ms(),
+            report: &self.report,
         }
     }
 
@@ -480,12 +481,12 @@ impl<S: HubSocket> HibernatingHub<S> {
             let forgotten = sockets.held.remove(&id);
             let stored = forgotten.as_ref().and_then(|held| {
                 sockets.by_connection.remove(&held.connection.id());
-                sockets.stored.remove(&held.connection.id())
+                sockets.kept.remove(&held.connection.id())?.row
             });
             (forgotten, stored)
         };
-        if let Some(stored) = stored {
-            self.remove_stored(stored.id);
+        if let Some(row) = stored {
+            self.remove_stored(row);
         }
         if let Some(held) = forgotten {
             self.hub.on_disconnect(&held.connection);
@@ -493,13 +494,48 @@ impl<S: HubSocket> HibernatingHub<S> {
     }
 }
 
-/// Keeps what the hub now knows about `connection` on its socket or, when the socket refuses it, in `states` with its number on the socket. A connection whose socket has closed has nowhere to keep it and no need to.
+/// What each source has had the hub write, as it is stored: neither a new connection nor a new object lets a source start afresh. A client whose source is not known is neither bounded nor charged.
+struct Budget<'a> {
+    states: &'a dyn StateStore,
+    now_ms: u64,
+    report: &'a Report,
+}
+
+impl Budget<'_> {
+    /// Whether `may` lets `source` have more written. The bound is on what a source costs, so when that cannot be read it stops nobody.
+    fn allows(&self, source: Option<SourceTag>, may: fn(u64, u64) -> bool) -> bool {
+        let Some(source) = source else {
+            return true;
+        };
+        match self.states.even_at(source) {
+            Ok(even_at_ms) => may(even_at_ms, self.now_ms),
+            Err(error) => {
+                (self.report)(&error.to_string());
+                true
+            }
+        }
+    }
+
+    /// Has `source` pay for `rows` of states.
+    fn charge(&self, source: Option<SourceTag>, rows: u64) {
+        let Some(source) = source else {
+            return;
+        };
+        let charged = self.states.even_at(source).and_then(|even_at_ms| {
+            self.states
+                .set_even_at(source, even_after(even_at_ms, self.now_ms, rows))
+        });
+        if let Err(error) = charged {
+            (self.report)(&error.to_string());
+        }
+    }
+}
+
+/// Keeps what the hub now knows about `connection` on its socket or, when the socket refuses it, in storage with its number on the socket. A connection whose socket has closed has nowhere to keep it and no need to.
 fn keep_state<S: HubSocket>(
     hub: &RelayHub,
     sockets: &Mutex<Sockets<S>>,
-    states: &dyn StateStore,
-    now_ms: u64,
-    report: &Report,
+    budget: &Budget<'_>,
     connection: &HubConnection,
 ) {
     let Some(socket) = lock(sockets).by_connection.get(&connection.id()).cloned() else {
@@ -507,37 +543,68 @@ fn keep_state<S: HubSocket>(
     };
     let state = hub.export_connection(connection);
     // The connection works until the object is evicted, after which its device has to gossip again, so it is served and the loss is reported.
-    if let Err(error) = keep_value(&*socket, sockets, states, now_ms, connection.id(), state) {
-        report(&format!("a connection's state was not kept: {error}"));
+    if let Err(error) = keep_value(&*socket, sockets, budget, connection.id(), state) {
+        (budget.report)(&format!("a connection's state was not kept: {error}"));
     }
+}
+
+/// Why a state is put in storage, which says who pays.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Due {
+    /// Its lasting part changed. Whoever's frame did that pays.
+    Lasting,
+    /// Its own client announced something, and pays.
+    Announced,
+}
+
+/// Whether the state whose essence is `now` is to be put in storage, for a connection from `source` of which `kept` is kept.
+fn due(
+    kept: Option<&KeptState>,
+    now: &Essence,
+    source: Option<SourceTag>,
+    budget: &Budget<'_>,
+) -> Option<Due> {
+    let Some((kept, essence)) = kept.and_then(|kept| Some((kept, kept.essence.as_ref()?))) else {
+        return Some(Due::Lasting);
+    };
+    if essence.lasting != now.lasting {
+        return Some(Due::Lasting);
+    }
+    let allowed = if now.devices.is_subset(&essence.devices) {
+        budget.now_ms.abs_diff(kept.stored_at_ms) >= REFRESH_SAVE_INTERVAL_MS
+            && budget.allows(source, may_refresh)
+    } else {
+        budget.allows(source, may_save)
+    };
+    allowed.then_some(Due::Announced)
 }
 
 fn keep_value<S: HubSocket>(
     socket: &S,
     sockets: &Mutex<Sockets<S>>,
-    states: &dyn StateStore,
-    now_ms: u64,
+    budget: &Budget<'_>,
     connection: u64,
     state: Option<RelayConnectionState>,
 ) -> Result<(), CoreError> {
     let value = state.as_ref().map(state_to_value);
     let fits = socket.keep(value.as_ref());
-    let (Err(_), Some(state), Some(value)) = (&fits, state, value) else {
-        // The socket no longer refers to what was stored, so that can go.
-        let stored = lock(sockets).stored.remove(&connection);
-        return fits.and(stored.map_or(Ok(()), |stored| states.remove(stored.id)));
+    let (Err(_), Some(state), Some(value)) = (&fits, &state, &value) else {
+        if fits.is_ok() {
+            let mut sockets = lock(sockets);
+            sockets.kept.entry(connection).or_default().essence = state.map(Essence::of);
+        }
+        return fits;
     };
-    let lasting = lasting(state);
-    let id = {
+    let essence = Essence::of(state.clone());
+    let source = socket.source();
+    let (id, due) = {
         let mut sockets = lock(sockets);
-        match sockets.stored.get(&connection) {
-            Some(saved)
-                if saved.lasting.as_ref() == Some(&lasting)
-                    && now_ms.abs_diff(saved.at_ms) < REFRESH_SAVE_INTERVAL_MS =>
-            {
-                return Ok(());
-            }
-            Some(saved) => saved.id,
+        let kept = sockets.kept.get(&connection);
+        let Some(due) = due(kept, &essence, source, budget) else {
+            return Ok(());
+        };
+        let id = match kept.and_then(|kept| kept.row) {
+            Some(id) => id,
             None => {
                 let id = sockets.next_stored;
                 sockets.next_stored = id.checked_add(1).ok_or_else(|| {
@@ -545,33 +612,38 @@ fn keep_value<S: HubSocket>(
                 })?;
                 id
             }
-        }
+        };
+        (id, due)
     };
-    let unsaved = Saved {
-        id,
-        at_ms: now_ms,
-        lasting: None,
-    };
+    let state = to_vec(value);
+    let rows = rows_of(&state);
     // Noted before it is written, so that what a failure leaves behind is still removed with its connection.
+    let unsaved = KeptState {
+        row: Some(id),
+        stored_at_ms: budget.now_ms,
+        essence: None,
+    };
     {
         let mut sockets = lock(sockets);
-        sockets.stored.insert(connection, unsaved);
-        sockets.saves += 1;
+        sockets.kept.insert(connection, unsaved);
+        if due == Due::Lasting {
+            sockets.essential_rows += rows;
+        }
     }
-    states.put(
+    if due == Due::Announced {
+        budget.charge(source, rows);
+    }
+    budget.states.put(
         id,
         &StoredState {
-            saved_at_ms: now_ms,
-            state: to_vec(&value),
+            saved_at_ms: budget.now_ms,
+            state,
         },
     )?;
     socket.keep(Some(&stored_to_value(id)))?;
-    let saved = Saved {
-        id,
-        at_ms: now_ms,
-        lasting: Some(lasting),
-    };
-    lock(sockets).stored.insert(connection, saved);
+    if let Some(kept) = lock(sockets).kept.get_mut(&connection) {
+        kept.essence = Some(essence);
+    }
     Ok(())
 }
 

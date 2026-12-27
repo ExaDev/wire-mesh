@@ -10,7 +10,7 @@ use serde::Serialize;
 use wire_mesh_kernel::domain::{DeviceProofOptions, HubMailbox, ProvenDevices};
 use wire_mesh_kernel::ports::{Clock, CoreError, KeyValueStorage, SourceTag};
 use wire_mesh_kernel::wire::value::CborValue;
-use worker::js_sys::Map;
+use worker::js_sys::{Map, Reflect};
 use worker::wasm_bindgen::JsValue;
 use worker::worker_sys::ext::WebSocketExt;
 use worker::{
@@ -58,15 +58,21 @@ struct Health {
     /// Whether the hub's object can tell where a client connects from, as its limits for each source need. Only the object says.
     #[serde(rename = "seesSource", skip_serializing_if = "Option::is_none")]
     sees_source: Option<bool>,
+    /// How many entries of the list of banned devices the hub's object cannot read, and so bans nothing for. Only the object says.
+    #[serde(rename = "unreadableBans", skip_serializing_if = "Option::is_none")]
+    unreadable_bans: Option<usize>,
+}
+
+/// What only the hub's object can say of its health.
+#[derive(Clone, Copy)]
+struct ObjectHealth {
+    sees_source: bool,
+    unreadable_bans: usize,
 }
 
 fn address_of(request: &Request) -> Result<Option<IpAddr>> {
     let address = request.headers().get(CLIENT_ADDRESS_HEADER)?;
     Ok(address.and_then(|address| address.parse().ok()))
-}
-
-fn source_of(request: &Request) -> Result<Option<SourceTag>> {
-    Ok(address_of(request)?.map(SourceTag::of))
 }
 
 /// Whether the address `request` comes from has asked for the hub's object as often as it may. Each time costs the object a request and storage reads, which are limited for the whole account, so it is asked before the object is.
@@ -85,7 +91,7 @@ async fn is_over_limit(request: &Request, env: &Env) -> Result<bool> {
     }
 }
 
-fn health(env: &Env, sees_source: Option<bool>) -> Result<Response> {
+fn health(env: &Env, object: Option<ObjectHealth>) -> Result<Response> {
     Response::from_json(&Health {
         ok: true,
         node: "wire-mesh-cloudflare-hub",
@@ -93,7 +99,8 @@ fn health(env: &Env, sees_source: Option<bool>) -> Result<Response> {
         version: env
             .get_binding::<WorkerVersionMetadata>("CF_VERSION_METADATA")?
             .id(),
-        sees_source,
+        sees_source: object.map(|object| object.sees_source),
+        unreadable_bans: object.map(|object| object.unreadable_bans),
     })
 }
 
@@ -135,6 +142,28 @@ fn device_proof(env: &Env, storage: Arc<dyn KeyValueStorage>) -> Result<DevicePr
             }
         },
     })
+}
+
+/// The devices the operator has banned. A binding that is not a text, as one of the Secrets Store is not, counts as one entry that cannot be read.
+fn banned(env: &Env) -> BannedDevices {
+    let binding = Reflect::get(env, &JsValue::from(BANNED_DEVICES_SECRET));
+    let banned = match binding {
+        Ok(binding) if binding.is_undefined() => BannedDevices::default(),
+        binding => match binding.ok().and_then(|binding| binding.as_string()) {
+            Some(list) => banned_devices(&list),
+            None => BannedDevices {
+                unreadable: 1,
+                ..BannedDevices::default()
+            },
+        },
+    };
+    if banned.unreadable > 0 {
+        console_error!(
+            "{} entries of {BANNED_DEVICES_SECRET} are not device ids and ban nothing",
+            banned.unreadable
+        );
+    }
+    banned
 }
 
 struct ServerSocket {
@@ -239,6 +268,9 @@ pub struct RelayHubDurableObject {
     env: Env,
     ids: SocketIds,
     hub: HibernatingHub<ServerSocket>,
+    /// What this object makes its [`SourceTag`]s with.
+    source_key: Vec<u8>,
+    unreadable_bans: usize,
 }
 
 impl DurableObject for RelayHubDurableObject {
@@ -260,24 +292,18 @@ impl DurableObject for RelayHubDurableObject {
         // The runtime reports the panic, and the rollout sees the hub's health fail and puts the previous version back.
         let device_proof = device_proof(&env, Arc::clone(&storage))
             .unwrap_or_else(|error| panic!("the hub's variables: {error}"));
-        // Reading it fails only when there is none.
-        let banned = env.secret(BANNED_DEVICES_SECRET).map_or_else(
-            |_| BannedDevices::default(),
-            |list| banned_devices(&list.to_string()),
-        );
-        if banned.unreadable > 0 {
-            console_error!(
-                "{} entries of {BANNED_DEVICES_SECRET} are not device ids and ban nothing",
-                banned.unreadable
-            );
-        }
+        let banned = banned(&env);
+        let states = SqlStateStore::new(state.storage().sql());
+        let source_key = states
+            .source_key()
+            .unwrap_or_else(|error| panic!("the key of the hub's sources: {error}"));
         let hub = HibernatingHub::new(
             survivors,
             Surroundings {
                 mailbox: HubMailbox::new(storage, MAILBOX_LIMITS),
                 device_proof,
                 banned: banned.devices,
-                states: Arc::new(SqlStateStore::new(state.storage().sql())),
+                states: Arc::new(states),
                 clock: Arc::new(RuntimeClock),
                 report: Arc::new(|line: &str| console_warn!("{line}")),
             },
@@ -287,15 +313,21 @@ impl DurableObject for RelayHubDurableObject {
             env,
             ids,
             hub,
+            source_key,
+            unreadable_bans: banned.unreadable,
         }
     }
 
     async fn fetch(&self, request: Request) -> Result<Response> {
         if !is_upgrade(&request)? {
-            return health(&self.env, Some(source_of(&request)?.is_some()));
+            let object = ObjectHealth {
+                sees_source: self.source_of(&request)?.is_some(),
+                unreadable_bans: self.unreadable_bans,
+            };
+            return health(&self.env, Some(object));
         }
         let WebSocketPair { client, server } = WebSocketPair::new()?;
-        let source = source_of(&request)?;
+        let source = self.source_of(&request)?;
         match source {
             Some(source) => self
                 .state
@@ -352,6 +384,11 @@ impl DurableObject for RelayHubDurableObject {
 }
 
 impl RelayHubDurableObject {
+    fn source_of(&self, request: &Request) -> Result<Option<SourceTag>> {
+        let address = address_of(request)?;
+        Ok(address.map(|address| SourceTag::keyed(address, &self.source_key)))
+    }
+
     fn forget(&self, socket: &WebSocket) {
         if let Some(id) = self.ids.release(socket) {
             self.hub.forget(id);

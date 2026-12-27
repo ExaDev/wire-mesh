@@ -2843,6 +2843,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures-core",
+ "rand 0.8.8",
  "serde",
  "serde_bytes",
  "tokio",
