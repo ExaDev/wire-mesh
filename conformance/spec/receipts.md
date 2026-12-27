@@ -92,6 +92,36 @@ A balance is between two members, in each unit by itself: what the devices of ea
 
 A balance therefore follows from the set of receipts held and from nothing else. It does not fade with time, and no limit on what a member may owe keeps a receipt out of it: a rule of that kind would leave two members with different balances. A host that lost a receipt, or a member whose devices do not all hold the same ones, gets the same balance by taking the receipts that it lacks from anyone.
 
+## Serving the least served first
+
+Members of a group ([`groups.md`](groups.md)) can choose to show each other their receipts, so that each host serves first whoever the group has served least. No unit can be compared with another without saying what each is worth, so the group agrees on that in a record of its admin chain. A host goes by the record that holds. Without a `fair-order` in it the group has no such order.
+
+```cddl
+group-fair-order = {
+  window: uint,             ; milliseconds: for how long work counts after it ended
+  rates: [* unit-rate],
+}
+unit-rate = {
+  unit: "input-tokens" / "cached-tokens" / "output-tokens" / "hardware-milliseconds" / "byte-milliseconds",
+  ? of: usage-name,         ; the model or the hardware; absent for byte-milliseconds, and only then
+  points: uint,             ; what every `per` of the unit makes
+  per: uint,
+}
+```
+
+There are 1 to 256 rates, in strictly ascending order of `unit` and then of `of`, each compared by its bytes. No number is 0. A receiver MUST refuse a record that breaks this.
+
+A host adds up the **points** of what each member used. An amount in one unit makes `amount * points / per`, rounded down, for the sum of that unit in one receipt, and a unit without a rate makes none. These receipts count, whoever they are between:
+
+1. The receipt holds, and its two members are not the same one.
+2. The member whose device did the work is a member of the group. Someone outside it cannot say what a member used.
+3. The work ended no longer ago than `window`.
+4. It is the one that counts for its request, by rules 1 to 3 of a balance.
+
+Points order the requests that wait at a host and are nothing else. No balance is kept in them, nobody owes them, and what a member did for others takes none away. Hosts hold different receipts for as long as these take to spread, so two hosts can order the same requests differently. Members who sign receipts for work that was never done can move each other's place, which a group that keeps this order accepts.
+
+A receipt proves itself, so a host takes one from anyone. It shows which member used what and when, so a host MUST NOT show it to any but members of the group, and only when its owner chose to. It SHOULD forget the receipts of work that ended longer ago than `window`.
+
 ## Settling a receipt
 
 The host puts the receipt it signed into its own balance, and offers it to the requester in a manage-request-frame ([`management.md`](management.md)) whose command verb is `usage:receipt` and whose scope is `{ kind: "node" }`. The connection MUST authenticate both devices.

@@ -10,6 +10,7 @@ use wire_mesh_kernel::wire::fields::{ascending, bytes, key_value, map, FieldErro
 use wire_mesh_kernel::wire::identity::{DeviceId, IdentityKey};
 use wire_mesh_kernel::wire::to_vec;
 use wire_mesh_kernel::wire::value::CborValue;
+use wire_mesh_receipt::FairOrder;
 
 /// The longest encoding of a record that is read.
 pub const MAX_RECORD_BYTES: usize = 64 * 1024;
@@ -119,6 +120,8 @@ pub struct Terms {
     pub freshness_signers: BTreeSet<DeviceId>,
     /// The grants in force in the group's name, each a [`GroupGrant`](crate::GroupGrant). A grant is withdrawn by a record that leaves it out.
     pub grants: BTreeSet<GrantHash>,
+    /// What the members who choose to go by it order waiting requests by. `None` when the group has agreed on nothing.
+    pub fair_order: Option<FairOrder>,
 }
 
 impl Terms {
@@ -135,6 +138,7 @@ impl Terms {
             member_threshold: 1,
             freshness_signers: freshness_signers.into_iter().collect(),
             grants: BTreeSet::new(),
+            fair_order: None,
         }
     }
 
@@ -458,6 +462,10 @@ fn claims_value(claims: &Claims) -> CborValue {
                     "grants",
                     Some(hashes(terms.grants.iter().map(|hash| &hash.0))),
                 ),
+                (
+                    "fair-order",
+                    terms.fair_order.as_ref().map(FairOrder::value),
+                ),
                 ("removed", Some(CborValue::Array(removed.collect()))),
                 (
                     "forced-start",
@@ -551,6 +559,11 @@ fn read_admin_claims(fields: &mut Fields) -> Result<AdminClaims, RecordError> {
             .into_iter()
             .map(GrantHash)
             .collect(),
+        fair_order: fields
+            .has("fair-order")
+            .then(|| FairOrder::read(fields.map("fair-order")?))
+            .transpose()
+            .map_err(|error| malformed(format!("fair-order: {error}")))?,
     };
     terms.check().map_err(malformed)?;
     let forced_start = fields
