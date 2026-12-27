@@ -54,8 +54,8 @@ pub use peer_advert::{
 pub use proven_devices::{ProvenBy, ProvenDevices, ProvenLimits, Unrecorded};
 pub use relay_hub::{
     AdvertLimits, AdvertRefusal, AdvertRefusalReason, DeviceProofOptions, HubConnection,
-    MailboxRefusal, ProofRefusalReason, RelayConnectionRestore, RelayConnectionState, RelayHub,
-    RelayHubOptions,
+    MailboxRefusal, Pairing, ProofRefusalReason, RelayConnectionRestore, RelayConnectionState,
+    RelayHub, RelayHubOptions,
 };
 pub use revocation::{
     RevocationCheck, RevocationError, RevocationStore, RevocationUnavailable, RevocationView,
