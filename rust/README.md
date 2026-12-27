@@ -211,6 +211,8 @@ The rules and the records are the application's to keep. Both take the `Freshnes
 
 A receipt that the requester did not sign counts on both sides, marked disputed. No receipt counts for more than its request allows. `Ledger::balance` gives each unit by itself, tokens of one model never added to those of another, and says how much of it is disputed. Both members have the same balance once they hold the same receipts, so offer the disputed ones again when a requester that was away comes back. The balance is a record: whether to work for a member who is far ahead is the application's decision.
 
+A group can agree on a `FairOrder` in its admin chain (`Terms::fair_order`), by which its hosts serve first whoever was served least. Keep the receipts that members show each other in a `SharedStore`, and order the requests that wait by `SharedReceipts::used`, whose last argument says which receipts count: those whose host is a member of the group. How receipts pass between hosts is the application's: `SharedReceipts::after` gives a peer only those that came since it last asked.
+
 ## Stewards
 
 `wire-mesh-steward` lets 3f+1 devices look after a job whose submitter is away, though f of them are dishonest or off (`conformance/spec/stewards.md`). `Terms` name the job, its stewards and how long a lease lasts. Each of them opens a `Steward`, which agrees with the others on one order of `Entry`s: leases under numbers that only go up, checkpoints, one result, and a handover to others.

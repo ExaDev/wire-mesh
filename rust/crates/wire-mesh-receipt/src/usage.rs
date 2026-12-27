@@ -90,6 +90,52 @@ pub enum Unit {
     ByteMilliseconds,
 }
 
+const INPUT_TOKENS: &str = "input-tokens";
+const CACHED_TOKENS: &str = "cached-tokens";
+const OUTPUT_TOKENS: &str = "output-tokens";
+const HARDWARE_MILLISECONDS: &str = "hardware-milliseconds";
+const BYTE_MILLISECONDS: &str = "byte-milliseconds";
+
+impl Unit {
+    /// Its name in a record, with that of the model or the hardware it is of.
+    #[must_use]
+    pub fn name(&self) -> (&'static str, Option<&str>) {
+        match self {
+            Unit::InputTokens(model) => (INPUT_TOKENS, Some(model)),
+            Unit::CachedTokens(model) => (CACHED_TOKENS, Some(model)),
+            Unit::OutputTokens(model) => (OUTPUT_TOKENS, Some(model)),
+            Unit::HardwareMilliseconds(hardware) => (HARDWARE_MILLISECONDS, Some(hardware)),
+            Unit::ByteMilliseconds => (BYTE_MILLISECONDS, None),
+        }
+    }
+
+    /// The unit that [`Unit::name`] names so.
+    ///
+    /// # Errors
+    ///
+    /// [`FormError`] when there is none. The name of a model or of hardware is not looked at.
+    pub fn named(unit: &str, of: Option<String>) -> Result<Self, FormError> {
+        Ok(match (unit, of) {
+            (INPUT_TOKENS, Some(model)) => Unit::InputTokens(model),
+            (CACHED_TOKENS, Some(model)) => Unit::CachedTokens(model),
+            (OUTPUT_TOKENS, Some(model)) => Unit::OutputTokens(model),
+            (HARDWARE_MILLISECONDS, Some(hardware)) => Unit::HardwareMilliseconds(hardware),
+            (BYTE_MILLISECONDS, None) => Unit::ByteMilliseconds,
+            (other, _) => return Err(malformed(format!("{other:?} is no unit, or not so named"))),
+        })
+    }
+}
+
+/// Whether a model or hardware may have `name`. `kind` says in the error which it is of.
+pub(crate) fn check_name(kind: &str, name: &str) -> Result<(), FormError> {
+    if name.is_empty() || name.len() > MAX_NAME_BYTES || name.chars().any(char::is_control) {
+        return Err(malformed(format!(
+            "the name of its {kind} is empty, longer than {MAX_NAME_BYTES} bytes or has a control character"
+        )));
+    }
+    Ok(())
+}
+
 impl std::fmt::Display for Unit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -263,13 +309,8 @@ impl Usages {
         }
         for usage in &usages {
             let (kind, name) = usage.subject();
-            let named = !name.is_empty()
-                && name.len() <= MAX_NAME_BYTES
-                && !name.chars().any(char::is_control);
-            if kind != STORAGE && !named {
-                return Err(malformed(format!(
-                    "the name of its {kind} is empty, longer than {MAX_NAME_BYTES} bytes or has a control character"
-                )));
+            if kind != STORAGE {
+                check_name(kind, name)?;
             }
             if usage
                 .amounts()

@@ -40,6 +40,7 @@ group-admin-claims = {
   member-threshold: uint,           ; K
   freshness-signers: [* device-id],
   grants: [* bstr .size 32],        ; the SHA-256 of each group-grant in force (grants.md)
+  ? fair-order: group-fair-order,   ; what waiting requests are ordered by (receipts.md)
   removed: [* removed-admin],
   ? forced-start: [* group-record-hash], ; when it replaces freshness signers who cannot be reached (freshness.md)
 }

@@ -111,14 +111,30 @@ pub enum Recorded {
     HeldAlready,
 }
 
-struct Entry {
-    receipt: Receipt,
-    parties: Parties,
+/// A receipt that holds, and between whom it is.
+pub(crate) struct Entry {
+    pub(crate) receipt: Receipt,
+    pub(crate) parties: Parties,
 }
 
 impl Entry {
+    /// `receipt` when it holds and is between two members.
+    pub(crate) async fn checked(
+        verifier: &dyn Identity,
+        receipt: Receipt,
+    ) -> Result<Self, LedgerRefusal> {
+        let parties = receipt
+            .verify(verifier)
+            .await
+            .map_err(LedgerRefusal::Receipt)?;
+        if parties.host == parties.requester {
+            return Err(LedgerRefusal::OwnUse);
+        }
+        Ok(Entry { receipt, parties })
+    }
+
     /// Of two receipts for one request the one with the lower rank counts: one that both signed before one that only the host did, and then the one with the lower hash. Everyone who holds both therefore counts the same one.
-    fn rank(&self) -> (bool, [u8; 32]) {
+    pub(crate) fn rank(&self) -> (bool, [u8; 32]) {
         (self.receipt.is_disputed(), self.receipt.hash())
     }
 }
@@ -163,17 +179,10 @@ impl Ledger {
         verifier: &dyn Identity,
         receipt: Receipt,
     ) -> Result<Option<Accepted>, LedgerRefusal> {
-        let parties = receipt
-            .verify(verifier)
-            .await
-            .map_err(LedgerRefusal::Receipt)?;
-        if parties.host == parties.requester {
-            return Err(LedgerRefusal::OwnUse);
-        }
-        if parties.host != self.member && parties.requester != self.member {
+        let entry = Entry::checked(verifier, receipt).await?;
+        if entry.parties.host != self.member && entry.parties.requester != self.member {
             return Err(LedgerRefusal::BetweenOthers);
         }
-        let entry = Entry { receipt, parties };
         let held = self.entries.get(&entry.receipt.request_hash());
         Ok(held
             .is_none_or(|held| entry.rank() < held.rank())

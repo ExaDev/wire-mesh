@@ -6,10 +6,13 @@
 //!
 //! A balance is a record and nothing more. What a host does about a peer who used more than they gave is its owner's own rule.
 //!
+//! Members of a group can show each other their receipts, which [`SharedReceipts`] adds up for each of them, so that every host can serve first whoever was served least. A [`FairOrder`] says what the units are worth beside each other for that and for nothing else.
+//!
 //! With the `sessions` feature, `offer` sends the requester a receipt to sign, and `OfferHandler` is the other side.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod fair;
 mod ledger;
 #[cfg(feature = "sessions")]
 mod offer;
@@ -18,6 +21,7 @@ mod request;
 mod store;
 mod usage;
 
+pub use fair::{FairOrder, Rate, SharedReceipts, SharedStore, MAX_RATES};
 pub use ledger::{Balance, Ledger, LedgerRefusal, Recorded, Tally};
 #[cfg(feature = "sessions")]
 pub use offer::{offer, Judge, OfferError, OfferHandler, USAGE_RECEIPT_VERB};

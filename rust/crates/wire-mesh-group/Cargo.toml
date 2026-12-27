@@ -16,6 +16,7 @@ invitations = ["dep:async-trait", "dep:wire-mesh-invite", "dep:wire-mesh-tokio"]
 [dependencies]
 async-trait = { workspace = true, optional = true }
 wire-mesh-kernel = { path = "../wire-mesh-kernel", features = ["cbor"] }
+wire-mesh-receipt = { path = "../wire-mesh-receipt", default-features = false }
 wire-mesh-tokio = { path = "../wire-mesh-tokio", optional = true }
 wire-mesh-invite = { path = "../wire-mesh-invite", optional = true }
 sha2 = { workspace = true }
