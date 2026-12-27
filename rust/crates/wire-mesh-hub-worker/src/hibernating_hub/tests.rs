@@ -1510,3 +1510,57 @@ async fn the_logs_of_one_source_are_counted_across_the_objects_that_serve_it() {
     }
     assert!(elsewhere.socket.source().is_none());
 }
+
+#[tokio::test]
+async fn a_source_stores_entries_within_its_budget_and_can_still_pair() {
+    let host = Host::new();
+    let source = SourceTag::of([192, 0, 2, 1].into());
+    let (owner, sibling, reader) = (Peer::new(0), Peer::new(1), Peer::new(2));
+    for peer in [&owner, &sibling] {
+        peer.socket.wire().source = Some(source);
+    }
+    let all = [&owner, &sibling, &reader];
+    gossip(&host.wake(&all), &all).await;
+    let appended = |from_seq: u64, count: usize| {
+        Frame::DataEntries(DataEntriesFrame {
+            peer: owner.device(),
+            from_seq,
+            entries: vec![Vec::new(); count],
+        })
+    };
+    // Fewer than a log may hold, and more than a source may ever have written at once.
+    let hub = host.wake(&all);
+    deliver(&hub, &owner, &appended(0, 10_000)).await;
+    assert_eq!(host.lines(), ["refused a data frame: write-budget"]);
+
+    let batch = 64;
+    let mut stored = 0;
+    // Each batch meets another object, which knows what was spent.
+    while host.lines().is_empty() {
+        deliver(&host.wake(&all), &owner, &appended(stored, batch)).await;
+        stored += batch as u64;
+        assert!(stored < 100_000);
+    }
+    assert!(stored > batch as u64);
+    let hub = host.wake(&all);
+    let as_much = Frame::DataEntries(DataEntriesFrame {
+        peer: sibling.device(),
+        from_seq: 0,
+        entries: vec![Vec::new(); batch],
+    });
+    deliver(&hub, &sibling, &as_much).await;
+    assert_eq!(host.lines(), ["refused a data frame: write-budget"]);
+    quiet(&all);
+    deliver(&hub, &reader, &entry(&reader, b"elsewhere")).await;
+    assert!(host.lines().is_empty());
+    deliver(&hub, &owner, &connect(&reader)).await;
+    assert!(matches!(
+        reader.socket.frames()[..],
+        [Frame::RelayInbound(_)]
+    ));
+
+    // The batch that was refused is taken once enough has been earned back.
+    host.clock.pass(60 * 60 * 1_000);
+    deliver(&hub, &owner, &appended(stored - batch as u64, batch)).await;
+    assert!(host.lines().is_empty());
+}

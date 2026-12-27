@@ -12,7 +12,7 @@ use futures_core::Stream;
 use wire_mesh_kernel::domain::{
     AdvertRefusalReason, DeviceProofOptions, DeviceProofRejection, HubConnection, HubMailbox,
     Pairing, ProofRefusalReason, RelayConnectionRestore, RelayConnectionState, RelayHub,
-    RelayHubOptions, Unrecorded,
+    RelayHubOptions, Unrecorded, WriteBudget,
 };
 use wire_mesh_kernel::ports::{Clock, Connection, CoreError, SourceTag};
 use wire_mesh_kernel::wire::identity::DeviceId;
@@ -26,7 +26,7 @@ use crate::advert_policy::public_hub_advert_policy;
 use crate::attachment::{
     state_from_value, state_to_value, stored_from_value, stored_to_value, unsaved_to_value,
 };
-use crate::row_budget::{even_after, may_refresh, may_save};
+use crate::row_budget::{even_after, even_after_rows, may_refresh, may_save, may_store};
 use crate::state_store::{rows_of, StateId, StateStore, StoredState};
 use crate::verifier::Verifier;
 
@@ -275,7 +275,10 @@ impl<S: HubSocket> HibernatingHub<S> {
         let hub = Arc::new_cyclic(|hub: &Weak<RelayHub>| {
             let mut options = RelayHubOptions::new(Arc::new(Verifier::new()), Arc::clone(&clock));
             options.extension_policy = Some(public_hub_advert_policy());
-            options.mailbox = Some(mailbox);
+            options.mailbox = Some(mailbox.with_budget(Arc::new(LogBudget {
+                states: Arc::clone(&states),
+                report: Arc::clone(&report),
+            })));
             options.device_proof = Some(device_proof);
             options.banned = banned;
             let refused = Arc::clone(&report);
@@ -553,7 +556,7 @@ struct Budget<'a> {
 
 impl Budget<'_> {
     /// Whether `may` lets `source` have more written. The bound is on what a source costs, so when that cannot be read it stops nobody.
-    fn allows(&self, source: Option<SourceTag>, may: fn(u64, u64) -> bool) -> bool {
+    fn allows(&self, source: Option<SourceTag>, may: impl Fn(u64, u64) -> bool) -> bool {
         let Some(source) = source else {
             return true;
         };
@@ -568,16 +571,48 @@ impl Budget<'_> {
 
     /// Has `source` pay for `rows` of states.
     fn charge(&self, source: Option<SourceTag>, rows: u64) {
+        self.pay(source, |even_at_ms| {
+            even_after(even_at_ms, self.now_ms, rows)
+        });
+    }
+
+    /// Notes for `source` what `after` makes of the time it had.
+    fn pay(&self, source: Option<SourceTag>, after: impl Fn(u64) -> u64) {
         let Some(source) = source else {
             return;
         };
-        let charged = self.states.even_at(source).and_then(|even_at_ms| {
-            self.states
-                .set_even_at(source, even_after(even_at_ms, self.now_ms, rows))
-        });
-        if let Err(error) = charged {
+        let noted = self
+            .states
+            .even_at(source)
+            .and_then(|even_at_ms| self.states.set_even_at(source, after(even_at_ms)));
+        if let Err(error) = noted {
             (self.report)(&error.to_string());
         }
+    }
+}
+
+/// Has the logs a source stores spend from the same budget.
+struct LogBudget {
+    states: Arc<dyn StateStore>,
+    report: Report,
+}
+
+impl WriteBudget for LogBudget {
+    fn spend(&self, source: Option<SourceTag>, now_ms: u64, records: u64) -> bool {
+        let budget = Budget {
+            states: &*self.states,
+            now_ms,
+            report: &self.report,
+        };
+        let may = budget.allows(source, |even_at_ms, now_ms| {
+            may_store(even_at_ms, now_ms, records)
+        });
+        if may {
+            budget.pay(source, |even_at_ms| {
+                even_after_rows(even_at_ms, now_ms, records)
+            });
+        }
+        may
     }
 }
 
