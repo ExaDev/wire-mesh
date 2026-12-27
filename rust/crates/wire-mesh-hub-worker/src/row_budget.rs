@@ -14,13 +14,13 @@ const ROWS_PER_MINUTE: u64 = 15;
 
 const MS_PER_ROW: u64 = MS_PER_MINUTE / ROWS_PER_MINUTE;
 
-/// Whether a source that will have earned back what it spent at `even_at_ms` may, at `now_ms`, have saved what its clients cannot make good: a pairing, a proof, or that a device is here.
+/// Whether a source that will have earned back what it spent at `even_at_ms` may, at `now_ms`, have saved what its clients cannot make good: a pairing or a proof.
 #[must_use]
 pub fn may_save(even_at_ms: u64, now_ms: u64) -> bool {
     owed(even_at_ms, now_ms) < BURST_ROWS
 }
 
-/// Whether it may have saved that a device says something new of itself. That stops halfway, so that a source with much to announce can still pair.
+/// Whether it may have saved what its connections announce: which devices they have and what those say. That stops halfway, so that a source with much to announce can still pair, whoever has it announce so much.
 #[must_use]
 pub fn may_refresh(even_at_ms: u64, now_ms: u64) -> bool {
     owed(even_at_ms, now_ms) < BURST_ROWS / 2

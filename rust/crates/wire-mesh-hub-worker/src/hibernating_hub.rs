@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use futures_core::Stream;
 use wire_mesh_kernel::domain::{
     AdvertRefusalReason, DeviceProofOptions, DeviceProofRejection, HubConnection, HubMailbox,
-    ProofRefusalReason, RelayConnectionRestore, RelayConnectionState, RelayHub, RelayHubOptions,
-    Unrecorded,
+    Pairing, ProofRefusalReason, RelayConnectionRestore, RelayConnectionState, RelayHub,
+    RelayHubOptions, Unrecorded,
 };
 use wire_mesh_kernel::ports::{Clock, Connection, CoreError, SourceTag};
 use wire_mesh_kernel::wire::identity::DeviceId;
@@ -170,15 +170,11 @@ impl Essence {
         self.challenge != kept.challenge || !self.proven.is_subset(&kept.proven)
     }
 
-    /// Whether a pairing was made since `kept`. One that has ended is no reason to save: its other end does not have it either, and the next hub restores none that only one end has.
-    fn pairs_more_than(&self, kept: &Self) -> bool {
-        // Losing the most recent pairing can make another the most recent, which is not a pairing made.
-        let made_last = self.most_recent != kept.most_recent
-            && self.most_recent.is_some()
-            && kept
-                .most_recent
-                .is_none_or(|last| self.paired.contains(&last));
-        made_last || !self.paired.is_subset(&kept.paired)
+    /// Whether the next hub would miss a pairing just made of the connection's own `device`, had it only `kept`. It restores one only of a device it knows.
+    fn lacks_pairing_of(&self, device: &DeviceId, kept: &Self) -> bool {
+        self.most_recent != kept.most_recent
+            || !self.paired.is_subset(&kept.paired)
+            || !kept.devices.contains(device)
     }
 }
 
@@ -190,8 +186,38 @@ struct Sockets<S> {
     kept: HashMap<u64, KeptState>,
     /// Above every number in use.
     next_stored: StateId,
-    /// Where the client connected from that was last let make a pairing. It pays for what the pairing has saved, at both ends.
-    pairing_for: Option<SourceTag>,
+    /// The pairing that is being made, until both ends are kept.
+    pairing: Option<Pairing>,
+}
+
+/// One end of a pairing that is being made.
+struct PairedEnd {
+    /// The device of this end.
+    device: DeviceId,
+    /// Where the client connected from that asked for the pairing. It pays for what has to be saved at either end.
+    payer: Option<SourceTag>,
+}
+
+impl<S: HubSocket> Sockets<S> {
+    /// The end that `connection` is of the pairing being made, if it is one. The end asked for is kept last, and then the pairing is made.
+    fn paired_end(&mut self, connection: u64) -> Option<PairedEnd> {
+        let pairing = self.pairing.as_ref()?;
+        let maker = pairing.from.id();
+        let payer = self
+            .by_connection
+            .get(&maker)
+            .and_then(|socket| socket.source());
+        if maker == connection {
+            let device = pairing.initiator;
+            Some(PairedEnd { device, payer })
+        } else if pairing.to.id() == connection {
+            let device = pairing.target;
+            self.pairing = None;
+            Some(PairedEnd { device, payer })
+        } else {
+            None
+        }
+    }
 }
 
 /// What a hub needs of the object it runs in.
@@ -244,7 +270,7 @@ impl<S: HubSocket> HibernatingHub<S> {
             by_connection: HashMap::new(),
             kept: HashMap::new(),
             next_stored: 0,
-            pairing_for: None,
+            pairing: None,
         }));
         let hub = Arc::new_cyclic(|hub: &Weak<RelayHub>| {
             let mut options = RelayHubOptions::new(Arc::new(Verifier::new()), Arc::clone(&clock));
@@ -308,8 +334,9 @@ impl<S: HubSocket> HibernatingHub<S> {
                 Arc::clone(&clock),
                 Arc::clone(&report),
             );
-            options.may_pair = Some(Arc::new(move |connection| {
-                let Some(socket) = lock(&held).by_connection.get(&connection.id()).cloned() else {
+            options.may_pair = Some(Arc::new(move |pairing| {
+                let maker = pairing.from.id();
+                let Some(socket) = lock(&held).by_connection.get(&maker).cloned() else {
                     return false;
                 };
                 let source = socket.source();
@@ -320,7 +347,7 @@ impl<S: HubSocket> HibernatingHub<S> {
                 };
                 let may = budget.allows(source, may_save);
                 if may {
-                    lock(&held).pairing_for = source;
+                    lock(&held).pairing = Some(pairing.clone());
                 } else {
                     refused("ignored a pairing beyond what a source may have saved");
                 }
@@ -582,12 +609,12 @@ enum Due {
     Lost,
 }
 
-/// What to do with the state whose essence is `now`, of a connection from `source` of which `kept` is kept. Whoever made a pairing, `pairing_for`, pays for having it saved; everything else is the connection's own doing.
+/// What to do with the state whose essence is `now`, of a connection from `source` of which `kept` is kept, and which is an end of a pairing just made if `paired` says so. Whoever asked for the pairing pays for having it saved; everything else is the connection's own doing. That a pairing ended is no reason to save: the other connection does not have it either.
 fn due(
     kept: Option<&KeptState>,
     now: &Essence,
     source: Option<SourceTag>,
-    pairing_for: Option<SourceTag>,
+    paired: Option<&PairedEnd>,
     budget: &Budget<'_>,
 ) -> Due {
     let own = |may: fn(u64, u64) -> bool, otherwise| {
@@ -602,11 +629,9 @@ fn due(
     };
     if now.proves_more_than(essence) {
         own(may_save, Due::Lost)
-    } else if now.pairs_more_than(essence) {
-        Due::Stored(pairing_for)
-    } else if !now.devices.is_subset(&essence.devices) {
-        own(may_save, Due::Later)
-    } else if now.devices.len() < essence.devices.len()
+    } else if let Some(end) = paired.filter(|end| now.lacks_pairing_of(&end.device, essence)) {
+        Due::Stored(end.payer)
+    } else if now.devices != essence.devices
         || budget.now_ms.abs_diff(kept.stored_at_ms) >= REFRESH_SAVE_INTERVAL_MS
     {
         own(may_refresh, Due::Later)
@@ -622,6 +647,7 @@ fn keep_value<S: HubSocket>(
     connection: u64,
     state: Option<RelayConnectionState>,
 ) -> Result<(), CoreError> {
+    let paired = lock(sockets).paired_end(connection);
     let value = state.as_ref().map(state_to_value);
     let fits = socket.keep(value.as_ref());
     let (Err(_), Some(state), Some(value)) = (&fits, &state, &value) else {
@@ -635,9 +661,8 @@ fn keep_value<S: HubSocket>(
     let source = socket.source();
     let (id, payer) = {
         let mut sockets = lock(sockets);
-        let pairing_for = sockets.pairing_for;
         let kept = sockets.kept.get(&connection);
-        match due(kept, &essence, source, pairing_for, budget) {
+        match due(kept, &essence, source, paired.as_ref(), budget) {
             Due::Stored(payer) => {
                 let id = match kept.and_then(|kept| kept.row) {
                     Some(id) => id,
@@ -676,14 +701,16 @@ fn keep_value<S: HubSocket>(
     };
     lock(sockets).kept.insert(connection, unsaved);
     budget.charge(payer, rows_of(&state));
-    budget.states.put(
-        id,
-        &StoredState {
-            saved_at_ms: budget.now_ms,
-            state,
-        },
-    )?;
-    socket.keep(Some(&stored_to_value(id)))?;
+    let stored = StoredState {
+        saved_at_ms: budget.now_ms,
+        state,
+    };
+    let kept = budget.states.put(id, &stored);
+    if let Err(error) = kept.and_then(|()| socket.keep(Some(&stored_to_value(id)))) {
+        // What the socket kept before is of an earlier state, which the next hub would take for this one.
+        socket.keep(Some(&unsaved_to_value()))?;
+        return Err(error);
+    }
     if let Some(kept) = lock(sockets).kept.get_mut(&connection) {
         kept.essence = Some(essence);
     }
