@@ -592,7 +592,7 @@ fn keep_state<S: HubSocket>(
         return;
     };
     let state = hub.export_connection(connection);
-    // The connection works until the object is evicted, after which its device has to gossip again, so it is served and the loss is reported.
+    // The connection works until the object is evicted, after which its client has to connect again, so it is served and the loss is reported.
     if let Err(error) = keep_value(&*socket, sockets, budget, connection.id(), state) {
         (budget.report)(&format!("a connection's state was not kept: {error}"));
     }

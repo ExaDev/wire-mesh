@@ -1118,6 +1118,26 @@ async fn a_device_that_moved_and_came_back_is_restored_where_it_is() {
     assert!(gateways[1].socket.frames().is_empty());
 }
 
+/// A device leaves a large connection for one that closes.
+#[tokio::test]
+async fn a_device_that_moved_and_left_is_not_restored_where_it_was() {
+    let host = Host::new();
+    let (gateway, roams, client) = (Peer::new(0), Peer::new(1), Peer::new(2));
+    let moves = Peer::new(1);
+    gateway.socket.wire().takes_numbers_only = true;
+    let hub = host.wake(&[&gateway, &roams, &client]);
+    gossip(&hub, &[&gateway, &roams, &client]).await;
+    for (at, second) in [(&gateway, 1), (&roams, 2)] {
+        let advert = moves.advert_at(1_861_833_600 + second, CanonicalMap::new());
+        deliver(&hub, at, &advert.await).await;
+    }
+    hub.forget(roams.id);
+    let woken = host.wake(&[&gateway, &client]);
+    quiet(&[&gateway, &client]);
+    deliver(&woken, &client, &connect(&moves)).await;
+    assert!(gateway.socket.frames().is_empty());
+}
+
 #[tokio::test]
 async fn a_ban_reaches_the_sockets_a_new_object_inherits() {
     let mut host = Host::new();
