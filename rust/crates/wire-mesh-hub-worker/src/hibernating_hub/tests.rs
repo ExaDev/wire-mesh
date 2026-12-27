@@ -163,6 +163,8 @@ struct States {
     stored: Mutex<HashMap<StateId, StoredState>>,
     even_at: Mutex<HashMap<SourceTag, u64>>,
     saves: AtomicU64,
+    /// Whether it writes nothing, as when the account has no rows left.
+    full: std::sync::atomic::AtomicBool,
 }
 
 impl States {
@@ -173,6 +175,9 @@ impl States {
 
 impl StateStore for States {
     fn put(&self, id: StateId, state: &StoredState) -> Result<(), CoreError> {
+        if self.full.load(Ordering::Relaxed) {
+            return Err(CoreError::Storage("full".to_owned()));
+        }
         self.saves.fetch_add(1, Ordering::Relaxed);
         self.stored().insert(id, state.clone());
         Ok(())
@@ -877,7 +882,7 @@ async fn what_a_source_announces_and_proves_counts_against_its_budget() {
     assert!(even_at() > announced);
     assert_eq!(saves(), 2);
 
-    // An advert is still served when it is no longer stored, and leaves room for a new device.
+    // What is announced is still served when it is no longer stored, a new device too, and leaves room for a proof.
     host.clock.pass(REFRESH_SAVE_INTERVAL_MS);
     spend_while(may_refresh);
     let reader = Peer::new(1);
@@ -886,17 +891,19 @@ async fn what_a_source_announces_and_proves_counts_against_its_budget() {
     deliver(&hub, &peer, &refresh).await;
     assert_eq!(reader.socket.frames(), [refresh]);
     assert_eq!(saves(), 0);
-    let joined = Peer::new(0);
-    let advert = joined.advert(CanonicalMap::new()).await;
-    deliver(&hub, &peer, &advert).await;
+    let [early, joined] = [Peer::new(0), Peer::new(0)];
+    for device in [&early, &joined] {
+        let advert = device.advert(CanonicalMap::new()).await;
+        deliver(&hub, &peer, &advert).await;
+        assert_eq!(reader.socket.frames(), [advert]);
+    }
+    assert_eq!(saves(), 0);
+    let proof = early.proof(&peer.socket, HUB_ADDRESS).await;
+    deliver(&hub, &peer, &proof).await;
     assert_eq!(saves(), 1);
 
-    // Beyond the whole budget neither that nor a proof is stored. The proof holds, and the next hub has the client connect again rather than forget it.
+    // Beyond the whole budget a proof is not stored either. It holds, and the next hub has the client connect again rather than forget it.
     spend_while(may_save);
-    let another = Peer::new(0);
-    let advert = another.advert(CanonicalMap::new()).await;
-    deliver(&hub, &peer, &advert).await;
-    assert!(host.lines().is_empty());
     let proof = joined.proof(&peer.socket, HUB_ADDRESS).await;
     deliver(&hub, &peer, &proof).await;
     assert_eq!(saves(), 0);
@@ -908,6 +915,112 @@ async fn what_a_source_announces_and_proves_counts_against_its_budget() {
         .contains(&joined.device()));
     host.wake(&[&peer]);
     assert_eq!(peer.socket.wire().closed, Some(CLOSE_SERVICE_RESTART));
+}
+
+/// The gateway has announced a device that its source could not have saved, and the client is paired with the gateway through another.
+#[tokio::test]
+async fn a_pairing_with_a_device_not_yet_saved_outlives_the_object_and_its_maker_pays() {
+    let host = Host::new();
+    let from = |id, last| {
+        let peer = Peer::new(id);
+        let source = SourceTag::of([192, 0, 2, last].into());
+        peer.socket.wire().source = Some(source);
+        (peer, source)
+    };
+    let ((gateway, gateways), (client, clients)) = (from(0, 1), from(1, 2));
+    gateway.socket.wire().takes_numbers_only = true;
+    let hub = host.wake(&[&gateway, &client]);
+    gossip(&hub, &[&gateway, &client]).await;
+    deliver(&hub, &client, &connect(&gateway)).await;
+    let spent = host.clock.now_unix_ms() * 2;
+    host.states.set_even_at(gateways, spent).expect("spend");
+    let joined = Peer::new(0);
+    let advert = joined.advert(CanonicalMap::new()).await;
+    deliver(&hub, &gateway, &advert).await;
+    let saves = || host.states.saves.swap(0, Ordering::Relaxed);
+    let paid = || host.states.even_at(clients).expect("spent");
+    let before = (saves(), paid());
+    deliver(&hub, &client, &connect(&joined)).await;
+    assert_eq!(saves(), 1);
+    assert!(paid() > before.1);
+    assert_eq!(host.states.even_at(gateways).expect("spent"), spent);
+
+    let woken = host.wake(&[&gateway, &client]);
+    quiet(&[&gateway, &client]);
+    deliver(&woken, &client, &data(Some(&joined), None)).await;
+    let inbound = data(Some(&joined), Some(&client));
+    assert_eq!(gateway.socket.frames(), [inbound]);
+}
+
+/// The most recent pairing ends, and another that was made before it is made again.
+#[tokio::test]
+async fn the_default_pairing_is_the_last_one_made_also_after_another_ended() {
+    let host = Host::new();
+    let peers = [0, 1, 2].map(Peer::new);
+    let [large, stays, leaves] = &peers;
+    large.socket.wire().takes_numbers_only = true;
+    let hub = host.wake(&[large, stays, leaves]);
+    gossip(&hub, &[large, stays, leaves]).await;
+    for other in [stays, leaves] {
+        deliver(&hub, large, &connect(other)).await;
+    }
+    hub.forget(leaves.id);
+    deliver(&hub, large, &connect(stays)).await;
+    let woken = host.wake(&[large, stays]);
+    quiet(&[large, stays]);
+    deliver(&woken, large, &data(None, None)).await;
+    assert_eq!(stays.socket.frames().len(), 1);
+}
+
+#[tokio::test]
+async fn a_client_whose_state_could_not_be_written_is_told_to_connect_again() {
+    let host = Host::new();
+    let (large, other) = (Peer::new(0), Peer::new(1));
+    large.socket.wire().takes_numbers_only = true;
+    let hub = host.wake(&[&large, &other]);
+    gossip(&hub, &[&large, &other]).await;
+    host.states.full.store(true, Ordering::Relaxed);
+    deliver(&hub, &other, &connect(&large)).await;
+    assert_eq!(large.socket.frames().len(), 2, "it is served meanwhile");
+    assert_eq!(host.lines().len(), 1);
+    host.wake(&[&large, &other]);
+    assert_eq!(large.socket.wire().closed, Some(CLOSE_SERVICE_RESTART));
+    assert_eq!(other.socket.wire().closed, None);
+}
+
+/// A relay-connect for a device that has proven itself before waits until this connection has proven it too.
+#[tokio::test]
+async fn a_pairing_that_waited_for_a_proof_counts_like_any_other() {
+    let host = Host::new();
+    let source = SourceTag::of([192, 0, 2, 1].into());
+    let (client, other) = (Peer::new(0), Peer::new(1));
+    let hub = host.wake(&[&other]);
+    gossip(&hub, &[&other]).await;
+    open(&hub, &client).await;
+    gossip(&hub, &[&client]).await;
+    prove(&hub, &client).await;
+    hub.forget(client.id);
+
+    let again = Peer {
+        socket: FakeSocket::default(),
+        ..client
+    };
+    again.socket.wire().source = Some(source);
+    let spent = host.clock.now_unix_ms() * 2;
+    host.states.set_even_at(source, spent).expect("spend");
+    open(&hub, &again).await;
+    let connect = Frame::RelayConnect(RelayConnectFrame {
+        target_device: other.device(),
+        source_device: Some(again.device()),
+    });
+    let advert = again.advert_at(1_861_833_601, CanonicalMap::new()).await;
+    deliver(&hub, &again, &advert).await;
+    deliver(&hub, &again, &connect).await;
+    assert!(host.lines().is_empty(), "it waits");
+    quiet(&[&other]);
+    prove(&hub, &again).await;
+    assert_eq!(host.lines(), [BEYOND_BUDGET]);
+    assert_eq!(other.socket.frames(), [advert]);
 }
 
 fn hub_connection(hub: &HibernatingHub<FakeSocket>, peer: &Peer) -> HubConnection {
