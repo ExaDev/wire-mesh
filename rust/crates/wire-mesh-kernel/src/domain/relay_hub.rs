@@ -245,7 +245,7 @@ pub struct RelayHubOptions {
     /// Without it no connection is challenged, and one speaks for the first device it announces.
     pub device_proof: Option<DeviceProofOptions>,
     pub on_proof_refused: Option<ProofRefusedHook>,
-    /// Asked before a relay-connect, held for a proof or not, pairs two connections, also when they are paired already. If it says no, the relay-connect is ignored: to its client it is one that got no answer. If it says yes, [`Self::on_connection_state_changed`] is called for the connection the relay-connect came over and then for the other, with nothing awaited from the question on. Only where frames are handled on several threads can either end be gone by then, and then neither call is made.
+    /// Asked before a relay-connect, held for a proof or not, pairs two connections, also when they are paired already. If it says no, the relay-connect is ignored: to its client it is one that got no answer. If it says yes, [`Self::on_connection_state_changed`] is called for the connection the relay-connect came over and then for the other, with nothing awaited from the question on. Where frames are handled on several threads, an end can be gone or have moved by then, and then nothing is paired and neither call is made.
     pub may_pair: Option<PairingHook>,
     pub on_connection_state_changed: Option<ConnectionStateHook>,
 }
@@ -1408,12 +1408,18 @@ impl RelayHub {
         conn: &HubConnection,
         rc: &RelayConnectFrame,
     ) -> Result<(), CoreError> {
-        if let Some(may_pair) = &self.options.may_pair {
-            // Asked without the lock, so that the hook may ask the hub something.
-            let asked = self.lock_state().pairing_asked_for(conn, rc);
-            if asked.is_none_or(|pairing| !may_pair(&pairing)) {
-                return Ok(());
-            }
+        // Asked without the lock, so that the hook may ask the hub something.
+        let asked = self.lock_state().pairing_asked_for(conn, rc);
+        let Some(asked) = asked else {
+            return Ok(());
+        };
+        if self
+            .options
+            .may_pair
+            .as_ref()
+            .is_some_and(|may_pair| !may_pair(&asked))
+        {
+            return Ok(());
         }
         let (target, frame) = {
             let mut st = self.lock_state();
@@ -1426,6 +1432,9 @@ impl RelayHub {
                 target,
                 ..
             } = pairing;
+            if to.id != asked.to.id || initiator != asked.initiator {
+                return Ok(());
+            }
             st.add_pairing(conn, &initiator, &to, &target);
             let frame = if st.uplink.as_ref().is_some_and(|u| u.id == to.id) {
                 Frame::RelayConnect(RelayConnectFrame {
