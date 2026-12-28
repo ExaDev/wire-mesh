@@ -268,7 +268,11 @@ mod tests {
                 client.close().await.expect("close");
             });
         });
-        let mut server = accepted_rx.recv().await.expect("accepted");
+        let wait = std::time::Duration::from_secs(10);
+        let mut server = tokio::time::timeout(wait, accepted_rx.recv())
+            .await
+            .expect("in time")
+            .expect("accepted");
         let mut frames = server.receive().expect("receive");
         assert_eq!(frames.next().await, Some(Frame::Ping(PingFrame)));
         assert_eq!(frames.next().await, None);
