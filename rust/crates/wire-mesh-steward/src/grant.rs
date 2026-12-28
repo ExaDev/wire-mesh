@@ -119,7 +119,14 @@ impl Grant {
         &self.claims
     }
 
-    /// Adds the signatures of `other` when it says the same. Returns whether it does. Nothing is verified here, and the first signature under a steward's name stays, so whoever gathers them takes each only from the steward it is of.
+    /// What is left of it when only the signature of `steward` counts, or `None` when it has none. A host does this with what each steward answers, before [`Grant::merge`]: a dishonest one could put worthless signatures under the names of others in its answer, which would keep theirs out.
+    #[must_use]
+    pub fn only_of(mut self, steward: &DeviceId) -> Option<Self> {
+        self.signatures.retain(|signer, _| signer == steward);
+        (!self.signatures.is_empty()).then_some(self)
+    }
+
+    /// Adds the signatures of `other` when it says the same. Returns whether it does. Nothing is verified here, and the first signature under a steward's name stays, so whoever gathers them takes each only from the steward it is of, by [`Grant::only_of`].
     pub fn merge(&mut self, other: Grant) -> bool {
         if self.payload != other.payload {
             return false;
@@ -150,6 +157,16 @@ impl Grant {
             }
         }
         counted >= terms.quorum()
+    }
+
+    /// It with signatures that do not verify, under the same names.
+    #[cfg(test)]
+    pub(crate) fn spoilt(&self) -> Self {
+        let mut spoilt = self.clone();
+        for (_, signature) in spoilt.signatures.values_mut() {
+            signature[0] ^= 1;
+        }
+        spoilt
     }
 
     /// The grant as bytes.

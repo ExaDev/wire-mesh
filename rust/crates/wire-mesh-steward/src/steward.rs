@@ -101,6 +101,16 @@ fn stage_key(name: &TermsHash) -> String {
     format!("stewards/{name}/stage")
 }
 
+/// Removes everything that a steward of the job with `terms` has in `storage`. It forgets every promise, so it is for a job that no host may run any more, and never to begin again as a steward of the same job.
+///
+/// # Errors
+///
+/// When the storage fails. Some of it may be left then, and this can be done again.
+pub async fn forget(storage: &dyn KeyValueStorage, terms: &Terms) -> Result<(), CoreError> {
+    let kept = storage.keys(&format!("stewards/{}/", terms.hash())).await?;
+    storage.delete_all(&kept).await
+}
+
 impl Steward {
     /// The steward whose key is `key`, as far as `storage` has it. `starts_after` is how long the lease of an authority before this one may still last and its margin, counted from now: this steward agrees to no lease before.
     ///
