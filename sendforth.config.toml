@@ -1,0 +1,10 @@
+#:schema https://github.com/ExaDev/sendforth/releases/latest/download/sendforth.schema.json
+
+# The published crates inherit the workspace's version, so they release together. The programs and libraries inside this repository are not released.
+tag = "v{version}"
+
+[versioning]
+# crates.io has 0.1.0 of wire-mesh-threshold, from before the versions came from the commits.
+first_release = "0.2.0"
+
+[publish.cargo]
