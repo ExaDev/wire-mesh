@@ -14,12 +14,13 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
-use tokio::task::AbortHandle;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{AbortHandle, JoinHandle};
+use tokio::time::timeout;
 use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::{decode_frame, encode_frame, Frame};
 
-use crate::adapters::framing::MAX_FRAME_BYTES;
+use crate::adapters::framing::{CLOSE_LIMIT, MAX_FRAME_BYTES};
 use crate::adapters::listener::{accept_until_fatal, ListenerStatus};
 use crate::adapters::tcp_transport::parse_host_port;
 use wire_mesh_kernel::ports::{
@@ -475,11 +476,20 @@ struct OutboundWsFrame {
     payload: Vec<u8>,
 }
 
+/// What moves a connection's bytes.
+struct Tasks {
+    reader: JoinHandle<()>,
+    writer: JoinHandle<()>,
+    /// Has the reader deliver nothing more, and only read on until the peer has ended its side.
+    closing: oneshot::Sender<()>,
+}
+
 struct WsConnection {
     inbound: Option<mpsc::Receiver<Frame>>,
     outbound: Option<mpsc::Sender<OutboundWsFrame>>,
     closed: Arc<AtomicBool>,
-    reader_abort: AbortHandle,
+    /// `None` once the connection is closed.
+    tasks: Option<Tasks>,
     peer_device_id: Option<DeviceId>,
     dialled_address: Option<String>,
     source: Option<SourceTag>,
@@ -513,7 +523,7 @@ impl WsConnection {
         let (control_tx, mut control_rx) = mpsc::channel::<OutboundWsFrame>(16);
         let closed = Arc::new(AtomicBool::new(false));
 
-        tokio::spawn(async move {
+        let writer_task = tokio::spawn(async move {
             loop {
                 let item = tokio::select! {
                     ctrl = control_rx.recv() => match ctrl {
@@ -536,116 +546,145 @@ impl WsConnection {
             let _ = writer.shutdown().await;
         });
 
-        let reader_closed = Arc::clone(&closed);
+        let (closing_tx, mut closing_rx) = oneshot::channel::<()>();
         let reader_task = tokio::spawn(async move {
-            let mut fragmented: Option<Vec<u8>> = None;
-            loop {
-                let Ok((fin, opcode, payload)) = read_ws_frame(&mut reader, is_client).await else {
-                    break;
-                };
-                match opcode {
-                    OP_CLOSE => {
-                        let code_bytes = if payload.len() >= 2 {
-                            payload[..2].to_vec()
-                        } else {
-                            CLOSE_NORMAL.to_be_bytes().to_vec()
-                        };
-                        let _ = control_tx
-                            .send(OutboundWsFrame {
-                                opcode: OP_CLOSE,
-                                payload: code_bytes,
-                            })
-                            .await;
-                        break;
-                    }
-                    OP_PING => {
-                        let _ = control_tx
-                            .send(OutboundWsFrame {
-                                opcode: OP_PONG,
-                                payload,
-                            })
-                            .await;
-                    }
-                    OP_PONG => {}
-                    OP_TEXT => {
-                        let _ = control_tx
-                            .send(OutboundWsFrame {
-                                opcode: OP_CLOSE,
-                                payload: CLOSE_PROTOCOL_ERROR.to_be_bytes().to_vec(),
-                            })
-                            .await;
-                        break;
-                    }
-                    OP_BINARY => {
-                        if fragmented.is_some() {
+            // Whether it ended because nobody takes the frames any more.
+            let deliver = async {
+                let mut fragmented: Option<Vec<u8>> = None;
+                loop {
+                    let Ok((fin, opcode, payload)) = read_ws_frame(&mut reader, is_client).await
+                    else {
+                        break false;
+                    };
+                    match opcode {
+                        OP_CLOSE => {
+                            let code_bytes = if payload.len() >= 2 {
+                                payload[..2].to_vec()
+                            } else {
+                                CLOSE_NORMAL.to_be_bytes().to_vec()
+                            };
+                            let _ = control_tx
+                                .send(OutboundWsFrame {
+                                    opcode: OP_CLOSE,
+                                    payload: code_bytes,
+                                })
+                                .await;
+                            break false;
+                        }
+                        OP_PING => {
+                            let _ = control_tx
+                                .send(OutboundWsFrame {
+                                    opcode: OP_PONG,
+                                    payload,
+                                })
+                                .await;
+                        }
+                        OP_PONG => {}
+                        OP_TEXT => {
                             let _ = control_tx
                                 .send(OutboundWsFrame {
                                     opcode: OP_CLOSE,
                                     payload: CLOSE_PROTOCOL_ERROR.to_be_bytes().to_vec(),
                                 })
                                 .await;
-                            break;
+                            break false;
                         }
-                        if fin {
-                            if let Ok(frame) = decode_frame(&payload) {
-                                if inbound_tx.send(frame).await.is_err() {
-                                    break;
+                        OP_BINARY => {
+                            if fragmented.is_some() {
+                                let _ = control_tx
+                                    .send(OutboundWsFrame {
+                                        opcode: OP_CLOSE,
+                                        payload: CLOSE_PROTOCOL_ERROR.to_be_bytes().to_vec(),
+                                    })
+                                    .await;
+                                break false;
+                            }
+                            if fin {
+                                if let Ok(frame) = decode_frame(&payload) {
+                                    if inbound_tx.send(frame).await.is_err() {
+                                        break true;
+                                    }
+                                }
+                            } else {
+                                fragmented = Some(payload);
+                            }
+                        }
+                        OP_CONT => {
+                            let Some(acc) = fragmented.as_mut() else {
+                                let _ = control_tx
+                                    .send(OutboundWsFrame {
+                                        opcode: OP_CLOSE,
+                                        payload: CLOSE_PROTOCOL_ERROR.to_be_bytes().to_vec(),
+                                    })
+                                    .await;
+                                break false;
+                            };
+                            if acc.len().saturating_add(payload.len()) > MAX_FRAME_BYTES {
+                                let _ = control_tx
+                                    .send(OutboundWsFrame {
+                                        opcode: OP_CLOSE,
+                                        payload: CLOSE_MESSAGE_TOO_BIG.to_be_bytes().to_vec(),
+                                    })
+                                    .await;
+                                break false;
+                            }
+                            acc.extend_from_slice(&payload);
+                            if fin {
+                                let full = fragmented.take().unwrap_or_default();
+                                if let Ok(frame) = decode_frame(&full) {
+                                    if inbound_tx.send(frame).await.is_err() {
+                                        break true;
+                                    }
                                 }
                             }
-                        } else {
-                            fragmented = Some(payload);
                         }
-                    }
-                    OP_CONT => {
-                        let Some(acc) = fragmented.as_mut() else {
+                        _ => {
                             let _ = control_tx
                                 .send(OutboundWsFrame {
                                     opcode: OP_CLOSE,
                                     payload: CLOSE_PROTOCOL_ERROR.to_be_bytes().to_vec(),
                                 })
                                 .await;
-                            break;
-                        };
-                        if acc.len().saturating_add(payload.len()) > MAX_FRAME_BYTES {
-                            let _ = control_tx
-                                .send(OutboundWsFrame {
-                                    opcode: OP_CLOSE,
-                                    payload: CLOSE_MESSAGE_TOO_BIG.to_be_bytes().to_vec(),
-                                })
-                                .await;
-                            break;
-                        }
-                        acc.extend_from_slice(&payload);
-                        if fin {
-                            let full = fragmented.take().unwrap_or_default();
-                            if let Ok(frame) = decode_frame(&full) {
-                                if inbound_tx.send(frame).await.is_err() {
-                                    break;
-                                }
-                            }
+                            break false;
                         }
                     }
-                    _ => {
-                        let _ = control_tx
-                            .send(OutboundWsFrame {
-                                opcode: OP_CLOSE,
-                                payload: CLOSE_PROTOCOL_ERROR.to_be_bytes().to_vec(),
-                            })
-                            .await;
-                        break;
-                    }
                 }
-                if reader_closed.load(Ordering::Relaxed) {
-                    break;
+            };
+            let drains = {
+                let mut deliver = std::pin::pin!(deliver);
+                tokio::select! {
+                    biased;
+                    closed = &mut closing_rx => match closed {
+                        Ok(()) => true,
+                        Err(_) => {
+                            deliver.await;
+                            false
+                        }
+                    },
+                    unheard = &mut deliver => unheard && closing_rx.await.is_ok(),
                 }
+            };
+            if !drains {
+                return;
             }
+            drop(inbound_tx);
+            // The system resets a connection that is dropped with input unread, and what it has not sent yet is lost, the close frame too.
+            let mut unread = [0; 4096];
+            let _ = timeout(CLOSE_LIMIT, async {
+                while matches!(reader.read(&mut unread).await, Ok(read) if read > 0) {}
+            })
+            .await;
         });
 
         WsConnection {
             inbound: Some(inbound_rx),
             outbound: Some(outbound_tx),
             closed,
-            reader_abort: reader_task.abort_handle(),
+            tasks: Some(Tasks {
+                reader: reader_task,
+                writer: writer_task,
+                closing: closing_tx,
+            }),
             peer_device_id,
             dialled_address: None,
             source: None,
@@ -693,16 +732,25 @@ impl Connection for WsConnection {
         if self.closed.swap(true, Ordering::Relaxed) {
             return Ok(());
         }
-        if let Some(outbound) = &self.outbound {
-            let _ = outbound
-                .send(OutboundWsFrame {
-                    opcode: OP_CLOSE,
-                    payload: CLOSE_NORMAL.to_be_bytes().to_vec(),
-                })
-                .await;
-        }
-        self.outbound = None;
-        self.reader_abort.abort();
+        let Some(tasks) = self.tasks.take() else {
+            return Ok(());
+        };
+        let outbound = self.outbound.take();
+        let _ = tasks.closing.send(());
+        // The caller may end the runtime next, and the task with it.
+        let _ = timeout(CLOSE_LIMIT, async move {
+            if let Some(outbound) = outbound {
+                let _ = outbound
+                    .send(OutboundWsFrame {
+                        opcode: OP_CLOSE,
+                        payload: CLOSE_NORMAL.to_be_bytes().to_vec(),
+                    })
+                    .await;
+            }
+            let _ = tasks.writer.await;
+            let _ = tasks.reader.await;
+        })
+        .await;
         Ok(())
     }
 
@@ -936,7 +984,6 @@ mod tests {
     };
     use crate::domain::{HandlerRegistry, Session, SessionEvent};
     use rustls::pki_types::ServerName;
-    use tokio::task::JoinHandle;
     use tokio_rustls::{TlsAcceptor, TlsConnector};
     use tokio_stream::StreamExt;
     use wire_mesh_kernel::wire::transport::{PingFrame, PongFrame};
@@ -1431,6 +1478,64 @@ mod tests {
             let frame = read_ws_frame(&mut reader, false).await.expect("a frame");
             assert_eq!(frame, expected);
         }
+        drop((reader, writer));
         program.await.expect("program");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_takes_nothing_holds_up_a_close_only_so_long() {
+        let (near, _far) = tokio::io::duplex(1);
+        let (reader, writer) = tokio::io::split(near);
+        let mut connection = WsConnection::from_split(reader, writer, true, None);
+        let started = tokio::time::Instant::now();
+        connection.close().await.expect("close");
+        assert!((CLOSE_LIMIT..2 * CLOSE_LIMIT).contains(&started.elapsed()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_close_reads_on_until_the_peer_has_ended_its_side() {
+        let (near, mut far) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(near);
+        let mut connection = WsConnection::from_split(reader, writer, true, None);
+        let mut frames = connection.receive().expect("receive");
+        let started = tokio::time::Instant::now();
+        let peer = async {
+            let (_, opcode, _) = read_ws_frame(&mut far, false).await.expect("a frame");
+            assert_eq!(opcode, OP_CLOSE);
+            let ping = encode_ws_frame(OP_BINARY, &encode_frame(&Frame::Ping(PingFrame)), false);
+            for _ in 0..100 {
+                far.write_all(&ping).await.expect("still read");
+            }
+            drop(far);
+        };
+        let (closed, ()) = tokio::join!(connection.close(), peer);
+        closed.expect("close");
+        assert!(started.elapsed() < CLOSE_LIMIT);
+        assert_eq!(frames.next().await, None);
+    }
+
+    /// As a session does, which stops taking frames before it closes the connection.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_reads_on_though_the_frames_were_dropped_before() {
+        let (near, mut far) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(near);
+        let mut connection = WsConnection::from_split(reader, writer, true, None);
+        drop(connection.receive().expect("receive"));
+        let ping = encode_ws_frame(OP_BINARY, &encode_frame(&Frame::Ping(PingFrame)), false);
+        far.write_all(&ping).await.expect("write");
+        // Long enough for the frame to have found nobody.
+        tokio::time::sleep(CLOSE_LIMIT / 2).await;
+        let started = tokio::time::Instant::now();
+        let peer = async {
+            let (_, opcode, _) = read_ws_frame(&mut far, false).await.expect("a frame");
+            assert_eq!(opcode, OP_CLOSE);
+            for _ in 0..100 {
+                far.write_all(&ping).await.expect("still read");
+            }
+            drop(far);
+        };
+        let (closed, ()) = tokio::join!(connection.close(), peer);
+        closed.expect("close");
+        assert!(started.elapsed() < CLOSE_LIMIT);
     }
 }
