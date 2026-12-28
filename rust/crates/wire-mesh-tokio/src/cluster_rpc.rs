@@ -1328,6 +1328,35 @@ mod tests {
         }
     }
 
+    /// The bytes this thread has handed to write calls so far.
+    #[cfg(target_os = "linux")]
+    fn bytes_written() -> usize {
+        let counts = fs::read_to_string("/proc/thread-self/io").unwrap();
+        let count = counts.lines().find_map(|line| line.strip_prefix("wchar: "));
+        count.unwrap().parse().unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_append_writes_the_entry_and_not_the_log_before_it() {
+        // Leaves room for what marks an entry off from its neighbours.
+        const FRAMING: usize = 64;
+        let state = tempfile::tempdir().unwrap();
+        let mut wal = PersistentQuorumWal::open(state.path()).unwrap();
+        let author_key = key(1).verifying_key();
+        for index in 1..=126 {
+            let entry = entry(1, index, vec![7; 64]);
+            let encoded = minicbor::to_vec(&entry).unwrap().len();
+            let before = bytes_written();
+            wal.apply_entry(entry, &author_key).unwrap();
+            let written = bytes_written() - before;
+            assert!(
+                (encoded..=encoded + FRAMING).contains(&written),
+                "entry {index} of {encoded} bytes took {written}"
+            );
+        }
+    }
+
     #[test]
     fn an_entry_that_could_not_be_stored_is_not_in_the_log() {
         let state = tempfile::tempdir().unwrap();
