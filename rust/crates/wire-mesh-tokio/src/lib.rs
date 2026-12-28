@@ -25,6 +25,7 @@ mod lane;
 mod limit_tests;
 mod patience;
 pub mod psk_oob;
+mod record_log;
 pub mod stream_token;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

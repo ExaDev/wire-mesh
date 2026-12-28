@@ -5,8 +5,8 @@
 //! Between hosts every connection is TLS 1.3 with each node's Ed25519 key certified at both ends. A node dials a peer by the key it registered for it, and serves a request only when the connection proved the key of the request's sender, so a signed envelope counts for nothing on any other connection. Every log entry is signed by its author, so one passed on by another node is as good as from the author itself. The Unix socket carries bare envelopes and is guarded by its file permissions.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,6 +33,7 @@ use wire_mesh_kernel::wire::identity::DeviceId;
 
 use crate::core_error;
 use crate::patience::{read_body, write_frame, Limits, Probation, STRANGER_FRAME_LEN};
+use crate::record_log::RecordLog;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -44,6 +45,9 @@ pub const MAX_RPC_FRAME_LEN: usize = 16 * 1024 * 1024;
 
 /// The longest key and value, together, of one quorum WAL entry.
 pub const MAX_WAL_ENTRY_LEN: usize = 1024 * 1024;
+
+/// Allows for the encoding of what a quorum WAL entry holds besides its key and value.
+const ENTRY_OVERHEAD_LEN: usize = 256;
 
 /// How much of the log one `QuorumWalSyncResp` carries, leaving room in its frame for what surrounds the entries.
 const MAX_SYNC_PAGE_LEN: usize = MAX_RPC_FRAME_LEN / 2;
@@ -239,6 +243,40 @@ struct WalSnapshot {
     entries: Vec<QuorumWalEntry>,
 }
 
+impl WalSnapshot {
+    fn next_index(&self) -> FabricResult<u64> {
+        self.commit_index
+            .checked_add(1)
+            .ok_or_else(|| FabricError::InvalidState("the quorum WAL is full".into()))
+    }
+
+    /// Fails unless `entry` comes next in the log.
+    fn check_next(&self, entry: &QuorumWalEntry) -> FabricResult<()> {
+        let next = self.next_index()?;
+        if entry.index != next {
+            return Err(FabricError::InvalidState(format!(
+                "quorum WAL entry {} does not follow the log, which needs {next}",
+                entry.index
+            )));
+        }
+        let advance = entry.term.checked_sub(self.term);
+        if advance.is_none_or(|advance| advance > MAX_TERM_ADVANCE) {
+            return Err(FabricError::InvalidState(format!(
+                "quorum WAL entry of term {} does not follow term {}",
+                entry.term, self.term
+            )));
+        }
+        Ok(())
+    }
+
+    /// Adds `entry`, which [`Self::check_next`] has passed.
+    fn push(&mut self, entry: QuorumWalEntry) {
+        self.term = entry.term;
+        self.commit_index = entry.index;
+        self.entries.push(entry);
+    }
+}
+
 /// Optional extension handler for domain-specific authenticated cluster RPC ops
 /// (`CasPutChunk`, `CasGetChunk`, `CasWalReplicate`, `RemoteExecReq`, etc.).
 #[async_trait]
@@ -291,53 +329,24 @@ pub fn verify_envelope(env: &ClusterRpcEnvelope, verifying_key: &VerifyingKey) -
         .map_err(|e| FabricError::Denied(format!("cluster rpc signature invalid: {e}")))
 }
 
-fn sync_file_durable(file: &File) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        match rustix::fs::fcntl_fullfsync(file).map_err(std::io::Error::from) {
-            Ok(()) => Ok(()),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::Unsupported
-                    || e.kind() == std::io::ErrorKind::InvalidInput =>
-            {
-                file.sync_all()
-            }
-            Err(e) => Err(e),
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        file.sync_all()
-    }
-}
-
-fn sync_dir_durable(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        if let Ok(d) = File::open(dir) {
-            let _ = d.sync_all();
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
-}
-
-/// Persistent quorum WAL stored atomically as CBOR under `<state_dir>/quorum_wal.cbor`.
+/// Persistent quorum WAL, which an append adds one record to.
+///
+/// The entries are the records of `<state_dir>/quorum_wal.log`, each the CBOR of one. A state directory that also has a `quorum_wal.cbor`, the whole log up to some entry as one CBOR value, starts with what that holds; it is only read.
 #[derive(Debug)]
 pub struct PersistentQuorumWal {
-    state_dir: PathBuf,
+    log: RecordLog,
     snapshot: WalSnapshot,
 }
 
 impl PersistentQuorumWal {
+    /// Opens the log in `state_dir`, leaving out a last entry whose append was cut short. Fails when any other is damaged or does not follow the one before it.
     pub fn open(state_dir: impl AsRef<Path>) -> FabricResult<Self> {
-        let state_dir = state_dir.as_ref().to_path_buf();
-        fs::create_dir_all(&state_dir)
+        let state_dir = state_dir.as_ref();
+        fs::create_dir_all(state_dir)
             .map_err(|e| FabricError::Transport(format!("create wal dir: {e}")))?;
-        let wal_path = state_dir.join("quorum_wal.cbor");
-        let snapshot = if wal_path.exists() {
-            let bytes = fs::read(&wal_path)
+        let start_path = state_dir.join("quorum_wal.cbor");
+        let mut snapshot = if start_path.exists() {
+            let bytes = fs::read(&start_path)
                 .map_err(|e| FabricError::Transport(format!("read quorum wal: {e}")))?;
             minicbor::decode(&bytes)
                 .map_err(|e| FabricError::InvalidState(format!("decode quorum wal: {e}")))?
@@ -348,10 +357,21 @@ impl PersistentQuorumWal {
                 entries: Vec::new(),
             }
         };
-        Ok(Self {
-            state_dir,
-            snapshot,
-        })
+        let (log, records) = RecordLog::open(
+            &state_dir.join("quorum_wal.log"),
+            MAX_WAL_ENTRY_LEN + ENTRY_OVERHEAD_LEN,
+        )
+        .map_err(|e| match e.kind() {
+            ErrorKind::InvalidData => FabricError::InvalidState(format!("read quorum wal: {e}")),
+            _ => FabricError::Transport(format!("open quorum wal: {e}")),
+        })?;
+        for record in records {
+            let entry = minicbor::decode(&record)
+                .map_err(|e| FabricError::InvalidState(format!("decode quorum wal entry: {e}")))?;
+            snapshot.check_next(&entry)?;
+            snapshot.push(entry);
+        }
+        Ok(Self { log, snapshot })
     }
 
     pub fn term(&self) -> u64 {
@@ -368,8 +388,7 @@ impl PersistentQuorumWal {
 
     /// The entries from `from_index` on, as many as fit in one `QuorumWalSyncResp`.
     pub fn page_from(&self, from_index: u64) -> Vec<QuorumWalEntry> {
-        // Allows for the encoding of an entry's other fields.
-        let cost = |entry: &QuorumWalEntry| entry.len() + 256;
+        let cost = |entry: &QuorumWalEntry| entry.len() + ENTRY_OVERHEAD_LEN;
         let mut left = MAX_SYNC_PAGE_LEN;
         self.snapshot
             .entries
@@ -399,10 +418,7 @@ impl PersistentQuorumWal {
     }
 
     fn next_index(&self) -> FabricResult<u64> {
-        self.snapshot
-            .commit_index
-            .checked_add(1)
-            .ok_or_else(|| FabricError::InvalidState("the quorum WAL is full".into()))
+        self.snapshot.next_index()
     }
 
     /// Appends `entry`, which must be signed by the holder of `author_key` and come next in the log, and returns whether it was not there already.
@@ -421,54 +437,14 @@ impl PersistentQuorumWal {
                 entry.index
             )));
         }
-        let next = self.next_index()?;
-        if entry.index != next {
-            return Err(FabricError::InvalidState(format!(
-                "quorum WAL entry {} does not follow the log, which needs {next}",
-                entry.index
-            )));
-        }
-        let advance = entry.term.checked_sub(self.snapshot.term);
-        if advance.is_none_or(|advance| advance > MAX_TERM_ADVANCE) {
-            return Err(FabricError::InvalidState(format!(
-                "quorum WAL entry of term {} does not follow term {}",
-                entry.term, self.snapshot.term
-            )));
-        }
-        let before = (self.snapshot.term, self.snapshot.commit_index);
-        self.snapshot.term = entry.term;
-        self.snapshot.commit_index = entry.index;
-        self.snapshot.entries.push(entry);
-        if let Err(error) = self.flush() {
-            // What is not on disk was not appended.
-            self.snapshot.entries.pop();
-            (self.snapshot.term, self.snapshot.commit_index) = before;
-            return Err(error);
-        }
+        self.snapshot.check_next(&entry)?;
+        let encoded = minicbor::to_vec(&entry)
+            .map_err(|e| FabricError::InvalidState(format!("encode wal entry: {e}")))?;
+        self.log
+            .append(&encoded)
+            .map_err(|e| FabricError::Transport(format!("append to quorum wal: {e}")))?;
+        self.snapshot.push(entry);
         Ok(true)
-    }
-
-    fn flush(&self) -> FabricResult<()> {
-        let encoded = minicbor::to_vec(&self.snapshot)
-            .map_err(|e| FabricError::InvalidState(format!("encode quorum wal: {e}")))?;
-        let tmp = self.state_dir.join("quorum_wal.cbor.tmp");
-        let dst = self.state_dir.join("quorum_wal.cbor");
-        {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&tmp)
-                .map_err(|e| FabricError::Transport(format!("open wal tmp: {e}")))?;
-            file.write_all(&encoded)
-                .and_then(|()| sync_file_durable(&file))
-                .map_err(|e| FabricError::Transport(format!("sync wal tmp: {e}")))?;
-        }
-        fs::rename(&tmp, &dst)
-            .map_err(|e| FabricError::Transport(format!("rename quorum wal: {e}")))?;
-        sync_dir_durable(&self.state_dir)
-            .map_err(|e| FabricError::Transport(format!("sync wal dir: {e}")))?;
-        Ok(())
     }
 }
 
@@ -1361,14 +1337,65 @@ mod tests {
     fn an_entry_that_could_not_be_stored_is_not_in_the_log() {
         let state = tempfile::tempdir().unwrap();
         let mut wal = PersistentQuorumWal::open(state.path()).unwrap();
-        // A directory where the file goes makes the write fail.
-        fs::create_dir(state.path().join("quorum_wal.cbor.tmp")).unwrap();
         let author_key = key(1).verifying_key();
+        let other = tempfile::tempdir().unwrap();
+        // It refuses every record.
+        let (full, _) = RecordLog::open(&other.path().join("log"), 0).unwrap();
+        let working = std::mem::replace(&mut wal.log, full);
         assert!(wal
             .apply_entry(entry(2, 1, Vec::new()), &author_key)
             .is_err());
         assert_eq!((wal.term(), wal.commit_index()), (1, 0));
         assert!(wal.entries().is_empty());
+
+        wal.log = working;
+        let stored = entry(1, 1, Vec::new());
+        wal.apply_entry(stored.clone(), &author_key).unwrap();
+        let reopened = PersistentQuorumWal::open(state.path()).unwrap();
+        assert_eq!(reopened.entries(), [stored]);
+    }
+
+    #[test]
+    fn the_longest_entry_can_be_stored() {
+        let state = tempfile::tempdir().unwrap();
+        let mut wal = PersistentQuorumWal::open(state.path()).unwrap();
+        wal.snapshot.term = u64::MAX;
+        wal.snapshot.commit_index = u64::MAX - 1;
+        let mut longest = entry(u64::MAX, u64::MAX, vec![0; MAX_WAL_ENTRY_LEN - 3]);
+        longest.author_host_id = HostId([u8::MAX; 32]);
+        longest.boot_ms = u64::MAX;
+        longest.signature = key(1).sign(&longest.signing_digest()).to_bytes();
+        assert!(wal.apply_entry(longest, &key(1).verifying_key()).unwrap());
+    }
+
+    #[test]
+    fn a_log_goes_on_from_one_stored_as_a_single_value() {
+        let state = tempfile::tempdir().unwrap();
+        let author_key = key(1).verifying_key();
+        let entries = [
+            entry(1, 1, vec![1]),
+            entry(3, 2, vec![2]),
+            entry(3, 3, vec![3]),
+            entry(4, 4, vec![4]),
+        ];
+        let start = WalSnapshot {
+            term: 3,
+            commit_index: 2,
+            entries: entries[..2].to_vec(),
+        };
+        let start_path = state.path().join("quorum_wal.cbor");
+        fs::write(&start_path, minicbor::to_vec(&start).unwrap()).unwrap();
+        for next in &entries[2..] {
+            let mut wal = PersistentQuorumWal::open(state.path()).unwrap();
+            assert!(wal.apply_entry(next.clone(), &author_key).unwrap());
+        }
+        let wal = PersistentQuorumWal::open(state.path()).unwrap();
+        assert_eq!(wal.entries(), entries);
+        assert_eq!((wal.term(), wal.commit_index()), (4, 4));
+
+        // Without its start, the rest does not begin at the first entry.
+        fs::remove_file(&start_path).unwrap();
+        assert!(PersistentQuorumWal::open(state.path()).is_err());
     }
 
     #[tokio::test]
@@ -1432,14 +1459,11 @@ mod tests {
         let (author, reader) = (&nodes[0].node, &nodes[1].node);
         let value = vec![0; MAX_WAL_ENTRY_LEN - 3];
         let count = MAX_RPC_FRAME_LEN / MAX_WAL_ENTRY_LEN + 2;
-        // Set in one go, since appending writes the whole log each time.
-        author.wal.lock().await.snapshot = WalSnapshot {
-            term: 1,
-            commit_index: count as u64,
-            entries: (1..=count as u64)
-                .map(|index| entry(1, index, value.clone()))
-                .collect(),
-        };
+        for index in 1..=count as u64 {
+            let entry = entry(1, index, value.clone());
+            let mut wal = author.wal.lock().await;
+            wal.apply_entry(entry, &author.verifying_key).unwrap();
+        }
         assert_eq!(reader.sync_wal_from_peer(AUTHOR).await.unwrap(), count);
         assert_eq!(reader.wal_entries().await, author.wal_entries().await);
     }
