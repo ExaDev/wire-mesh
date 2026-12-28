@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_core::Stream;
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::management::{
@@ -369,7 +369,7 @@ async fn raw(hub: &Arc<Hub>) -> Raw {
     let id = security.local_device();
     let (to_node, mut inbound) = mpsc::unbounded_channel();
     hub.nodes.lock().expect("lock").insert(id, to_node);
-    let link: Arc<dyn HubLink> = Arc::new(ConnectionLink(Arc::new(AsyncMutex::new(Box::new(
+    let link: Arc<dyn HubLink> = Arc::new(ConnectionLink(Arc::new(Shared::new(Box::new(
         HubConnection {
             from: id,
             hub: Arc::clone(hub),
