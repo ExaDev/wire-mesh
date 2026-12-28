@@ -27,7 +27,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use futures_core::Stream;
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Semaphore};
 use tokio::task::AbortHandle;
 use wire_mesh_kernel::wire::bulk::{BulkAckFrame, BulkDataFrame, BulkEndFrame};
 use wire_mesh_kernel::wire::data::DataResetFrame;
@@ -68,7 +68,28 @@ use wire_mesh_kernel::ports::{Clock, Connection, CoreError, Identity, Transport}
 /// ownership of the connection's *lifetime*, but `Connection::close` is
 /// `&mut self`, so a lock is the simplest correct way to share one
 /// `Box<dyn Connection>` across tasks without unsafe aliasing.
-type SharedConnection = Arc<AsyncMutex<Box<dyn Connection>>>;
+type SharedConnection = Arc<Shared>;
+
+struct Shared {
+    connection: AsyncMutex<Box<dyn Connection>>,
+    /// Whether the connection is being closed.
+    closing: watch::Sender<bool>,
+}
+
+impl Shared {
+    fn new(connection: Box<dyn Connection>) -> Self {
+        Self {
+            connection: AsyncMutex::new(connection),
+            closing: watch::Sender::new(false),
+        }
+    }
+
+    /// Closes the connection. A frame still waiting to be sent is given up, since a peer that takes nothing would hold the lock for good.
+    async fn close(&self) -> Result<(), CoreError> {
+        self.closing.send_replace(true);
+        self.connection.lock().await.close().await
+    }
+}
 
 /// A caller awaiting one `send_manage_request`'s correlated response, or
 /// being told the connection ended (or was closed locally) before one
@@ -436,7 +457,14 @@ async fn next_frame(stream: &mut Pin<Box<dyn Stream<Item = Frame> + Send>>) -> O
 }
 
 async fn send_frame(connection: &SharedConnection, frame: Frame) -> Result<(), CoreError> {
-    connection.lock().await.send(frame).await
+    let mut closing = connection.closing.subscribe();
+    tokio::select! {
+        biased;
+        _ = closing.wait_for(|closing| *closing) => {
+            Err(CoreError::Transport("connection is closed".to_owned()))
+        }
+        sent = async { connection.connection.lock().await.send(frame).await } => sent,
+    }
 }
 
 fn reject_all_pending(pending: &PendingMap, reason: &str) {
@@ -1160,7 +1188,7 @@ impl Session {
             .filter(|_| !accepted)
             .map(|(identity, address)| Prover { identity, address });
         let inbound = connection.receive()?;
-        let shared: SharedConnection = Arc::new(AsyncMutex::new(connection));
+        let shared: SharedConnection = Arc::new(Shared::new(connection));
         let relay = relay.map(|make| make(Arc::new(ConnectionLink(Arc::clone(&shared)))));
 
         let local_handshake = HandshakeFrame {
@@ -1701,7 +1729,7 @@ impl Session {
         let _ = self.events_tx.send(SessionEvent::Disconnected {
             reason: "closed locally".to_owned(),
         });
-        self.connection.lock().await.close().await
+        self.connection.close().await
     }
 }
 
@@ -2331,6 +2359,43 @@ mod tests {
         let _guard = delayed_listen.await.expect("guard");
         let _server_conn = accepted_rx.recv().await.expect("accepted");
         session.close().await.expect("close");
+    }
+
+    /// A connection whose peer takes nothing.
+    struct Stuck(Arc<AtomicBool>);
+
+    #[async_trait::async_trait]
+    impl Connection for Stuck {
+        async fn send(&self, _frame: Frame) -> Result<(), CoreError> {
+            std::future::pending().await
+        }
+
+        fn receive(&mut self) -> Result<Pin<Box<dyn Stream<Item = Frame> + Send>>, CoreError> {
+            Err(CoreError::Transport("nothing comes".to_owned()))
+        }
+
+        async fn close(&mut self) -> Result<(), CoreError> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_close_does_not_wait_for_a_send_that_never_ends() {
+        let ping = || Frame::Ping(wire_mesh_kernel::wire::transport::PingFrame);
+        let closed = Arc::new(AtomicBool::new(false));
+        let shared: SharedConnection = Arc::new(Shared::new(Box::new(Stuck(Arc::clone(&closed)))));
+        let sender = Arc::clone(&shared);
+        let sending = tokio::spawn(async move { send_frame(&sender, ping()).await });
+        tokio::task::yield_now().await;
+        assert!(!sending.is_finished());
+        tokio::time::timeout(Duration::from_secs(1), shared.close())
+            .await
+            .expect("in time")
+            .expect("close");
+        assert!(closed.load(Ordering::SeqCst));
+        assert!(sending.await.expect("the task").is_err());
+        assert!(send_frame(&shared, ping()).await.is_err());
     }
 }
 
