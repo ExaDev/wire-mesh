@@ -82,6 +82,10 @@ pub const ALLOWLIST: &[AllowRule] = &[
         reason: "tool versions",
     },
     AllowRule {
+        pattern: "sendforth.config.toml",
+        reason: "the settings of the tool that releases the crates",
+    },
+    AllowRule {
         pattern: "rust/deny.toml",
         reason: "cargo-deny policy",
     },
@@ -227,6 +231,7 @@ mod tests {
         for rel in [
             "rust/Cargo.toml",
             "rust/Cargo.lock",
+            "sendforth.config.toml",
             "rust/deny.toml",
             "rust/README.md",
             "LICENSE",
