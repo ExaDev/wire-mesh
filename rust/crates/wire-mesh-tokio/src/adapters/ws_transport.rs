@@ -1401,4 +1401,36 @@ mod tests {
             .await
             .expect("told");
     }
+
+    /// As a program does whose last act is to close its connection.
+    #[tokio::test]
+    async fn a_close_is_said_though_the_runtime_ends_with_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = format!("ws://{}", listener.local_addr().expect("address"));
+        let program = tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let mut client = WsTransport::new().connect(&address).await.expect("connect");
+                client.send(Frame::Ping(PingFrame)).await.expect("send");
+                client.close().await.expect("close");
+            });
+        });
+        let (stream, _) = listener.accept().await.expect("accept");
+        let (mut reader, mut writer) = stream.into_split();
+        server_handshake(&mut reader, &mut writer)
+            .await
+            .expect("handshake");
+        let ping = encode_frame(&Frame::Ping(PingFrame));
+        for expected in [
+            (true, OP_BINARY, ping),
+            (true, OP_CLOSE, CLOSE_NORMAL.to_be_bytes().to_vec()),
+        ] {
+            let frame = read_ws_frame(&mut reader, false).await.expect("a frame");
+            assert_eq!(frame, expected);
+        }
+        program.await.expect("program");
+    }
 }

@@ -126,6 +126,7 @@ mod tests {
     use wire_mesh_kernel::domain::negotiate;
     use wire_mesh_kernel::wire::frame::Frame;
     use wire_mesh_kernel::wire::handshake::{DomainId, HandshakeFrame, ProtocolVersion};
+    use wire_mesh_kernel::wire::transport::PingFrame;
 
     #[tokio::test]
     async fn frames_round_trip_in_order_over_tcp() {
@@ -237,5 +238,40 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), stopped)
             .await
             .expect("told");
+    }
+
+    /// As a program does whose last act is to close its connection.
+    #[tokio::test]
+    async fn what_was_sent_before_a_close_arrives_though_the_runtime_ends_with_it() {
+        let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel::<Box<dyn Connection>>();
+        let guard = TcpTransport::new()
+            .listen(
+                "127.0.0.1:0",
+                std::sync::Arc::new(move |conn| {
+                    let _ = accepted_tx.send(conn);
+                }),
+            )
+            .await
+            .expect("listen");
+        let address = guard.address().to_owned();
+        let program = tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let mut client = TcpTransport::new()
+                    .connect(&address)
+                    .await
+                    .expect("connect");
+                client.send(Frame::Ping(PingFrame)).await.expect("send");
+                client.close().await.expect("close");
+            });
+        });
+        let mut server = accepted_rx.recv().await.expect("accepted");
+        let mut frames = server.receive().expect("receive");
+        assert_eq!(frames.next().await, Some(Frame::Ping(PingFrame)));
+        assert_eq!(frames.next().await, None);
+        program.await.expect("program");
     }
 }
