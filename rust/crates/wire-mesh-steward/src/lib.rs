@@ -21,5 +21,5 @@ pub use entry::{Entry, EntryHash};
 pub use grant::{Ask, Grant, GrantClaims, GrantRefusal};
 pub use key::{open_key, share_key, KeyShare, SealedKey, ShareError, JOB_KEY_BYTES};
 pub use message::{Decided, Signed, Word, MAX_WORD_BYTES};
-pub use steward::{Judge, Steward, StewardError};
+pub use steward::{forget, Judge, Steward, StewardError};
 pub use terms::{Terms, TermsError, TermsHash};

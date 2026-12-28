@@ -111,7 +111,7 @@ steward-grant-claims = {
 }
 ```
 
-The signatures are as above, and in strictly ascending order of the signer. A grant holds when 2f+1 stewards that were not removed signed just what the host asked. The host counts the lease from the moment before it sent the question, never from when the answers came, on a clock that goes on while it sleeps, and MUST stop the job when it is over. So a signature that somebody held back gives nobody more time.
+The signatures are as above, and in strictly ascending order of the signer. The host MUST take from each steward's answer that steward's own signature alone, since a dishonest one could put worthless signatures under the names of others in it. A grant holds when 2f+1 stewards that were not removed signed just what the host asked. The host counts the lease from the moment before it sent the question, never from when the answers came, on a clock that goes on while it sleeps, and MUST stop the job when it is over. So a signature that somebody held back gives nobody more time.
 
 `carries` is the hash of something that the stewards give along with the lease, such as access to the job's checkpoints. Every steward has to sign the same.
 

@@ -11,7 +11,9 @@ use wire_mesh_kernel::ports::{CoreError, Identity, KeyValueStorage};
 use wire_mesh_kernel::wire::identity::DeviceId;
 
 use crate::message::{Claims, Phase, Says, Signed};
-use crate::{Ask, Entry, Grant, GrantRefusal, Judge, Steward, StewardError, Terms, Timing, Word};
+use crate::{
+    forget, Ask, Entry, Grant, GrantRefusal, Judge, Steward, StewardError, Terms, Timing, Word,
+};
 
 const LEASE: Duration = Duration::from_secs(60);
 /// The lease and the margin of a replacement.
@@ -205,6 +207,7 @@ impl Table {
                 continue;
             };
             let signed = Grant::decode(&signed.encode()).expect("a grant");
+            let signed = signed.only_of(&name).expect("its own signature");
             match &mut gathered {
                 None => gathered = Some(signed),
                 Some(grant) => assert!(grant.merge(signed)),
@@ -409,6 +412,54 @@ async fn a_grant_is_for_one_question_and_counts_only_with_a_quorum_of_stewards_l
     assert!(!three.holds(terms, &ask, &removed, &*verifier).await);
     let elsewhere = Terms::new([6; 32], 1, table.names(), LEASE).expect("terms");
     assert!(!three.holds(&elsewhere, &ask, &none, &*verifier).await);
+}
+
+/// A dishonest steward answers first, with a worthless signature under the name of each of the others.
+#[tokio::test]
+async fn no_steward_can_keep_the_signatures_of_others_out_of_a_grant() {
+    let mut table = Table::new(4, 9).await;
+    table.lease(1, A).await;
+    let (names, ask) = (table.names(), table.ask(1, A));
+    let mut signed = Vec::new();
+    for name in &names {
+        let grant = table.steward(*name).grant(ask.clone(), table.now).await;
+        signed.push((*name, grant.expect("grant")));
+    }
+    let mut spoilt = signed[0].1.clone();
+    for (_, grant) in &signed[1..] {
+        assert!(spoilt.merge(grant.spoilt()));
+    }
+    signed[0].1 = spoilt;
+    let gathered = |of: Vec<Grant>| {
+        let mut of = of.into_iter();
+        let mut grant = of.next().expect("one grant");
+        assert!(of.all(|other| grant.merge(other)));
+        grant
+    };
+    let (verifier, none) = (key(99), BTreeSet::new());
+    let as_they_came = gathered(signed.iter().map(|(_, grant)| grant.clone()).collect());
+    let held = as_they_came.holds(&table.terms, &ask, &none, &*verifier);
+    assert!(!held.await, "the worthless signatures are in the way");
+    let each_its_own = signed.into_iter().map(|(name, grant)| grant.only_of(&name));
+    let each_its_own = gathered(each_its_own.map(|grant| grant.expect("its own")).collect());
+    let held = each_its_own.holds(&table.terms, &ask, &none, &*verifier);
+    assert!(held.await);
+    assert_eq!(each_its_own.only_of(&A), None, "it is no steward's");
+}
+
+#[tokio::test]
+async fn nothing_is_left_in_storage_of_a_job_that_is_forgotten() {
+    let mut table = Table::new(4, 10).await;
+    table.lease(1, A).await;
+    let name = table.names()[0];
+    let storage = Arc::clone(&table.seats[&name].storage);
+    let kept = storage.keys("").await.expect("keys");
+    assert!(!kept.is_empty());
+    let elsewhere = Terms::new([6; 32], 1, table.names(), LEASE).expect("terms");
+    forget(&*storage, &elsewhere).await.expect("forget");
+    assert_eq!(storage.keys("").await.expect("keys"), kept);
+    forget(&*storage, &table.terms).await.expect("forget");
+    assert_eq!(storage.keys("").await.expect("keys"), Vec::<String>::new());
 }
 
 /// The quorum does not shrink: with one of four removed the other three decide, and with one more off nobody does, whatever the removed one says.
