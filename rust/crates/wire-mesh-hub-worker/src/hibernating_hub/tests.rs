@@ -18,6 +18,7 @@ use wire_mesh_kernel::wire::transport::{
 use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
 
 use crate::mailbox_limits::{MAILBOX_LIMITS, PROVEN_LIMITS};
+use crate::unsent::{MAX_ADVERTS_BEHIND_BYTES, MAX_BEHIND_BYTES};
 
 const HUB: &str = "hub.example.com";
 /// What the hub reports when it refuses a frame for what its source has spent.
@@ -35,6 +36,12 @@ struct Wire {
     closed: Option<u16>,
     kept: Option<Kept>,
     refuses_state: bool,
+    /// Whether its client takes nothing, and how much waits for it then.
+    takes_nothing: bool,
+    unsent: usize,
+    broken: bool,
+    /// Whether its client has closed it. Once the hub has too, the runtime calls it closed whatever still waits.
+    left: bool,
     /// Whether it takes no state, as if every one were too large, but only what stands for one.
     takes_numbers_only: bool,
     source: Option<SourceTag>,
@@ -70,12 +77,30 @@ impl FakeSocket {
 
 impl HubSocket for FakeSocket {
     fn send(&self, message: &[u8]) -> Result<(), CoreError> {
-        self.wire().sent.push(message.to_vec());
+        let mut wire = self.wire();
+        wire.sent.push(message.to_vec());
+        if wire.takes_nothing {
+            wire.unsent += message.len();
+        }
         Ok(())
     }
 
+    fn unsent(&self) -> Option<usize> {
+        Some(self.wire().unsent)
+    }
+
+    fn broken(&self) -> bool {
+        self.wire().broken
+    }
+
+    fn released(&self) -> bool {
+        false
+    }
+
     fn close(&self, code: u16, _reason: &str) -> Result<(), CoreError> {
-        self.wire().closed = Some(code);
+        let mut wire = self.wire();
+        wire.closed = Some(code);
+        wire.broken |= wire.left;
         Ok(())
     }
 
@@ -1594,4 +1619,112 @@ async fn a_client_the_hub_has_closed_is_none_to_the_next_hub() {
     deliver(&hub, &b, &data(Some(&a), None)).await;
     deliver(&hub, &b, &connect(&a)).await;
     assert!(a.socket.frames().is_empty());
+}
+
+/// Relays `length` bytes from `from` to `to`, which are paired.
+async fn relay(hub: &HibernatingHub<FakeSocket>, from: &Peer, to: &Peer, length: usize) {
+    let frame = Frame::RelayData(RelayDataFrame {
+        payload: vec![0; length],
+        to_device: Some(to.device()),
+        from_device: None,
+    });
+    deliver(hub, from, &frame).await;
+}
+
+#[tokio::test]
+async fn a_client_that_takes_nothing_is_closed_before_it_fills_the_memory() {
+    let host = Host::new();
+    let (hub, a, b) = paired(&host).await;
+    b.socket.wire().takes_nothing = true;
+    // One message is on its way to it, and as much as may wait behind that does.
+    for _ in 0..2 {
+        relay(&hub, &a, &b, MAX_BEHIND_BYTES * 3 / 4).await;
+        assert_eq!(b.socket.frames().len(), 1);
+        assert_eq!(b.socket.wire().closed, None);
+    }
+    relay(&hub, &a, &b, MAX_BEHIND_BYTES / 2).await;
+    assert!(b.socket.frames().is_empty());
+    assert_eq!(b.socket.wire().closed, Some(CLOSE_TRY_AGAIN_LATER));
+    let held = hub.unsent();
+    assert!(held >= b.socket.wire().unsent);
+    assert_eq!(
+        host.lines(),
+        [format!(
+            "closed a connection that could be sent no more: {held} bytes wait for all clients"
+        )]
+    );
+    // The close frees nothing until the client reads or its connection breaks.
+    b.socket.wire().broken = true;
+    assert_eq!(hub.unsent(), 0);
+    // Neither this hub nor the next one has it any more, and the other client is served on.
+    for hub in [hub, host.wake(&[&a, &b])] {
+        deliver(&hub, &a, &connect(&b)).await;
+        deliver(&hub, &a, &data(Some(&b), None)).await;
+        deliver(&hub, &b, &Frame::Ping(PingFrame)).await;
+        assert!(b.socket.frames().is_empty());
+        deliver(&hub, &a, &Frame::Ping(PingFrame)).await;
+        assert_eq!(a.socket.frames(), [Frame::Pong(PongFrame)]);
+    }
+    assert!(host.lines().is_empty());
+}
+
+#[tokio::test]
+async fn a_client_too_slow_for_more_adverts_stays_connected() {
+    let host = Host::new();
+    let (hub, a, b) = paired(&host).await;
+    b.socket.wire().takes_nothing = true;
+    // The first is on its way, and the second leaves room for more, though not for adverts.
+    for length in [1, MAX_ADVERTS_BEHIND_BYTES] {
+        relay(&hub, &a, &b, length).await;
+    }
+    b.socket.frames();
+    let c = Peer::new(2);
+    hub.accept(c.id, c.socket.clone());
+    let advert = c.advert(CanonicalMap::new()).await;
+    deliver(&hub, &c, &advert).await;
+    assert!(b.socket.frames().is_empty());
+    assert_eq!(b.socket.wire().closed, None);
+    // What it cannot do without still has room.
+    deliver(&hub, &b, &Frame::Ping(PingFrame)).await;
+    assert_eq!(b.socket.frames(), [Frame::Pong(PongFrame)]);
+    assert_eq!(b.socket.wire().closed, None);
+    // Once it has taken what waited, the next advert reaches it.
+    b.socket.wire().unsent = 0;
+    deliver(
+        &hub,
+        &c,
+        &c.advert_at(1_861_833_601, CanonicalMap::new()).await,
+    )
+    .await;
+    assert_eq!(b.socket.frames().len(), 1);
+    assert!(host.lines().is_empty());
+}
+
+#[tokio::test]
+async fn what_waits_for_a_client_that_left_still_counts() {
+    let host = Host::new();
+    let (hub, a, b) = paired(&host).await;
+    b.socket.wire().takes_nothing = true;
+    relay(&hub, &a, &b, 1).await;
+    b.socket.wire().left = true;
+    hub.closed(b.id, true);
+    assert_eq!(b.socket.wire().closed, Some(CLOSE_NORMAL));
+    assert!(hub.unsent() >= b.socket.wire().unsent);
+    assert!(b.socket.wire().unsent > 0);
+}
+
+#[tokio::test]
+async fn a_message_longer_than_any_client_sends_closes_its_socket() {
+    // The first is read, though it is none of the protocol's.
+    for (length, code) in [
+        (MAX_MESSAGE_BYTES, CLOSE_PROTOCOL_ERROR),
+        (MAX_MESSAGE_BYTES + 1, CLOSE_TOO_BIG),
+    ] {
+        let host = Host::new();
+        let (hub, a, _) = paired(&host).await;
+        hub.message(a.id, Message::Binary(&vec![0; length]))
+            .await
+            .expect("message");
+        assert_eq!(a.socket.wire().closed, Some(code));
+    }
 }

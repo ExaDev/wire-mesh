@@ -20,6 +20,7 @@ const CHALLENGE: &str = "challenge";
 const PROVEN_DEVICES: &str = "provenDevices";
 const STORED_STATE: &str = "storedState";
 const UNSAVED: &str = "unsaved";
+const CLOSED: &str = "closed";
 
 /// `wire` as the value its canonical encoding spells.
 fn value_of<T: Encode<()>>(wire: &T) -> CborValue {
@@ -135,8 +136,18 @@ pub fn stored_from_value(value: &CborValue) -> Option<StateId> {
 /// What a socket carries whose state is kept nowhere. No version reads it as a state, so the next hub closes the socket and its client connects again.
 #[must_use]
 pub fn unsaved_to_value() -> CborValue {
+    mark(UNSAVED)
+}
+
+/// What a socket carries that the hub has closed. A version that does not know it reads it as no state, and closes the socket again, which does nothing.
+#[must_use]
+pub fn closed_to_value() -> CborValue {
+    mark(CLOSED)
+}
+
+fn mark(name: &str) -> CborValue {
     let mut map = CanonicalMap::new();
-    map.insert(CborValue::Text(UNSAVED.to_owned()), CborValue::Bool(true))
+    map.insert(CborValue::Text(name.to_owned()), CborValue::Bool(true))
         .unwrap_or_else(|_| unreachable!("the map has one key"));
     CborValue::Map(map)
 }
