@@ -10,9 +10,11 @@ use serde::Serialize;
 use wire_mesh_kernel::domain::{DeviceProofOptions, HubMailbox, ProvenDevices};
 use wire_mesh_kernel::ports::{Clock, CoreError, KeyValueStorage, SourceTag};
 use wire_mesh_kernel::wire::value::CborValue;
-use worker::js_sys::{Map, Reflect};
-use worker::wasm_bindgen::JsValue;
+use worker::js_sys::{Function, Map, Reflect};
+use worker::send::SendWrapper;
+use worker::wasm_bindgen::{JsCast, JsValue};
 use worker::worker_sys::ext::WebSocketExt;
+use worker::worker_sys::DurableObjectState;
 use worker::{
     console_error, console_warn, durable_object, event, Context, Date, DurableObject, Env, Error,
     Request, Response, Result, State, WebSocket, WebSocketIncomingMessage, WebSocketPair,
@@ -58,6 +60,12 @@ struct Health {
     /// Whether the hub's object can tell where a client connects from, as its limits for each source need. Only the object says.
     #[serde(rename = "seesSource", skip_serializing_if = "Option::is_none")]
     sees_source: Option<bool>,
+    /// Whether the hub's object can tell how much waits to be sent to a client, as its limits on that need ([`unsent`](crate::unsent)). Only the object says.
+    #[serde(rename = "seesUnsent", skip_serializing_if = "Option::is_none")]
+    sees_unsent: Option<bool>,
+    /// How many bytes wait to be sent, to all clients together. Only the object says.
+    #[serde(rename = "unsentBytes", skip_serializing_if = "Option::is_none")]
+    unsent_bytes: Option<usize>,
     /// How many entries of the list of banned devices the hub's object cannot read, and so bans nothing for. Only the object says.
     #[serde(rename = "unreadableBans", skip_serializing_if = "Option::is_none")]
     unreadable_bans: Option<usize>,
@@ -67,6 +75,8 @@ struct Health {
 #[derive(Clone, Copy)]
 struct ObjectHealth {
     sees_source: bool,
+    sees_unsent: bool,
+    unsent_bytes: usize,
     unreadable_bans: usize,
 }
 
@@ -100,6 +110,8 @@ fn health(env: &Env, object: Option<ObjectHealth>) -> Result<Response> {
             .get_binding::<WorkerVersionMetadata>("CF_VERSION_METADATA")?
             .id(),
         sees_source: object.map(|object| object.sees_source),
+        sees_unsent: object.map(|object| object.sees_unsent),
+        unsent_bytes: object.map(|object| object.unsent_bytes),
         unreadable_bans: object.map(|object| object.unreadable_bans),
     })
 }
@@ -166,9 +178,40 @@ fn banned(env: &Env) -> BannedDevices {
     banned
 }
 
+/// What `socket` was given to send and has not sent yet, in bytes, or `None` for a runtime that does not say. The method `web-sys` has for it returns a number in that case too.
+fn unsent(socket: &WebSocket) -> Option<usize> {
+    let socket: &worker::web_sys::WebSocket = socket.as_ref();
+    let bytes = Reflect::get(socket, &JsValue::from("bufferedAmount")).ok()?;
+    // A whole number, and far below what a usize holds.
+    bytes.as_f64().map(|bytes| bytes as usize)
+}
+
 struct ServerSocket {
     socket: WebSocket,
+    runtime: RuntimeState,
     source: Option<SourceTag>,
+}
+
+/// The object's state as the runtime gave it, for what the `worker` crate panics over.
+#[derive(Clone)]
+struct RuntimeState(SendWrapper<JsValue>);
+
+impl RuntimeState {
+    /// Splits off what [`State`] wraps.
+    fn of(state: State) -> (Self, State) {
+        let runtime = JsValue::from(state._inner());
+        let state = State::from(runtime.clone().unchecked_into::<DurableObjectState>());
+        (Self(SendWrapper::new(runtime)), state)
+    }
+
+    /// Whether `socket` is one the runtime no longer holds. It gives the tags of any other.
+    fn has_released(&self, socket: &JsValue) -> bool {
+        let tags = Reflect::get(&self.0, &JsValue::from("getTags"));
+        let Some(tags) = tags.ok().and_then(|tags| tags.dyn_into::<Function>().ok()) else {
+            return false;
+        };
+        tags.call1(&self.0, socket).is_err()
+    }
 }
 
 /// The runtime's clock, which stands still while a message is handled and moves between messages.
@@ -189,6 +232,18 @@ impl HubSocket for ServerSocket {
         self.socket
             .send_with_bytes(message)
             .map_err(|e| failed("send", &e))
+    }
+
+    fn unsent(&self) -> Option<usize> {
+        unsent(&self.socket)
+    }
+
+    fn broken(&self) -> bool {
+        self.runtime_socket().ready_state() == worker::web_sys::WebSocket::CLOSED
+    }
+
+    fn released(&self) -> bool {
+        self.runtime.has_released(self.runtime_socket().as_ref())
     }
 
     fn close(&self, code: u16, reason: &str) -> std::result::Result<(), CoreError> {
@@ -265,6 +320,7 @@ impl SocketIds {
 #[durable_object(websocket)]
 pub struct RelayHubDurableObject {
     state: State,
+    runtime: RuntimeState,
     env: Env,
     ids: SocketIds,
     hub: HibernatingHub<ServerSocket>,
@@ -276,6 +332,7 @@ pub struct RelayHubDurableObject {
 impl DurableObject for RelayHubDurableObject {
     fn new(state: State, env: Env) -> Self {
         let ids = SocketIds::new();
+        let (runtime, state) = RuntimeState::of(state);
         let survivors = state
             .get_websockets()
             .into_iter()
@@ -285,7 +342,16 @@ impl DurableObject for RelayHubDurableObject {
                     .get_tags(&socket)
                     .iter()
                     .find_map(|tag| tag.parse().ok());
-                (ids.assign(&socket), ServerSocket { socket, source })
+                let id = ids.assign(&socket);
+                let runtime = runtime.clone();
+                (
+                    id,
+                    ServerSocket {
+                        socket,
+                        runtime,
+                        source,
+                    },
+                )
             })
             .collect();
         let storage: Arc<dyn KeyValueStorage> = Arc::new(DurableStorage::new(state.storage()));
@@ -310,6 +376,7 @@ impl DurableObject for RelayHubDurableObject {
         );
         Self {
             state,
+            runtime,
             env,
             ids,
             hub,
@@ -322,6 +389,8 @@ impl DurableObject for RelayHubDurableObject {
         if !is_upgrade(&request)? {
             let object = ObjectHealth {
                 sees_source: self.source_of(&request)?.is_some(),
+                sees_unsent: unsent(&WebSocketPair::new()?.server).is_some(),
+                unsent_bytes: self.hub.unsent(),
                 unreadable_bans: self.unreadable_bans,
             };
             return health(&self.env, Some(object));
@@ -339,6 +408,7 @@ impl DurableObject for RelayHubDurableObject {
                 self.ids.assign(&server),
                 ServerSocket {
                     socket: server,
+                    runtime: self.runtime.clone(),
                     source,
                 },
             )

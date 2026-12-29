@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use futures_core::Stream;
@@ -24,16 +25,20 @@ use wire_mesh_kernel::wire::{
 
 use crate::advert_policy::public_hub_advert_policy;
 use crate::attachment::{
-    state_from_value, state_to_value, stored_from_value, stored_to_value, unsaved_to_value,
+    closed_to_value, state_from_value, state_to_value, stored_from_value, stored_to_value,
+    unsaved_to_value,
 };
 use crate::row_budget::{even_after, even_after_rows, may_refresh, may_save, may_store};
 use crate::state_store::{rows_of, StateId, StateStore, StoredState};
+use crate::unsent::{Need, Unsent, MAX_MESSAGE_BYTES};
 use crate::verifier::Verifier;
 
 /// RFC 6455 close codes.
 const CLOSE_NORMAL: u16 = 1000;
 const CLOSE_PROTOCOL_ERROR: u16 = 1002;
+const CLOSE_TOO_BIG: u16 = 1009;
 const CLOSE_SERVICE_RESTART: u16 = 1012;
+const CLOSE_TRY_AGAIN_LATER: u16 = 1013;
 
 /// How long a state in storage may lack what its connection has announced since, in milliseconds. Devices announce themselves again and again, and each save is charged to the account. A hub built from storage gives out adverts at most this much older than the last it had, as long as the source has not used up its [`row_budget`](crate::row_budget). A new pairing is saved at once, and so is a change of which devices they are, within that budget.
 const REFRESH_SAVE_INTERVAL_MS: u64 = 60_000;
@@ -49,6 +54,15 @@ pub trait HubSocket: Send + Sync + 'static {
     ///
     /// When the socket is no longer open.
     fn send(&self, message: &[u8]) -> Result<(), CoreError>;
+
+    /// How many bytes it was given to send that its client has not taken yet, or `None` when the runtime does not say. A message counts whole until the client has taken all of it, and what waited when the connection broke counts for ever: see [`HubSocket::broken`] and [`HubSocket::released`].
+    fn unsent(&self) -> Option<usize>;
+
+    /// Whether sending has failed, after which nothing waits any more. It also says so once both the hub and the client have closed the socket, while messages may still wait.
+    fn broken(&self) -> bool;
+
+    /// Whether the runtime has let go of the socket, and so of what waited. It does so only after it has told of the end of the connection, once the last message has been sent or has failed.
+    fn released(&self) -> bool;
 
     /// Closes the socket.
     ///
@@ -74,7 +88,7 @@ pub trait HubSocket: Send + Sync + 'static {
 /// What a socket was found to keep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kept {
-    /// Nothing: it was accepted by a version that kept nothing until its client said which device it is, or the hub closed it for a protocol error.
+    /// Nothing: it was accepted by a version that kept nothing until its client said which device it is.
     Nothing,
     Value(CborValue),
     /// Something no hub this one knows of kept.
@@ -93,12 +107,38 @@ pub enum Message<'a> {
 pub type Report = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// The sending half of a connection. The receiving half is [`HibernatingHub::message`], which the runtime drives.
-struct SocketConnection<S>(Arc<S>);
+struct SocketConnection<S> {
+    id: SocketId,
+    socket: Arc<S>,
+    unsent: Arc<Mutex<Unsent<S>>>,
+    /// Set once its client could not be sent something it cannot do without. Nothing more is sent then, and the hub drops it after the frame it is handling.
+    stalled: Arc<AtomicBool>,
+}
 
 #[async_trait::async_trait]
 impl<S: HubSocket> Connection for SocketConnection<S> {
     async fn send(&self, frame: Frame) -> Result<(), CoreError> {
-        self.0.send(&encode_frame(&frame))
+        let refused = || CoreError::Transport("too much waits to be sent".to_owned());
+        if self.stalled.load(Ordering::Relaxed) {
+            return Err(refused());
+        }
+        let message = encode_frame(&frame);
+        let mut unsent = lock(&self.unsent);
+        // Devices announce themselves again and again, so a client can miss an advert. A directory longer than the limit would otherwise close everyone who asks for it.
+        let need = if matches!(frame, Frame::Gossip(_)) {
+            Need::Spare
+        } else {
+            Need::Wanted
+        };
+        if !unsent.may_send(self.id, message.len(), need) {
+            if need == Need::Wanted {
+                self.stalled.store(true, Ordering::Relaxed);
+            }
+            return Err(refused());
+        }
+        self.socket.send(&message)?;
+        unsent.sent(self.id, message.len());
+        Ok(())
     }
 
     fn receive(&mut self) -> Result<Pin<Box<dyn Stream<Item = Frame> + Send>>, CoreError> {
@@ -108,11 +148,11 @@ impl<S: HubSocket> Connection for SocketConnection<S> {
     }
 
     async fn close(&mut self) -> Result<(), CoreError> {
-        self.0.close(CLOSE_NORMAL, "hub closing connection")
+        self.socket.close(CLOSE_NORMAL, "hub closing connection")
     }
 
     fn source(&self) -> Option<SourceTag> {
-        self.0.source()
+        self.socket.source()
     }
 }
 
@@ -121,6 +161,8 @@ struct Held<S> {
     connection: HubConnection,
     /// Held while a frame of this socket is handled. Waiters are served in the order they came, so frames are handled in the order they arrived even when one of them waits on storage.
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// As in [`SocketConnection`].
+    stalled: Arc<AtomicBool>,
 }
 
 impl<S> Clone for Held<S> {
@@ -129,6 +171,7 @@ impl<S> Clone for Held<S> {
             socket: Arc::clone(&self.socket),
             connection: self.connection.clone(),
             turn: Arc::clone(&self.turn),
+            stalled: Arc::clone(&self.stalled),
         }
     }
 }
@@ -238,14 +281,15 @@ pub struct Surroundings {
 
 type Shared<S> = Arc<Mutex<Sockets<S>>>;
 
-fn lock<S>(sockets: &Mutex<Sockets<S>>) -> MutexGuard<'_, Sockets<S>> {
-    sockets.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The relay hub as a Durable Object's socket events drive it.
 pub struct HibernatingHub<S> {
     hub: Arc<RelayHub>,
     sockets: Shared<S>,
+    unsent: Arc<Mutex<Unsent<S>>>,
     states: Arc<dyn StateStore>,
     clock: Arc<dyn Clock>,
     report: Report,
@@ -314,7 +358,7 @@ impl<S: HubSocket> HibernatingHub<S> {
                     }
                     AdvertRefusalReason::TooLong => "refused an advert for its length".to_owned(),
                     AdvertRefusalReason::OverLimit { adverts } => {
-                        format!("ignored {adverts} adverts beyond what a connection may send")
+                        format!("ignored {adverts} adverts beyond what may be sent or announced")
                     }
                     AdvertRefusalReason::Banned => {
                         "refused an advert of a banned device".to_owned()
@@ -378,15 +422,21 @@ impl<S: HubSocket> HibernatingHub<S> {
         let this = Self {
             hub,
             sockets,
+            unsent: Arc::new(Mutex::new(Unsent::new(Arc::clone(&clock)))),
             states,
             clock,
             report,
         };
         let mut restored = Vec::new();
         let mut referred = HashSet::new();
-        for (id, socket) in survivors {
+        // The runtime still hands over a socket the hub has closed until its client has answered, and it is no client by then.
+        let clients = survivors
+            .into_iter()
+            .map(|(id, socket)| (id, socket.kept(), socket))
+            .filter(|(_, kept, _)| *kept != Kept::Value(closed_to_value()));
+        for (id, kept, socket) in clients {
             let (mut row, mut stored_at_ms) = (None, 0);
-            let state = match socket.kept() {
+            let state = match kept {
                 Kept::Nothing => None,
                 Kept::Value(value) => match stored_from_value(&value) {
                     Some(id) => {
@@ -471,14 +521,20 @@ impl<S: HubSocket> HibernatingHub<S> {
     /// A failure of the storage of proven devices.
     pub async fn open(&self, id: SocketId, socket: S) -> Result<(), CoreError> {
         let connection = self.accept(id, socket);
-        self.hub.challenge(&connection).await
+        let challenged = self.hub.challenge(&connection).await;
+        self.drop_stalled();
+        challenged
     }
 
     fn accept(&self, id: SocketId, socket: S) -> HubConnection {
-        let socket = Arc::new(socket);
-        let connection = self
-            .hub
-            .register_connection(Arc::new(SocketConnection(Arc::clone(&socket))));
+        let (socket, stalled) = (Arc::new(socket), Arc::<AtomicBool>::default());
+        lock(&self.unsent).add(id, Arc::clone(&socket));
+        let connection = self.hub.register_connection(Arc::new(SocketConnection {
+            id,
+            socket: Arc::clone(&socket),
+            unsent: Arc::clone(&self.unsent),
+            stalled: Arc::clone(&stalled),
+        }));
         let mut sockets = lock(&self.sockets);
         sockets
             .by_connection
@@ -489,6 +545,7 @@ impl<S: HubSocket> HibernatingHub<S> {
                 socket,
                 connection: connection.clone(),
                 turn: Arc::default(),
+                stalled,
             },
         );
         connection
@@ -496,7 +553,7 @@ impl<S: HubSocket> HibernatingHub<S> {
 
     /// Handles one message from a socket, after every earlier one from it.
     ///
-    /// A relay-connect of a source that has had more saved than its [`row_budget`](crate::row_budget) is ignored: to its client it is one that got no answer. Bytes that are not canonical CBOR, or a text message, close the socket. A frame outside the schema is dropped, since a newer peer may send one. A message for a socket this hub has forgotten is ignored, as is one still waiting its turn when the socket is forgotten.
+    /// A relay-connect of a source that has had more saved than its [`row_budget`](crate::row_budget) is ignored: to its client it is one that got no answer. Bytes that are not canonical CBOR, a text message or one longer than any client sends close the socket. A frame outside the schema is dropped, since a newer peer may send one. A message for a socket this hub has forgotten is ignored, as is one still waiting its turn when the socket is forgotten.
     ///
     /// # Errors
     ///
@@ -507,6 +564,10 @@ impl<S: HubSocket> HibernatingHub<S> {
         };
         let decoded = match message {
             Message::Text => None,
+            Message::Binary(bytes) if bytes.len() > MAX_MESSAGE_BYTES => {
+                self.close(id, &held.socket, CLOSE_TOO_BIG, "message too long");
+                return Ok(());
+            }
             Message::Binary(bytes) => match decode_message(bytes) {
                 Ok(frame) => Some(frame),
                 Err(MessageFault::NotInSchema(_)) => return Ok(()),
@@ -514,37 +575,76 @@ impl<S: HubSocket> HibernatingHub<S> {
             },
         };
         let Some(frame) = decoded else {
-            // The runtime may still hand the socket to the next hub until the client has answered, and it is no client by then.
-            let kept = held.socket.keep(None);
-            let closed = held.socket.close(CLOSE_PROTOCOL_ERROR, "protocol error");
-            for error in [kept, closed].into_iter().filter_map(Result::err) {
-                (self.report)(&error.to_string());
-            }
-            self.forget(id);
+            self.close(id, &held.socket, CLOSE_PROTOCOL_ERROR, "protocol error");
             return Ok(());
         };
         let _turn = held.turn.lock().await;
         if !lock(&self.sockets).held.contains_key(&id) {
             return Ok(());
         }
-        self.hub.on_frame(&held.connection, &frame).await
+        let handled = self.hub.on_frame(&held.connection, &frame).await;
+        self.drop_stalled();
+        handled
+    }
+
+    /// Closes a socket and drops everything about its client but how much still waits for it.
+    fn close(&self, id: SocketId, socket: &S, code: u16, reason: &str) {
+        let kept = socket.keep(Some(&closed_to_value()));
+        let closed = socket.close(code, reason);
+        for error in [kept, closed].into_iter().filter_map(Result::err) {
+            (self.report)(&error.to_string());
+        }
+        lock(&self.unsent).leave(id);
+        self.drop_client(id);
+    }
+
+    /// How many bytes wait to be sent, to all clients together.
+    pub fn unsent(&self) -> usize {
+        lock(&self.unsent).total()
+    }
+
+    /// Closes the connection of every client that could not be sent something for what waits already. It can connect again.
+    fn drop_stalled(&self) {
+        let stalled: Vec<(SocketId, Arc<S>)> = lock(&self.sockets)
+            .held
+            .iter()
+            .filter(|(_, held)| held.stalled.load(Ordering::Relaxed))
+            .map(|(id, held)| (*id, Arc::clone(&held.socket)))
+            .collect();
+        for (id, socket) in stalled {
+            (self.report)(&format!(
+                "closed a connection that could be sent no more: {} bytes wait for all clients",
+                self.unsent()
+            ));
+            self.close(
+                id,
+                &socket,
+                CLOSE_TRY_AGAIN_LATER,
+                "too much waits to be sent",
+            );
+        }
     }
 
     /// Drops everything about a socket whose client is gone, and answers the client if it left by a close frame, as `was_clean` says.
     ///
     /// The runtime does not answer for a hibernating socket (<https://developers.cloudflare.com/durable-objects/best-practices/websockets/>). Without an answer the connection stays open as long as the object is in memory.
     pub fn closed(&self, id: SocketId, was_clean: bool) {
+        lock(&self.unsent).ended(id);
         let held = lock(&self.sockets).held.get(&id).cloned();
         if let Some(held) = held.filter(|_| was_clean) {
             if let Err(error) = held.socket.close(CLOSE_NORMAL, "") {
                 (self.report)(&error.to_string());
             }
         }
-        self.forget(id);
+        self.drop_client(id);
     }
 
-    /// Drops everything about a socket that has closed or failed.
+    /// Drops everything about a socket whose connection has failed.
     pub fn forget(&self, id: SocketId) {
+        self.closed(id, false);
+    }
+
+    fn drop_client(&self, id: SocketId) {
         let (forgotten, stored) = {
             let mut sockets = lock(&self.sockets);
             let forgotten = sockets.held.remove(&id);
