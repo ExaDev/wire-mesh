@@ -106,7 +106,7 @@ pub(crate) struct By<'a> {
     pub(crate) terms: &'a Terms,
     pub(crate) timing: &'a Timing,
     /// Whether this steward would have an entry come next.
-    pub(crate) allows: &'a dyn Fn(&Entry) -> bool,
+    pub(crate) allows: &'a (dyn Fn(&Entry) -> bool + Sync),
     /// What it would propose, the first that is allowed.
     pub(crate) wanted: &'a [Entry],
 }
