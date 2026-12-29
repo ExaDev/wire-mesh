@@ -27,7 +27,7 @@ pub fn may_refresh(even_at_ms: u64, now_ms: u64) -> bool {
 }
 
 /// The most rows that one write to a log may cost: enough for as many entries as clients send at once, several times over, and for emptying a log that holds as many as it may. Together with where [`may_store`] stops, it leaves a quarter of the burst for pairings.
-const ROWS_PER_WRITE: u64 = BURST_ROWS / 4;
+pub const ROWS_PER_WRITE: u64 = BURST_ROWS / 4;
 
 /// Whether it may have `rows` more written for the logs of its devices. That stops where what is announced does, however many rows they are, so that many small writes keep no larger one from its turn.
 #[must_use]

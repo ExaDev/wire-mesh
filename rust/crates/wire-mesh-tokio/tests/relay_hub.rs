@@ -191,7 +191,7 @@ async fn a_sender_keeps_its_connection_when_the_device_it_reaches_has_gone() {
             peers: vec![advert],
         })
     };
-    hub.on_frame(&leaving, &gossip(make_advert(&leaving_id, 10, None).await))
+    hub.on_frame(&leaving, gossip(make_advert(&leaving_id, 10, None).await))
         .await
         .expect("register");
 
@@ -565,15 +565,15 @@ async fn export_and_restore_connections_and_fronting_uplink() {
     let h2 = hub1.register_connection(Arc::clone(&dummy2));
     let adv1 = make_advert(&local_id, 5, None).await;
     let adv2 = make_advert(&remote_id, 5, None).await;
-    hub1.on_frame(&h1, &Frame::Gossip(GossipFrame { peers: vec![adv1] }))
+    hub1.on_frame(&h1, Frame::Gossip(GossipFrame { peers: vec![adv1] }))
         .await
         .expect("g1");
-    hub1.on_frame(&h2, &Frame::Gossip(GossipFrame { peers: vec![adv2] }))
+    hub1.on_frame(&h2, Frame::Gossip(GossipFrame { peers: vec![adv2] }))
         .await
         .expect("g2");
     hub1.on_frame(
         &h1,
-        &Frame::RelayConnect(RelayConnectFrame {
+        Frame::RelayConnect(RelayConnectFrame {
             target_device: *remote_id.device_id(),
             source_device: None,
         }),
@@ -584,7 +584,7 @@ async fn export_and_restore_connections_and_fronting_uplink() {
     let s1 = hub1.export_connection(&h1).expect("s1");
     let s2 = hub1.export_connection(&h2).expect("s2");
     let hub2 = plain_hub();
-    hub2.restore_connections(&[
+    hub2.restore_connections([
         RelayConnectionRestore {
             connection: h1.clone(),
             state: s1,

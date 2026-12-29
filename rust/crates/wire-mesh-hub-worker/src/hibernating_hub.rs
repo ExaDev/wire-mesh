@@ -16,11 +16,13 @@ use wire_mesh_kernel::domain::{
     RelayHubOptions, Unrecorded, WriteBudget,
 };
 use wire_mesh_kernel::ports::{Clock, Connection, CoreError, SourceTag};
+use wire_mesh_kernel::wire::data::DataEntriesFrame;
 use wire_mesh_kernel::wire::identity::DeviceId;
-use wire_mesh_kernel::wire::transport::DEVICE_CHALLENGE_BYTES;
+use wire_mesh_kernel::wire::transport::{RelayDataFrame, DEVICE_CHALLENGE_BYTES};
 use wire_mesh_kernel::wire::value::CborValue;
 use wire_mesh_kernel::wire::{
-    decode_exact, decode_message, encode_frame, to_vec, Frame, MessageFault,
+    decode_exact, decode_message, encode_frame, frame_kind, has_more_items_than, to_vec, Frame,
+    MessageFault,
 };
 
 use crate::advert_policy::public_hub_advert_policy;
@@ -28,6 +30,7 @@ use crate::attachment::{
     closed_to_value, state_from_value, state_to_value, stored_from_value, stored_to_value,
     unsaved_to_value,
 };
+use crate::mailbox_limits::MAILBOX_LIMITS;
 use crate::row_budget::{even_after, even_after_rows, may_refresh, may_save, may_store};
 use crate::state_store::{rows_of, Restarts, StateId, StateStore, StoredState};
 use crate::unsent::{Need, Unsent, MAX_MESSAGE_BYTES};
@@ -64,7 +67,7 @@ pub trait HubSocket: Send + Sync + 'static {
     /// Whether sending has failed, after which nothing waits any more. It also says so once both the hub and the client have closed the socket, while messages may still wait.
     fn broken(&self) -> bool;
 
-    /// Whether the runtime has let go of the socket, and so of what waited. It does so only after it has told of the end of the connection, once the last message has been sent or has failed.
+    /// Whether the runtime has let go of what waited: sending has failed, or it has let go of the socket. That it does only after it has told of the end of the connection, once the last message has been sent or has failed.
     fn released(&self) -> bool;
 
     /// Closes the socket.
@@ -99,9 +102,9 @@ pub enum Kept {
 }
 
 /// One message as the runtime delivers it.
-#[derive(Debug, Clone, Copy)]
-pub enum Message<'a> {
-    Binary(&'a [u8]),
+#[derive(Debug, Clone)]
+pub enum Message {
+    Binary(Vec<u8>),
     /// A text message, whose content is never read: frames are binary.
     Text,
 }
@@ -126,13 +129,15 @@ impl<S: HubSocket> Connection for SocketConnection<S> {
             return Err(refused());
         }
         let message = encode_frame(&frame);
-        let mut unsent = lock(&self.unsent);
         // Devices announce themselves again and again, so a client can miss an advert. A directory longer than the limit would otherwise close everyone who asks for it.
         let need = if matches!(frame, Frame::Gossip(_)) {
             Need::Spare
         } else {
             Need::Wanted
         };
+        // The runtime copies the message, so a long one would be here three times.
+        drop(frame);
+        let mut unsent = lock(&self.unsent);
         if !unsent.may_send(self.id, message.len(), need) {
             if need == Need::Wanted {
                 self.stalled.store(true, Ordering::Relaxed);
@@ -427,21 +432,21 @@ impl<S: HubSocket> HibernatingHub<S> {
         let this = Self {
             hub,
             sockets,
-            unsent: Arc::new(Mutex::new(Unsent::new(Arc::clone(&clock)))),
+            unsent: Arc::new(Mutex::new(Unsent::new())),
             states,
             restarts: Mutex::default(),
             clock,
             report,
         };
         this.notice_restart(survivors.is_empty());
-        let mut restored = Vec::new();
         let mut referred = HashSet::new();
         // The runtime still hands over a socket the hub has closed until its client has answered, and it is no client by then.
         let clients = survivors
             .into_iter()
             .map(|(id, socket)| (id, socket.kept(), socket))
             .filter(|(_, kept, _)| *kept != Kept::Value(closed_to_value()));
-        for (id, kept, socket) in clients {
+        // Read one at a time: together the states can take more memory than the hub may have.
+        let restored = clients.filter_map(|(id, kept, socket)| {
             let (mut row, mut stored_at_ms) = (None, 0);
             let state = match kept {
                 Kept::Nothing => None,
@@ -460,6 +465,7 @@ impl<S: HubSocket> HibernatingHub<S> {
             match state {
                 None => {
                     this.accept(id, socket);
+                    None
                 }
                 Some(Some(state)) => {
                     let connection = this.accept(id, socket);
@@ -470,21 +476,22 @@ impl<S: HubSocket> HibernatingHub<S> {
                         essence: Some(Essence::of(&state)),
                     };
                     lock(&this.sockets).kept.insert(connection.id(), kept);
-                    restored.push(RelayConnectionRestore { connection, state });
+                    Some(RelayConnectionRestore { connection, state })
                 }
                 Some(None) => {
                     (this.report)("closed a connection whose state could not be read");
                     if let Err(error) = socket.close(CLOSE_SERVICE_RESTART, "hub restarted") {
                         (this.report)(&error.to_string());
                     }
+                    None
                 }
             }
-        }
+        });
+        this.hub.restore_connections(restored);
         this.sweep(&referred);
         if let Err(error) = this.states.forget_even(this.clock.now_unix_ms()) {
             (this.report)(&error.to_string());
         }
-        this.hub.restore_connections(&restored);
         this.note_clients();
         this
     }
@@ -616,12 +623,12 @@ impl<S: HubSocket> HibernatingHub<S> {
 
     /// Handles one message from a socket, after every earlier one from it.
     ///
-    /// A relay-connect of a source that has had more saved than its [`row_budget`](crate::row_budget) is ignored: to its client it is one that got no answer. Bytes that are not canonical CBOR, a text message or one longer than any client sends close the socket. A frame outside the schema is dropped, since a newer peer may send one. A message for a socket this hub has forgotten is ignored, as is one still waiting its turn when the socket is forgotten.
+    /// A relay-connect of a source that has had more saved than its [`row_budget`](crate::row_budget) is ignored: to its client it is one that got no answer. Bytes that are not canonical CBOR, a text message or one longer than any client sends close the socket. A long one of a kind or make no client sends is dropped before it is decoded. A frame outside the schema is dropped, since a newer peer may send one. A message for a socket this hub has forgotten is ignored, as is one still waiting its turn when the socket is forgotten.
     ///
     /// # Errors
     ///
     /// A storage failure of the mailbox.
-    pub async fn message(&self, id: SocketId, message: Message<'_>) -> Result<(), CoreError> {
+    pub async fn message(&self, id: SocketId, message: Message) -> Result<(), CoreError> {
         let Some(held) = lock(&self.sockets).held.get(&id).cloned() else {
             return Ok(());
         };
@@ -631,7 +638,11 @@ impl<S: HubSocket> HibernatingHub<S> {
                 self.close(id, &held.socket, CLOSE_TOO_BIG, "message too long");
                 return Ok(());
             }
-            Message::Binary(bytes) => match decode_message(bytes) {
+            Message::Binary(bytes) if !is_worth_decoding(&bytes) => {
+                (self.report)("ignored a long message of a kind no client sends that long");
+                return Ok(());
+            }
+            Message::Binary(bytes) => match decode_message(&bytes) {
                 Ok(frame) => Some(frame),
                 Err(MessageFault::NotInSchema(_)) => return Ok(()),
                 Err(MessageFault::Undecodable(_)) => None,
@@ -646,7 +657,7 @@ impl<S: HubSocket> HibernatingHub<S> {
             return Ok(());
         }
         self.note_clients();
-        let handled = self.hub.on_frame(&held.connection, &frame).await;
+        let handled = self.hub.on_frame(&held.connection, frame).await;
         self.drop_stalled();
         handled
     }
@@ -794,6 +805,32 @@ impl WriteBudget for LogBudget {
             });
         }
         may
+    }
+}
+
+/// How long a message may be, whatever it is: as long as the longest gossip of which the hub reads every advert, with room for the frame around them.
+const LONG_MESSAGE_BYTES: usize = 2 * 1024 * 1024 + 1024;
+
+/// How many items a longer message may hold: more than one for each entry that a write to a log may have.
+const MAX_LONG_MESSAGE_ITEMS: usize = 4 * 1024;
+
+/// How long a message of entries may be: as much as a log may hold, with room for the head of each entry and the frame around them.
+const MAX_ENTRIES_MESSAGE_BYTES: usize = MAILBOX_LIMITS.max_log_bytes + 16 * MAX_LONG_MESSAGE_ITEMS;
+
+/// Whether a message is short, or of the kinds that carry what applications send and of as few parts as they do. Those take about their own length once decoded, and any other can take several times that.
+fn is_worth_decoding(message: &[u8]) -> bool {
+    if message.len() <= LONG_MESSAGE_BYTES {
+        return true;
+    }
+    match frame_kind(message).as_deref() {
+        Ok(RelayDataFrame::TYPE) => true,
+        Ok(DataEntriesFrame::TYPE) => {
+            message.len() <= MAX_ENTRIES_MESSAGE_BYTES
+                && !has_more_items_than(message, MAX_LONG_MESSAGE_ITEMS)
+        }
+        Ok(_) => false,
+        // Decoding stops there too, and tells what is wrong with it.
+        Err(_) => true,
     }
 }
 

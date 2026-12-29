@@ -364,7 +364,7 @@ struct Member<'a> {
 }
 
 impl Member<'_> {
-    async fn pass(&self, frame: &Frame) {
+    async fn pass(&self, frame: Frame) {
         // The hub fails only on its mailbox's storage, and this one keeps no mailbox.
         let _ = self.shared.hub.on_frame(self.handle, frame).await;
     }
@@ -397,7 +397,7 @@ impl Member<'_> {
         match frame {
             Frame::Gossip(gossip) => {
                 if let Some(advert) = own_advert(gossip, self.device) {
-                    self.pass(&announcement(advert)).await;
+                    self.pass(announcement(advert)).await;
                 }
             }
             // A newer token takes the place of the one the member is served under, so a ticket can be renewed without leaving. One that is refused changes nothing.
@@ -420,7 +420,7 @@ impl Member<'_> {
             }
             // What a member answers a notice with.
             Frame::ManageResponse(_) => {}
-            other => self.pass(&other).await,
+            other => self.pass(other).await,
         }
     }
 }

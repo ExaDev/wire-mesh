@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -12,6 +13,7 @@ use wire_mesh_kernel::ports::{Clock, CoreError, KeyValueStorage, SourceTag};
 use wire_mesh_kernel::wire::value::CborValue;
 use worker::js_sys::{Function, Map, Reflect};
 use worker::send::SendWrapper;
+use worker::wasm_bindgen::closure::Closure;
 use worker::wasm_bindgen::{JsCast, JsValue};
 use worker::worker_sys::ext::WebSocketExt;
 use worker::worker_sys::DurableObjectState;
@@ -197,9 +199,56 @@ fn unsent(socket: &WebSocket) -> Option<usize> {
 }
 
 struct ServerSocket {
+    failure: Failure,
     socket: WebSocket,
     runtime: RuntimeState,
     source: Option<SourceTag>,
+}
+
+/// Hears of a socket that sending to has failed, which the runtime tells with an `error` event and, when the connection ends only after that, in no other way.
+struct Failure {
+    socket: SendWrapper<JsValue>,
+    listener: SendWrapper<Closure<dyn FnMut()>>,
+    heard: Arc<AtomicBool>,
+}
+
+impl Failure {
+    /// The type of the event, as the runtime names it.
+    const EVENT: &'static str = "error";
+
+    fn of(socket: &WebSocket) -> Self {
+        let heard = Arc::new(AtomicBool::new(false));
+        let hears = Arc::clone(&heard);
+        let failure = Self {
+            socket: SendWrapper::new(SocketIds::key(socket).clone()),
+            listener: SendWrapper::new(Closure::new(move || hears.store(true, Ordering::Relaxed))),
+            heard,
+        };
+        if let Err(error) = failure.call("addEventListener") {
+            console_error!("a socket takes no listener: {error:?}");
+        }
+        failure
+    }
+
+    fn call(&self, method: &str) -> std::result::Result<(), JsValue> {
+        Reflect::get(&self.socket, &JsValue::from(method))?
+            .dyn_into::<Function>()?
+            .call2(
+                &self.socket,
+                &JsValue::from(Self::EVENT),
+                (*self.listener).as_ref(),
+            )
+            .map(|_| ())
+    }
+}
+
+impl Drop for Failure {
+    /// The listener goes with this, and must not be called after.
+    fn drop(&mut self) {
+        if let Err(error) = self.call("removeEventListener") {
+            console_error!("a socket keeps its listener: {error:?}");
+        }
+    }
 }
 
 /// The object's state as the runtime gave it, for what the `worker` crate panics over.
@@ -253,7 +302,8 @@ impl HubSocket for ServerSocket {
     }
 
     fn released(&self) -> bool {
-        self.runtime.has_released(self.runtime_socket().as_ref())
+        self.failure.heard.load(Ordering::Relaxed)
+            || self.runtime.has_released(self.runtime_socket().as_ref())
     }
 
     fn close(&self, code: u16, reason: &str) -> std::result::Result<(), CoreError> {
@@ -283,6 +333,15 @@ impl HubSocket for ServerSocket {
 }
 
 impl ServerSocket {
+    fn new(socket: WebSocket, runtime: RuntimeState, source: Option<SourceTag>) -> Self {
+        Self {
+            failure: Failure::of(&socket),
+            socket,
+            runtime,
+            source,
+        }
+    }
+
     fn runtime_socket(&self) -> &worker::web_sys::WebSocket {
         self.socket.as_ref()
     }
@@ -354,14 +413,7 @@ impl DurableObject for RelayHubDurableObject {
                     .find_map(|tag| tag.parse().ok());
                 let id = ids.assign(&socket);
                 let runtime = runtime.clone();
-                (
-                    id,
-                    ServerSocket {
-                        socket,
-                        runtime,
-                        source,
-                    },
-                )
+                (id, ServerSocket::new(socket, runtime, source))
             })
             .collect();
         let storage: Arc<dyn KeyValueStorage> = Arc::new(DurableStorage::new(state.storage()));
@@ -417,11 +469,7 @@ impl DurableObject for RelayHubDurableObject {
         self.hub
             .open(
                 self.ids.assign(&server),
-                ServerSocket {
-                    socket: server,
-                    runtime: self.runtime.clone(),
-                    source,
-                },
+                ServerSocket::new(server, self.runtime.clone(), source),
             )
             .await
             .map_err(|error| Error::from(error.to_string()))?;
@@ -437,7 +485,7 @@ impl DurableObject for RelayHubDurableObject {
         let Some(id) = self.ids.get(&socket) else {
             return Ok(());
         };
-        let message = match &message {
+        let message = match message {
             WebSocketIncomingMessage::Binary(bytes) => Message::Binary(bytes),
             WebSocketIncomingMessage::String(_) => Message::Text,
         };

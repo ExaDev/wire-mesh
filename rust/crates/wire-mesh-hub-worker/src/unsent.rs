@@ -7,7 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use wire_mesh_kernel::ports::{Clock, SourceTag};
+use wire_mesh_kernel::ports::SourceTag;
 
 use crate::hibernating_hub::{HubSocket, SocketId};
 
@@ -64,9 +64,6 @@ const _: () = assert!(2 * MOST_OF_A_SOURCE <= MAX_TOTAL_BYTES + MAX_TOTAL_SPARED
 const _: () = assert!(MOST_OF_A_SOURCE + MAX_BEHIND_BYTES < MAX_TOTAL_BYTES);
 const _: () = assert!(MOST_OF_A_SOURCE + MAX_ADVERTS_BEHIND_BYTES < MAX_TOTAL_WITH_ADVERTS_BYTES);
 
-/// How long what waited when a connection ended counts at most, in milliseconds. The runtime does not tell of a socket that the hub had closed and whose sending failed before the connection ended, so without this it would count for ever, against every other client of its source.
-pub const ENDED_COUNTS_MS: u64 = 5 * 60 * 1_000;
-
 /// Whether a client can do without a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
@@ -83,21 +80,20 @@ struct Waiting<S> {
     bytes: usize,
     /// Whether the hub is done with the socket, which stays here only for what it holds.
     leaving: bool,
-    /// When its connection ended.
-    ended_at_ms: Option<u64>,
+    /// Whether its connection has ended.
+    ended: bool,
 }
 
 impl<S: HubSocket> Waiting<S> {
-    /// Leaves out what no longer waits at `now_ms`.
-    fn refresh(&mut self, now_ms: u64) {
+    /// Leaves out what no longer waits.
+    fn refresh(&mut self) {
         if self.messages.is_empty() {
             return;
         }
-        let let_go = match self.ended_at_ms {
-            None => self.socket.broken(),
-            Some(at_ms) => {
-                self.socket.released() || now_ms.saturating_sub(at_ms) >= ENDED_COUNTS_MS
-            }
+        let let_go = if self.ended {
+            self.socket.released()
+        } else {
+            self.socket.broken()
         };
         // Without a count from the runtime there is nothing to bound. The health answer says so.
         let unsent = match self.socket.unsent() {
@@ -128,15 +124,19 @@ impl<S: HubSocket> Waiting<S> {
 /// What waits for each socket of a hub.
 pub struct Unsent<S> {
     waiting: HashMap<SocketId, Waiting<S>>,
-    clock: Arc<dyn Clock>,
+}
+
+impl<S: HubSocket> Default for Unsent<S> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<S: HubSocket> Unsent<S> {
     #[must_use]
-    pub fn new(clock: Arc<dyn Clock>) -> Self {
+    pub fn new() -> Self {
         Self {
             waiting: HashMap::new(),
-            clock,
         }
     }
 
@@ -151,7 +151,7 @@ impl<S: HubSocket> Unsent<S> {
                 messages: VecDeque::new(),
                 bytes: 0,
                 leaving: false,
-                ended_at_ms: None,
+                ended: false,
             },
         );
     }
@@ -218,7 +218,6 @@ impl<S: HubSocket> Unsent<S> {
 
     /// Notes that the connection of the socket `id` ended, before the hub answers it. What it holds may still wait, as when the client has only ended its own side.
     pub fn ended(&mut self, id: SocketId) {
-        let now_ms = self.clock.now_unix_ms();
         let Some(own) = self.waiting.get_mut(&id) else {
             return;
         };
@@ -228,7 +227,7 @@ impl<S: HubSocket> Unsent<S> {
             return;
         }
         own.leaving = true;
-        own.ended_at_ms = Some(now_ms);
+        own.ended = true;
     }
 
     /// How much waits for all clients together, as the limits count it.
@@ -238,9 +237,8 @@ impl<S: HubSocket> Unsent<S> {
     }
 
     fn refresh(&mut self) {
-        let now_ms = self.clock.now_unix_ms();
         self.waiting.retain(|_, waiting| {
-            waiting.refresh(now_ms);
+            waiting.refresh();
             !waiting.leaving || !waiting.messages.is_empty()
         });
     }

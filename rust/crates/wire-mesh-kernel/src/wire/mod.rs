@@ -33,8 +33,8 @@ pub mod value;
 pub mod webrtc;
 
 pub use error::{DecodeError, EncodeError};
-pub use frame::{Frame, ValidationError};
-pub use items::{check_item_count, ANY_ITEMS_MESSAGE_BYTES};
+pub use frame::{frame_kind, Frame, ValidationError};
+pub use items::{check_item_count, has_more_items_than, ANY_ITEMS_MESSAGE_BYTES};
 pub use open_tail::Extra;
 
 use minicbor::Decoder;
