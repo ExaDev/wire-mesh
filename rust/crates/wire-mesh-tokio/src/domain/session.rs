@@ -22,7 +22,7 @@
 use core::future::poll_fn;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -107,6 +107,7 @@ struct PendingEntry {
 }
 
 type PendingMap = Arc<StdMutex<HashMap<u64, PendingEntry>>>;
+type CloseAfterResponseSet = Arc<StdMutex<HashSet<u64>>>;
 
 /// One manage-request this session received from its peer, handed to
 /// whichever [`ManageRequestHandler`] is registered for its command's
@@ -149,6 +150,7 @@ pub trait ManageRequestHandler: Send + Sync {
 pub struct HandlerRegistry {
     handlers: HashMap<String, Arc<dyn ManageRequestHandler>>,
     registered_only: bool,
+    fallback: Option<Arc<dyn ManageRequestHandler>>,
 }
 
 impl HandlerRegistry {
@@ -169,12 +171,19 @@ impl HandlerRegistry {
         self
     }
 
-    /// Answers only the registered verbs, and every other request with `unknown-verb`, `version.get`, `path.trace` and `topology.get` included.
+    /// Disables implicit built-in handlers, so requests for `version.get`, `path.trace` and `topology.get` use the registry like any other request.
     ///
     /// Without it a session answers those three to whoever asks, and `topology.get` names every device it is paired with through a relay. Anyone who can reach the relay can ask, so a node that tells strangers nothing sets this. The adverts of a session that gossips then name none of those devices either.
     #[must_use]
     pub fn registered_only(mut self) -> Self {
         self.registered_only = true;
+        self
+    }
+
+    /// Registers the handler used when neither a registered verb nor an enabled built-in handles a request.
+    #[must_use]
+    pub fn fallback(mut self, handler: Arc<dyn ManageRequestHandler>) -> Self {
+        self.fallback = Some(handler);
         self
     }
 
@@ -646,6 +655,19 @@ async fn answer(
                 .into_ok(),
             )
         }
+        None if let Some(handler) = &registry.fallback => {
+            handler
+                .handle(IncomingManageRequest {
+                    request_id,
+                    command,
+                    scope,
+                    token,
+                    from_device,
+                    to_device,
+                    streams,
+                })
+                .await
+        }
         None => ManageOutcome::Error(ManageError {
             code: "unknown-verb".to_owned(),
             message: Some(verb),
@@ -809,6 +831,7 @@ async fn run_dispatch_loop(
     direct_paths: Option<Arc<DirectPaths>>,
     mut direct_input: mpsc::Receiver<DirectInput>,
     prover: Option<Prover>,
+    close_after_response: CloseAfterResponseSet,
 ) {
     let direct: Arc<dyn StreamRoute> = Arc::new(ConnectionLink(Arc::clone(&connection)));
     let refusals = Arc::new(Semaphore::new(MAX_PENDING_REFUSALS));
@@ -893,6 +916,7 @@ async fn run_dispatch_loop(
                 let relay = relay.clone();
                 let gossip = gossip.clone();
                 let host = StreamHost::new(Arc::clone(&streams), None, Arc::clone(&direct));
+                let close_after_response = Arc::clone(&close_after_response);
                 tokio::spawn(async move {
                     let _permit = permit;
                     let outcome = answer(
@@ -916,6 +940,13 @@ async fn run_dispatch_loop(
                         outcome,
                     });
                     let _ = send_frame(&connection, response).await;
+                    let close = close_after_response
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&request_id);
+                    if close {
+                        let _ = connection.close().await;
+                    }
                 });
             }
             Frame::DataHave(f) => {
@@ -1081,6 +1112,7 @@ pub struct Session {
     connection: SharedConnection,
     next_request_id: AtomicU64,
     pending: PendingMap,
+    close_after_response: CloseAfterResponseSet,
     dispatch_abort: AbortHandle,
     events_tx: mpsc::UnboundedSender<SessionEvent>,
     closed: Arc<AtomicBool>,
@@ -1264,6 +1296,7 @@ impl Session {
             });
         }
 
+        let close_after_response = CloseAfterResponseSet::default();
         let task = tokio::spawn(run_dispatch_loop(
             inbound,
             Arc::clone(&shared),
@@ -1282,6 +1315,7 @@ impl Session {
             direct_paths.clone(),
             direct_input,
             prover,
+            Arc::clone(&close_after_response),
         ));
 
         Ok((
@@ -1289,6 +1323,7 @@ impl Session {
                 connection: shared,
                 next_request_id: AtomicU64::new(0),
                 pending,
+                close_after_response,
                 dispatch_abort: task.abort_handle(),
                 events_tx,
                 closed,
@@ -1709,6 +1744,14 @@ impl Session {
         send_frame(&self.connection, Frame::Coordinator(frame)).await
     }
 
+    /// Closes the direct connection after sending the response to an in-flight direct request.
+    pub fn close_after_response(&self, request_id: u64) {
+        self.close_after_response
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request_id);
+    }
+
     /// Closes the underlying connection, rejects every
     /// `send_manage_request` call still awaiting a response, and stops
     /// the dispatch loop. Idempotent: closing an already-closed session
@@ -1922,6 +1965,106 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn fallback_handler_receives_unregistered_verbs() {
+        let (a, b) = tcp_pair().await;
+        let registry = HandlerRegistry::new().fallback(Arc::new(EchoHandler));
+        let (session_a, _events_a) = Session::accept(a, [], HandlerRegistry::new())
+            .await
+            .expect("accept a");
+        let (session_b, _events_b) = Session::accept(b, [], registry).await.expect("accept b");
+
+        let outcome = session_a
+            .send_manage_request(
+                json_command("example.com/unregistered:fallback"),
+                scope(),
+                None,
+                None,
+            )
+            .await
+            .expect("send_manage_request");
+        match outcome {
+            ManageOutcome::Ok(ok) => {
+                assert!(ok.extra.get(&"echoed-request-id".to_owned()).is_some());
+            }
+            ManageOutcome::Error(error) => panic!("expected ok, got {error:?}"),
+        }
+
+        session_a.close().await.expect("close a");
+        session_b.close().await.expect("close b");
+    }
+
+    struct RefuseAndCloseHandler {
+        session: Arc<std::sync::OnceLock<Arc<Session>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ManageRequestHandler for RefuseAndCloseHandler {
+        async fn handle(&self, request: IncomingManageRequest) -> ManageOutcome {
+            if let Some(session) = self.session.get() {
+                session.close_after_response(request.request_id);
+            }
+            ManageOutcome::Error(ManageError {
+                code: "not_approved".to_owned(),
+                message: Some("closing now".to_owned()),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn close_after_response_flushes_reply_and_closes_connection() {
+        let (a, b) = tcp_pair().await;
+        let slot = Arc::new(std::sync::OnceLock::new());
+        let registry = HandlerRegistry::new().fallback(Arc::new(RefuseAndCloseHandler {
+            session: Arc::clone(&slot),
+        }));
+        let (session_a, mut events_a) = Session::accept(a, [], HandlerRegistry::new())
+            .await
+            .expect("accept a");
+        let (session_b, mut events_b) = Session::accept(b, [], registry).await.expect("accept b");
+        let _ = slot.set(Arc::new(session_b));
+
+        let outcome = session_a
+            .send_manage_request(
+                json_command("example.com/forbidden:op"),
+                scope(),
+                None,
+                None,
+            )
+            .await
+            .expect("send_manage_request must observe response before close");
+        match outcome {
+            ManageOutcome::Error(err) => {
+                assert_eq!(err.code, "not_approved");
+                assert_eq!(err.message.as_deref(), Some("closing now"));
+            }
+            ManageOutcome::Ok(ok) => panic!("expected not_approved error, got {ok:?}"),
+        }
+
+        let mut saw_disconnected_a = false;
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), events_a.recv()).await
+        {
+            if matches!(ev, SessionEvent::Disconnected { .. }) {
+                saw_disconnected_a = true;
+                break;
+            }
+        }
+        assert!(saw_disconnected_a, "peer must observe Disconnected");
+
+        let mut saw_disconnected_b = false;
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), events_b.recv()).await
+        {
+            if matches!(ev, SessionEvent::Disconnected { .. }) {
+                saw_disconnected_b = true;
+                break;
+            }
+        }
+        assert!(
+            saw_disconnected_b,
+            "server session must observe Disconnected"
+        );
     }
 
     struct EchoHandler;
