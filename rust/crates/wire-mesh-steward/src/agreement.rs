@@ -1,6 +1,6 @@
 //! How stewards agree on the entry at one place in the order: Tendermint, as algorithm 1 of <https://arxiv.org/abs/1807.04938> has it. The comments name its lines.
 //!
-//! It differs from the paper in two ways that leave its proof as it is. A vote holds the entry and not its hash, so nobody waits for a proposal to know what was voted for. And a steward that nobody gave anything to propose lets its turn pass, so that nothing is said while nothing is wanted.
+//! It differs from the paper in three ways that leave its proof as it is. A vote holds the entry and not its hash, so nobody waits for a proposal to know what was voted for. A steward that nobody gave anything to propose lets its turn pass, so that nothing is said while nothing is wanted. And a steward that would not have what is proposed waits as long as for a proposal before it votes for nothing, since it may only be later than others to see what the entry rests on.
 //!
 //! There is no clock, key or storage in here. [`Agreement::next`] says what to sign next, and what was signed comes back by [`Agreement::hear`] like the word of any other steward.
 
@@ -339,9 +339,14 @@ impl Agreement {
                     }
                 };
                 if known {
-                    let good = (by.allows)(entry) && self.may_prevote(entry, *valid_round);
-                    let entry = good.then(|| entry.clone());
-                    return Some(Some(self.vote(Phase::Prevote, entry)));
+                    if !self.may_prevote(entry, *valid_round) {
+                        return Some(Some(self.vote(Phase::Prevote, None)));
+                    }
+                    if (by.allows)(entry) {
+                        let entry = entry.clone();
+                        return Some(Some(self.vote(Phase::Prevote, Some(entry))));
+                    }
+                    // It is asked again until the wait below is over, as if the proposal were on its way. With no steward to spare, one vote for nothing costs all of them the round.
                 }
             }
             // Lines 20 and 57.

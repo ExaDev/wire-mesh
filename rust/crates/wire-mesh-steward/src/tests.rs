@@ -30,15 +30,16 @@ fn key(number: u8) -> Arc<NodeIdentity> {
     Arc::new(NodeIdentity::from_ed25519_secret(&[number; 32]).expect("key"))
 }
 
-/// Allows everything but what it was told to refuse.
+/// Allows everything but what it was told to refuse: the hosts in the first, and any checkpoint while the second is set.
 #[derive(Default)]
-struct Refusing(Mutex<BTreeSet<DeviceId>>);
+struct Refusing(Mutex<BTreeSet<DeviceId>>, Mutex<bool>);
 
 #[async_trait::async_trait]
 impl Judge for Refusing {
     async fn allows(&self, entry: &Entry) -> bool {
         match entry {
             Entry::Lease { holder, .. } => self.may_hold(holder).await,
+            Entry::Checkpoint { .. } => !*self.1.lock().expect("lock"),
             _ => true,
         }
     }
@@ -301,6 +302,33 @@ async fn with_one_steward_off_a_job_is_leased_and_leased_again_and_an_old_result
         table.pass(SOON).await;
         assert_eq!(table.all_agreed().await.len(), 4);
     }
+}
+
+/// With one of four off the other three have to vote for the same. One of them that sees a little later than the others that a checkpoint is stored does not cost them the round.
+#[tokio::test]
+async fn a_steward_that_sees_later_what_is_proposed_still_votes_for_it() {
+    let mut table = Table::new(4, 3).await;
+    table.lease(1, A).await;
+    let proposer = table.terms.proposer(1, 0);
+    let mut others = table.names();
+    others.retain(|name| *name != proposer);
+    let [off, late, other] = others[..] else {
+        panic!("there are four")
+    };
+    table.switch_off(off);
+    *table.seats[&late].judge.1.lock().expect("lock") = true;
+    let checkpoint = Entry::Checkpoint {
+        number: 1,
+        content: [1; 32],
+    };
+    table.want(&[proposer, other], &checkpoint).await;
+    table.pass(2 * TICK).await;
+    assert_eq!(table.all_agreed().await, [lease(1, A)]);
+    *table.seats[&late].judge.1.lock().expect("lock") = false;
+    table.want(&[late], &checkpoint).await;
+    // Less than one wait in all, so it is the first round's proposal.
+    table.pass(Timing::default().step - 3 * TICK).await;
+    assert_eq!(table.all_agreed().await, [lease(1, A), checkpoint]);
 }
 
 /// One of four is dishonest: it proposes one host to some and another to others, and votes for both in every round. Whatever the order, no two stewards take different hosts for one number, and no two hosts gather a grant for one.

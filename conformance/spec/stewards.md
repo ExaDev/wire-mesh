@@ -80,7 +80,7 @@ steward-ask = { type: "steward-ask", from: uint }
 
 A signature is by `key` over the UTF-8 bytes of `"wire-mesh job stewards"` followed by the payload, and its signer is the device whose id is the hash of `key` ([`identity.md`](identity.md)). A receiver MUST refuse a word that is longer than 65536 bytes or has an unknown field, and passes over one whose signature does not verify, whose terms are others or whose signer is no steward or was removed. Of two votes by one steward in one phase of one round, only the first that a receiver has counts.
 
-Two things differ from the paper, and neither touches what its proof of safety rests on. A vote holds the entry and not its hash, so a steward needs no proposal to know what was voted for. A steward that has nothing to propose lets its turn pass, so nothing is said while nothing is wanted.
+Three things differ from the paper, and none touches what its proof of safety rests on. A vote holds the entry and not its hash, so a steward needs no proposal to know what was voted for. A steward that has nothing to propose lets its turn pass, so nothing is said while nothing is wanted. A steward that would not have what is proposed SHOULD wait as long as it waits for a proposal before it votes for nothing, since it may only be later than others to see what the entry rests on; one that is locked on another entry need not.
 
 A steward MUST store what it signs, with the round, the step and the entry it is locked on, before the signature leaves its device. One that signs from a restored old copy of its store may vote against itself, and counts as dishonest.
 
