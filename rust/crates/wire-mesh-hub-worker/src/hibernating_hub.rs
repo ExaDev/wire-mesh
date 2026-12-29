@@ -29,7 +29,7 @@ use crate::attachment::{
     unsaved_to_value,
 };
 use crate::row_budget::{even_after, even_after_rows, may_refresh, may_save, may_store};
-use crate::state_store::{rows_of, StateId, StateStore, StoredState};
+use crate::state_store::{rows_of, Restarts, StateId, StateStore, StoredState};
 use crate::unsent::{Need, Unsent, MAX_MESSAGE_BYTES};
 use crate::verifier::Verifier;
 
@@ -42,6 +42,9 @@ const CLOSE_TRY_AGAIN_LATER: u16 = 1013;
 
 /// How long a state in storage may lack what its connection has announced since, in milliseconds. Devices announce themselves again and again, and each save is charged to the account. A hub built from storage gives out adverts at most this much older than the last it had, as long as the source has not used up its [`row_budget`](crate::row_budget). A new pairing is saved at once, and so is a change of which devices they are, within that budget.
 const REFRESH_SAVE_INTERVAL_MS: u64 = 60_000;
+
+/// How often the hub notes that it has clients, in milliseconds, which bounds what coming and going writes.
+const CLIENTS_NOTE_INTERVAL_MS: u64 = 60_000;
 
 /// The number the host knows a socket by, unique for the life of one hub.
 pub type SocketId = u32;
@@ -291,6 +294,8 @@ pub struct HibernatingHub<S> {
     sockets: Shared<S>,
     unsent: Arc<Mutex<Unsent<S>>>,
     states: Arc<dyn StateStore>,
+    /// As stored, but for what storing has failed for, or `None` when it could not be read. Nothing is written then, since it would erase the count.
+    restarts: Mutex<Option<Restarts>>,
     clock: Arc<dyn Clock>,
     report: Report,
 }
@@ -424,9 +429,11 @@ impl<S: HubSocket> HibernatingHub<S> {
             sockets,
             unsent: Arc::new(Mutex::new(Unsent::new(Arc::clone(&clock)))),
             states,
+            restarts: Mutex::default(),
             clock,
             report,
         };
+        this.notice_restart(survivors.is_empty());
         let mut restored = Vec::new();
         let mut referred = HashSet::new();
         // The runtime still hands over a socket the hub has closed until its client has answered, and it is no client by then.
@@ -478,7 +485,62 @@ impl<S: HubSocket> HibernatingHub<S> {
             (this.report)(&error.to_string());
         }
         this.hub.restore_connections(&restored);
+        this.note_clients();
         this
+    }
+
+    /// Reads what the object before this one noted, and counts a restart if it had clients and `none_survive`.
+    fn notice_restart(&self, none_survive: bool) {
+        match self.states.restarts() {
+            Ok(stored) => {
+                let mut found = stored;
+                if stored.has_clients && none_survive {
+                    found.count = stored.count.saturating_add(1);
+                    found.noticed_at_ms = self.clock.now_unix_ms();
+                }
+                // Stored with the next change, which `note_clients` makes at once, since there are no clients now.
+                *lock(&self.restarts) = Some(found);
+            }
+            Err(error) => (self.report)(&error.to_string()),
+        }
+    }
+
+    /// Notes for the next object whether this one has clients, when that has changed.
+    ///
+    /// No source pays for this, and anyone can come and go as the only client. That there are clients is therefore noted at most once in [`CLIENTS_NOTE_INTERVAL_MS`], and otherwise at a later event, so a restart before then is not counted.
+    fn note_clients(&self) {
+        let Some(stored) = self.restarts() else {
+            return;
+        };
+        let has_clients = !lock(&self.sockets).held.is_empty();
+        let now_ms = self.clock.now_unix_ms();
+        let too_soon =
+            has_clients && now_ms.abs_diff(stored.changed_at_ms) < CLIENTS_NOTE_INTERVAL_MS;
+        if stored.has_clients != has_clients && !too_soon {
+            self.store_restarts(Restarts {
+                has_clients,
+                changed_at_ms: now_ms,
+                ..stored
+            });
+        }
+    }
+
+    /// Nothing the hub does for its clients rests on this, so a failure is only reported. That there are clients is then tried again after [`CLIENTS_NOTE_INTERVAL_MS`], and that there are none when the hub is next found without clients.
+    fn store_restarts(&self, restarts: Restarts) {
+        match self.states.set_restarts(restarts) {
+            Ok(()) => *lock(&self.restarts) = Some(restarts),
+            Err(error) => {
+                if let Some(kept) = lock(&self.restarts).as_mut() {
+                    kept.changed_at_ms = restarts.changed_at_ms;
+                }
+                (self.report)(&error.to_string());
+            }
+        }
+    }
+
+    /// How often an object found that all clients of the one before it were cut off, and when the last one did, or `None` when that could not be read.
+    pub fn restarts(&self) -> Option<Restarts> {
+        *lock(&self.restarts)
     }
 
     /// The state stored under `id` and when it was, or `None` when there is none that can be read.
@@ -521,6 +583,7 @@ impl<S: HubSocket> HibernatingHub<S> {
     /// A failure of the storage of proven devices.
     pub async fn open(&self, id: SocketId, socket: S) -> Result<(), CoreError> {
         let connection = self.accept(id, socket);
+        self.note_clients();
         let challenged = self.hub.challenge(&connection).await;
         self.drop_stalled();
         challenged
@@ -582,6 +645,7 @@ impl<S: HubSocket> HibernatingHub<S> {
         if !lock(&self.sockets).held.contains_key(&id) {
             return Ok(());
         }
+        self.note_clients();
         let handled = self.hub.on_frame(&held.connection, &frame).await;
         self.drop_stalled();
         handled
@@ -659,6 +723,7 @@ impl<S: HubSocket> HibernatingHub<S> {
         }
         if let Some(held) = forgotten {
             self.hub.on_disconnect(&held.connection);
+            self.note_clients();
         }
     }
 }

@@ -16,6 +16,19 @@ pub struct StoredState {
     pub state: Vec<u8>,
 }
 
+/// What the next object is told of the clients of this one, and what it found of earlier ones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Restarts {
+    /// Whether the hub has clients. An object that finds this set and no socket follows one whose clients were all cut off with it.
+    pub has_clients: bool,
+    /// When that last changed, in Unix milliseconds, or 0.
+    pub changed_at_ms: u64,
+    /// How many objects have found that.
+    pub count: u64,
+    /// When the last one did, in Unix milliseconds, or 0. An object is built for the first request after the cut, so the cut was no later.
+    pub noticed_at_ms: u64,
+}
+
 /// Storage for states, each written and read whole.
 pub trait StateStore: Send + Sync + 'static {
     /// Stores `state` under `id`, in place of what was there.
@@ -66,6 +79,20 @@ pub trait StateStore: Send + Sync + 'static {
     ///
     /// When the storage fails.
     fn forget_even(&self, now_ms: u64) -> Result<(), CoreError>;
+
+    /// What was last noted of restarts, or the default when nothing was.
+    ///
+    /// # Errors
+    ///
+    /// When the storage fails.
+    fn restarts(&self) -> Result<Restarts, CoreError>;
+
+    /// Notes `restarts` in place of what was noted.
+    ///
+    /// # Errors
+    ///
+    /// When the storage fails.
+    fn set_restarts(&self, restarts: Restarts) -> Result<(), CoreError>;
 }
 
 /// The most of a state put in one row, whose number [`rows_of`] gives, which SQLite in a Durable Object holds no more than 2 MB of (<https://developers.cloudflare.com/durable-objects/platform/limits/>).
@@ -89,6 +116,9 @@ const CREATE_KEY: &str =
 
 /// The table of what sources have spent. As above, it has no index apart from it.
 const CREATE_SPENT: &str = "CREATE TABLE IF NOT EXISTS rows_spent (source TEXT PRIMARY KEY, even_at INTEGER NOT NULL) WITHOUT ROWID";
+
+/// The table of the hub's [`Restarts`], which are its one row.
+const CREATE_RESTARTS: &str = "CREATE TABLE IF NOT EXISTS restarts (id INTEGER PRIMARY KEY, has_clients INTEGER NOT NULL, changed_at INTEGER NOT NULL, count INTEGER NOT NULL, noticed_at INTEGER NOT NULL)";
 
 /// Takes over what an earlier version stored in a table of its own, whose sockets still refer to it. It did not note when, so the first change to such a state is saved at once.
 const TAKE_OVER: [&str; 3] = [
@@ -114,6 +144,7 @@ impl SqlStateStore {
         self.run(CREATE, Vec::new())?;
         self.run(CREATE_SPENT, Vec::new())?;
         self.run(CREATE_KEY, Vec::new())?;
+        self.run(CREATE_RESTARTS, Vec::new())?;
         let earlier = self.run(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'connection_state'",
             Vec::new(),
@@ -263,6 +294,38 @@ impl StateStore for SqlStateStore {
         self.run(
             "DELETE FROM rows_spent WHERE even_at <= ?",
             vec![number(now_ms)?],
+        )
+        .map(|_| ())
+    }
+
+    fn restarts(&self) -> Result<Restarts, CoreError> {
+        let rows = self.run(
+            "SELECT has_clients, changed_at, count, noticed_at FROM restarts",
+            Vec::new(),
+        )?;
+        match rows.first().map(Vec::as_slice) {
+            None => Ok(Restarts::default()),
+            Some(
+                [SqlStorageValue::Integer(has_clients), SqlStorageValue::Integer(changed_at), SqlStorageValue::Integer(count), SqlStorageValue::Integer(noticed_at)],
+            ) => Ok(Restarts {
+                has_clients: *has_clients != 0,
+                changed_at_ms: u64::try_from(*changed_at).map_err(|_| unexpected())?,
+                count: u64::try_from(*count).map_err(|_| unexpected())?,
+                noticed_at_ms: u64::try_from(*noticed_at).map_err(|_| unexpected())?,
+            }),
+            Some(_) => Err(unexpected()),
+        }
+    }
+
+    fn set_restarts(&self, restarts: Restarts) -> Result<(), CoreError> {
+        self.run(
+            "INSERT INTO restarts (id, has_clients, changed_at, count, noticed_at) VALUES (0, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET has_clients = excluded.has_clients, changed_at = excluded.changed_at, count = excluded.count, noticed_at = excluded.noticed_at",
+            vec![
+                SqlStorageValue::Integer(restarts.has_clients.into()),
+                number(restarts.changed_at_ms)?,
+                number(restarts.count)?,
+                number(restarts.noticed_at_ms)?,
+            ],
         )
         .map(|_| ())
     }

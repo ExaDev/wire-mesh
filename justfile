@@ -83,6 +83,8 @@ hub-test:
     : > rust/target/hub-serve.log
     serve no
     curl -fsS http://localhost:8787/health/hub | grep '"ok":true' | grep '"seesSource":true' | grep '"seesUnsent":true'
+    restarts() { curl -fsS http://localhost:8787/health/hub | grep -o '"restarts":[0-9]*' | cut -d: -f2; }
+    before=$(restarts)
     curl -fsS http://localhost:8787/ | grep 'wire-mesh console'
     curl -fsS http://localhost:8787/manifest.webmanifest | grep 'wire-mesh console'
     curl -fsS http://localhost:8787/any/other/page | grep 'wire-mesh console'
@@ -109,13 +111,36 @@ hub-test:
         sleep 5
     done
     grep '"unsentBytes":0' <<< "$health"
-    kill -- "-$serving"
+    # The only client leaves while the object is evicted, which it is after ten quiet seconds. The hub counts no restart. It notes that it has a client at most once a minute.
+    sleep 65
+    node --input-type=module -e '
+        const socket = new WebSocket("ws://localhost:8787/");
+        await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
+        await new Promise((resolve) => setTimeout(resolve, 15000));
+        const closed = new Promise((resolve) => { socket.onclose = resolve; });
+        socket.close(1000);
+        const late = new Promise((resolve) => setTimeout(resolve, 5000, "late"));
+        if ((await Promise.race([closed, late])) === "late") throw new Error("the hub did not answer a close");
+        process.exit(0);
+    '
+    [ "$(restarts)" = "$before" ]
+    # It counts one when it ends under a client, with no time to say so.
+    sleep 65
+    exec 3< <(node --input-type=module -e '
+        const socket = new WebSocket("ws://localhost:8787/");
+        socket.onopen = () => console.log("open");
+        socket.onerror = socket.onclose = () => process.exit(0);
+    ')
+    read -r -t 30 opened <&3
+    [ "$opened" = open ]
+    kill -KILL -- "-$serving"
     wait "$serving" || true
     # Until the port is free the server that is going still answers.
     for _ in $(seq 60); do curl -s -o /dev/null http://localhost:8787/health || break; sleep 1; done
     # The count of what this address connects is kept with the hub's storage and starts again with each minute of the clock. Both parts of this test together are over the limit, so the second begins in a minute of its own.
     sleep $((60 - $(date +%s) % 60))
     serve yes
+    [ "$(restarts)" = "$((before + 1))" ]
     just hub-check ws://localhost:8787/ --store --proof-required --idle 0
     just hub-check-released ws://localhost:8787/ 0 refused
     # Last, since it uses up what this address may connect: the Worker refuses it in the end, and still answers for itself.
