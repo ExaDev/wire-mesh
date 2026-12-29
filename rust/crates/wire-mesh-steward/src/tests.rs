@@ -1,6 +1,7 @@
 //! Stewards of one job together, over a network that loses, repeats and reorders what they send, with a dishonest one among them.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -709,4 +710,51 @@ async fn a_word_is_read_as_it_was_written_and_a_changed_one_is_not_taken() {
         let words = steward.tick(table.now).await.expect("tick");
         assert!(words.is_empty(), "byte {at}");
     }
+}
+
+/// Takes only a future that a runtime with several threads can run.
+fn on_any_thread<F: Future + Send>(future: F) -> F {
+    future
+}
+
+#[tokio::test]
+async fn whatever_a_steward_does_can_go_on_on_another_thread() {
+    let table = Table::new(4, 0).await;
+    let now = table.now;
+    let seat = &table.seats[&table.names()[0]];
+    let storage: Arc<dyn KeyValueStorage> = Arc::new(MemoryStorage::default());
+    let steward = on_any_thread(Steward::open(
+        table.terms.clone(),
+        Timing::default(),
+        Arc::clone(&seat.key) as Arc<dyn Identity>,
+        Arc::clone(&storage),
+        Arc::clone(&seat.judge) as _,
+        now,
+        Duration::ZERO,
+    ));
+    let steward = steward.await.expect("open");
+    let lease = Entry::Lease {
+        number: 1,
+        holder: A,
+    };
+    let words = on_any_thread(steward.want(lease, now)).await.expect("want");
+    for word in words {
+        let heard = on_any_thread(steward.receive(word, now)).await;
+        heard.expect("receive");
+    }
+    on_any_thread(steward.tick(now)).await.expect("tick");
+    assert!(on_any_thread(steward.log()).await.is_empty());
+    assert_eq!(on_any_thread(steward.lease()).await, None);
+    assert_eq!(on_any_thread(steward.next_lease(now)).await, (1, true));
+    on_any_thread(steward.exclude(B)).await;
+    let ask = Ask {
+        number: 1,
+        holder: A,
+        question: [0; 32],
+        carries: None,
+    };
+    let refused = on_any_thread(steward.grant(ask, now)).await;
+    assert!(refused.is_err());
+    let forgotten = on_any_thread(forget(&*storage, &table.terms)).await;
+    forgotten.expect("forget");
 }
