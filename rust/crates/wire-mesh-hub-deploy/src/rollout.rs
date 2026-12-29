@@ -257,6 +257,9 @@ fn expect_version(
 struct HealthBody {
     ok: bool,
     version: String,
+    /// Whether the hub can bound what waits for its clients. The Worker does not say, nor does a version without that bound.
+    #[serde(rename = "seesUnsent")]
+    sees_unsent: Option<bool>,
 }
 
 /// The version a health answer names.
@@ -269,6 +272,9 @@ pub fn read_health(status: u16, body: &str) -> Result<String, String> {
         return Err(format!("HTTP {status}"));
     }
     match serde_json::from_str::<HealthBody>(body) {
+        Ok(health) if health.sees_unsent == Some(false) => {
+            Err("the hub cannot tell how much waits for a client".to_owned())
+        }
         Ok(health) if health.ok && !health.version.is_empty() => Ok(health.version),
         Ok(_) => Err("the answer is not ok, or names no version".to_owned()),
         Err(error) => Err(format!("the answer is not a health answer: {error}")),
@@ -571,6 +577,7 @@ mod tests {
             (200, r#"{"ok":true}"#),
             (200, r#"{"ok":true,"version":""}"#),
             (200, r#"{"ok":false,"version":"v1"}"#),
+            (200, r#"{"ok":true,"version":"v1","seesUnsent":false}"#),
             (503, r#"{"ok":true,"version":"v1"}"#),
             (200, "<html>"),
         ] {

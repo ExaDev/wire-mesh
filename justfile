@@ -82,7 +82,7 @@ hub-test:
     }
     : > rust/target/hub-serve.log
     serve no
-    curl -fsS http://localhost:8787/health/hub | grep '"ok":true' | grep '"seesSource":true'
+    curl -fsS http://localhost:8787/health/hub | grep '"ok":true' | grep '"seesSource":true' | grep '"seesUnsent":true'
     curl -fsS http://localhost:8787/ | grep 'wire-mesh console'
     curl -fsS http://localhost:8787/manifest.webmanifest | grep 'wire-mesh console'
     curl -fsS http://localhost:8787/any/other/page | grep 'wire-mesh console'
@@ -102,10 +102,19 @@ hub-test:
     released=$!
     just hub-check ws://localhost:8787/ --store
     wait "$released"
+    # The hub counts nothing any more for the clients that took nothing: neither the one that read at last nor the one that left.
+    for _ in $(seq 12); do
+        health=$(curl -fsS http://localhost:8787/health/hub)
+        [[ "$health" == *'"unsentBytes":0'* ]] && break
+        sleep 5
+    done
+    grep '"unsentBytes":0' <<< "$health"
     kill -- "-$serving"
     wait "$serving" || true
     # Until the port is free the server that is going still answers.
     for _ in $(seq 60); do curl -s -o /dev/null http://localhost:8787/health || break; sleep 1; done
+    # The count of what this address connects is kept with the hub's storage and starts again with each minute of the clock. Both parts of this test together are over the limit, so the second begins in a minute of its own.
+    sleep $((60 - $(date +%s) % 60))
     serve yes
     just hub-check ws://localhost:8787/ --store --proof-required --idle 0
     just hub-check-released ws://localhost:8787/ 0 refused
