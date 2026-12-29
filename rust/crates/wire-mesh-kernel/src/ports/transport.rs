@@ -32,7 +32,8 @@ pub trait Connection: Send + Sync {
     fn receive(&mut self) -> Result<Pin<Box<dyn Stream<Item = Frame> + Send>>, CoreError>;
 
     /// Close the connection. Subsequent sends fail; the receive stream
-    /// ends.
+    /// ends. It waits a bounded time for the frames already sent to leave, so
+    /// `Ok` does not say that they arrived.
     async fn close(&mut self) -> Result<(), CoreError>;
 
     /// Authenticated device-id of the remote peer when the transport adapter
