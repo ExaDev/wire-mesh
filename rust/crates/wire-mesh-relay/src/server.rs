@@ -326,7 +326,7 @@ impl Shared {
         };
         // Announced before it is answered or logged, so a member that is said to be on the relay can be reached there.
         if let Some(advert) = advert {
-            member.pass(&announcement(advert)).await;
+            member.pass(announcement(advert)).await;
         }
         (self.log)(RelayEvent::Admitted {
             device,
