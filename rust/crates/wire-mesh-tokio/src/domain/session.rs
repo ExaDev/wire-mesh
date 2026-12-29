@@ -655,23 +655,25 @@ async fn answer(
                 .into_ok(),
             )
         }
-        None if let Some(handler) = &registry.fallback => {
-            handler
-                .handle(IncomingManageRequest {
-                    request_id,
-                    command,
-                    scope,
-                    token,
-                    from_device,
-                    to_device,
-                    streams,
-                })
-                .await
-        }
-        None => ManageOutcome::Error(ManageError {
-            code: "unknown-verb".to_owned(),
-            message: Some(verb),
-        }),
+        None => match &registry.fallback {
+            Some(handler) => {
+                handler
+                    .handle(IncomingManageRequest {
+                        request_id,
+                        command,
+                        scope,
+                        token,
+                        from_device,
+                        to_device,
+                        streams,
+                    })
+                    .await
+            }
+            None => ManageOutcome::Error(ManageError {
+                code: "unknown-verb".to_owned(),
+                message: Some(verb),
+            }),
+        },
     }
 }
 
