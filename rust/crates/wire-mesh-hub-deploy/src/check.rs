@@ -394,6 +394,89 @@ async fn relay(
         .map(|_| ())
 }
 
+/// What is sent to a client that reads nothing: more than its own buffers and the hub together hold for it.
+const UNREAD_FRAMES: usize = 512;
+const UNREAD_FRAME_BYTES: usize = 256 * 1024;
+
+/// How long it may take to read what still comes before the hub's close.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What a client does in the end that took nothing of what it was sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtLast {
+    Reads,
+    Leaves,
+}
+
+/// How much the hub says waits for its clients.
+fn unsent_bytes(hub: &Hub) -> Result<u64, String> {
+    // The scheme of a WebSocket address differs from that of the page beside it in this alone.
+    let page = hub.url.replacen("ws", "http", 1);
+    let answer = crate::output_of(
+        std::process::Command::new("curl")
+            .args(["--fail", "--silent", "--show-error", "--max-time", "10"])
+            .arg(format!("{}/health/hub", page.trim_end_matches('/'))),
+    )?;
+    serde_json::from_str::<serde_json::Value>(&answer)
+        .map_err(|e| e.to_string())?
+        .get("unsentBytes")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| format!("the hub does not say how much waits: {answer}"))
+}
+
+/// Has a client take nothing of what another relays to it. If it reads at last, fails unless the hub counted what waited for it and has ended its connection rather than hold it all.
+async fn close_on_a_client_that_reads_nothing(
+    hub: &Hub,
+    now: i64,
+    at_last: AtLast,
+) -> Result<(), String> {
+    let mut sender = Client::connect("fast sender", NodeIdentity::generate_es256(), hub).await?;
+    let mut reader = Client::connect("slow reader", NodeIdentity::generate_es256(), hub).await?;
+    reader.gossip(CARRIED, now).await?;
+    reader.settle().await?;
+    sender.gossip(CARRIED, now).await?;
+    sender.expect_advert(reader.device()).await?;
+    sender
+        .send(Frame::RelayConnect(RelayConnectFrame {
+            target_device: reader.device(),
+            source_device: None,
+        }))
+        .await?;
+    reader
+        .expect("the pairing", |frame| {
+            matches!(frame, Frame::RelayInbound(_))
+        })
+        .await?;
+    for _ in 0..UNREAD_FRAMES {
+        sender
+            .send(Frame::RelayData(RelayDataFrame {
+                payload: vec![0; UNREAD_FRAME_BYTES],
+                to_device: Some(reader.device()),
+                from_device: None,
+            }))
+            .await?;
+    }
+    if at_last == AtLast::Leaves {
+        // Its close may fail like any other, since nobody reads what comes before the hub's.
+        let _ = reader.connection.close().await;
+        drop(reader);
+        sender.settle().await?;
+        return sender.connection.close().await.map_err(|e| e.to_string());
+    }
+    // The hub has handled every frame before this one, and what it gave the reader waits until that reads.
+    sender.settle().await?;
+    if unsent_bytes(hub)? == 0 {
+        return Err("the hub counted nothing for a client that read nothing".to_owned());
+    }
+    let inbound = &mut reader.inbound;
+    let ends = async { while poll_fn(|cx| inbound.as_mut().poll_next(cx)).await.is_some() {} };
+    tokio::time::timeout(DRAIN_TIMEOUT, ends)
+        .await
+        .map_err(|_| "the hub held everything for a client that read nothing".to_owned())?;
+    sender.settle().await?;
+    sender.connection.close().await.map_err(|e| e.to_string())
+}
+
 /// Runs the check against `hub`, leaving the pairing unused for `idle` before relaying over it again.
 ///
 /// # Errors
@@ -502,6 +585,12 @@ pub async fn run(hub: &Hub, idle: Duration, mailbox: Mailbox) -> Result<(), Stri
     if mailbox != Mailbox::ReadOnly {
         read_log(a.device(), &mut b).await?;
         println!("ok: the log is still served");
+    }
+    // Last, so that the hub has its quiet spell with the others that are checked beside this.
+    if let Mailbox::Store { .. } = mailbox {
+        close_on_a_client_that_reads_nothing(hub, now, AtLast::Leaves).await?;
+        close_on_a_client_that_reads_nothing(hub, now, AtLast::Reads).await?;
+        println!("ok: a client that read nothing was closed");
     }
     let gateway = gateway.as_mut().map(|gateway| &mut gateway.client);
     let other = proven.as_mut().map(|proven| &mut proven.other);
