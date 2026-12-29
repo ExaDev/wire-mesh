@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod advert_extension_policy;
+pub mod advert_memory;
 pub mod coordinator_election;
 pub mod cose;
 pub mod credential;
@@ -53,9 +54,9 @@ pub use peer_advert::{
 };
 pub use proven_devices::{ProvenBy, ProvenDevices, ProvenLimits, Unrecorded};
 pub use relay_hub::{
-    AdvertLimits, AdvertRefusal, AdvertRefusalReason, DeviceProofOptions, HubConnection,
-    MailboxRefusal, Pairing, ProofRefusalReason, RelayConnectionRestore, RelayConnectionState,
-    RelayHub, RelayHubOptions,
+    AdvertLimits, AdvertRefusal, AdvertRefusalReason, DeviceProofOptions, DirectoryLimits,
+    HubConnection, MailboxRefusal, Pairing, ProofRefusalReason, RelayConnectionRestore,
+    RelayConnectionState, RelayHub, RelayHubOptions,
 };
 pub use revocation::{
     RevocationCheck, RevocationError, RevocationStore, RevocationUnavailable, RevocationView,

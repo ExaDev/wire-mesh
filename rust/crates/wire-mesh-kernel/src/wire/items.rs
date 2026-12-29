@@ -83,15 +83,25 @@ pub fn check_item_count(bytes: &[u8]) -> Result<(), DecodeError> {
     let most = (ITEM_ALLOWANCE_BYTES
         .saturating_add(bytes.len().saturating_mul(ITEM_BYTES_PER_MESSAGE_BYTE)))
         / ITEM_BYTES;
+    if has_more_items_than(bytes, most) {
+        return Err(DecodeError::Constraint("too many items for its length"));
+    }
+    Ok(())
+}
+
+/// Whether `bytes` hold more than `most` items, counted up to the first head no decoder here accepts.
+#[must_use]
+pub fn has_more_items_than(bytes: &[u8], most: usize) -> bool {
+    // No item is shorter than a byte.
     if bytes.len() <= most {
-        return Ok(());
+        return false;
     }
     let mut at = 0;
     let mut items = 0;
     while let Some(head) = Head::read(bytes, at) {
         items += 1;
         if items > most {
-            return Err(DecodeError::Constraint("too many items for its length"));
+            return true;
         }
         at = match head.major {
             MAJOR_BYTES | MAJOR_TEXT => match head.content_end(bytes) {
@@ -101,7 +111,7 @@ pub fn check_item_count(bytes: &[u8]) -> Result<(), DecodeError> {
             _ => head.end,
         };
     }
-    Ok(())
+    false
 }
 
 /// Whether `bytes` are exactly one canonical CBOR item, which may be of a kind no wire type uses: a tag, a float, `undefined` or another simple value. Whether a float could have been written shorter is not examined.

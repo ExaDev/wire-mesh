@@ -406,6 +406,8 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 enum AtLast {
     Reads,
     Leaves,
+    /// Goes without saying that it does.
+    Vanishes,
 }
 
 /// How much the hub says waits for its clients.
@@ -456,9 +458,11 @@ async fn close_on_a_client_that_reads_nothing(
             }))
             .await?;
     }
-    if at_last == AtLast::Leaves {
-        // Its close may fail like any other, since nobody reads what comes before the hub's.
-        let _ = reader.connection.close().await;
+    if at_last != AtLast::Reads {
+        if at_last == AtLast::Leaves {
+            // Its close may fail like any other, since nobody reads what comes before the hub's.
+            let _ = reader.connection.close().await;
+        }
         drop(reader);
         sender.settle().await?;
         return sender.connection.close().await.map_err(|e| e.to_string());
@@ -589,6 +593,7 @@ pub async fn run(hub: &Hub, idle: Duration, mailbox: Mailbox) -> Result<(), Stri
     // Last, so that the hub has its quiet spell with the others that are checked beside this.
     if let Mailbox::Store { .. } = mailbox {
         close_on_a_client_that_reads_nothing(hub, now, AtLast::Leaves).await?;
+        close_on_a_client_that_reads_nothing(hub, now, AtLast::Vanishes).await?;
         close_on_a_client_that_reads_nothing(hub, now, AtLast::Reads).await?;
         println!("ok: a client that read nothing was closed");
     }

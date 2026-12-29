@@ -6,18 +6,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::Semaphore;
 use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity};
-use wire_mesh_kernel::domain::{prove_device, sign_peer_advert, ProvenDevices};
+use wire_mesh_kernel::domain::gossip_directory::MAX_ADVERT_BYTES;
+use wire_mesh_kernel::domain::{prove_device, sign_peer_advert, AdvertLimits, ProvenDevices};
 use wire_mesh_kernel::ports::{Identity, KeyValueStorage};
-use wire_mesh_kernel::wire::data::{DataEntriesFrame, DataHaveFrame, DataRequestFrame};
+use wire_mesh_kernel::wire::data::{DataHaveFrame, DataRequestFrame};
 use wire_mesh_kernel::wire::decode_frame;
 use wire_mesh_kernel::wire::identity::DeviceId;
 use wire_mesh_kernel::wire::transport::{
     DeviceChallengeFrame, GossipFrame, PeerAdvert, PingFrame, PongFrame, RelayConnectFrame,
-    RelayDataFrame, RelayInboundFrame,
+    RelayInboundFrame,
 };
 use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
 
 use crate::mailbox_limits::{MAILBOX_LIMITS, PROVEN_LIMITS};
+use crate::row_budget::ROWS_PER_WRITE;
 use crate::unsent::{MAX_ADVERTS_BEHIND_BYTES, MAX_BEHIND_BYTES};
 
 const HUB: &str = "hub.example.com";
@@ -330,7 +332,7 @@ impl Host {
 }
 
 async fn deliver(hub: &HibernatingHub<FakeSocket>, from: &Peer, frame: &Frame) {
-    hub.message(from.id, Message::Binary(&encode_frame(frame)))
+    hub.message(from.id, Message::Binary(encode_frame(frame)))
         .await
         .expect("message");
 }
@@ -518,7 +520,7 @@ async fn broken_bytes_and_text_close_only_their_own_socket() {
     for peer in [&c, &d] {
         hub.accept(peer.id, peer.socket.clone());
     }
-    hub.message(c.id, Message::Binary(&[0xff, 0x00]))
+    hub.message(c.id, Message::Binary(vec![0xff, 0x00]))
         .await
         .expect("message");
     hub.message(d.id, Message::Text).await.expect("message");
@@ -538,7 +540,7 @@ async fn a_frame_outside_the_schema_is_dropped_and_the_socket_stays_open() {
     // {"type": "from-the-future"}
     let mut unknown = vec![0xa1, 0x64];
     unknown.extend_from_slice(b"type\x6ffrom-the-future");
-    hub.message(a.id, Message::Binary(&unknown))
+    hub.message(a.id, Message::Binary(unknown))
         .await
         .expect("message");
     assert_eq!(a.socket.wire().closed, None);
@@ -667,8 +669,8 @@ async fn overlapping(meanwhile: impl FnOnce(&HibernatingHub<FakeSocket>, &Peer))
         gate.add_permits(1);
     };
     let (first, second, ()) = tokio::join!(
-        hub.message(a.id, Message::Binary(&waits)),
-        hub.message(a.id, Message::Binary(&follows)),
+        hub.message(a.id, Message::Binary(waits)),
+        hub.message(a.id, Message::Binary(follows)),
         release,
     );
     first.expect("first");
@@ -1747,11 +1749,60 @@ async fn a_message_longer_than_any_client_sends_closes_its_socket() {
     ] {
         let host = Host::new();
         let (hub, a, _) = paired(&host).await;
-        hub.message(a.id, Message::Binary(&vec![0; length]))
+        hub.message(a.id, Message::Binary(vec![0; length]))
             .await
             .expect("message");
         assert_eq!(a.socket.wire().closed, Some(code));
     }
+}
+
+#[test]
+fn every_advert_a_connection_may_announce_fits_a_message_that_is_always_decoded() {
+    let adverts = AdvertLimits::default().max_devices * MAX_ADVERT_BYTES;
+    assert!(adverts < LONG_MESSAGE_BYTES);
+    // Each entry costs more than one row.
+    assert!(ROWS_PER_WRITE < MAX_LONG_MESSAGE_ITEMS as u64);
+}
+
+#[tokio::test]
+async fn a_long_message_is_decoded_only_when_it_carries_what_applications_send() {
+    let entries = |entries: Vec<Vec<u8>>, peer: &Peer| {
+        Frame::DataEntries(DataEntriesFrame {
+            peer: peer.device(),
+            from_seq: 0,
+            entries,
+        })
+    };
+    let long = vec![7; LONG_MESSAGE_BYTES];
+    let many = vec![vec![7; 1024]; MAX_LONG_MESSAGE_ITEMS];
+    let peer = Peer::new(0);
+    let beyond_a_log = vec![vec![7; MAX_ENTRIES_MESSAGE_BYTES]];
+    let [few, many, beyond_a_log] =
+        [vec![long.clone()], many, beyond_a_log].map(|these| encode_frame(&entries(these, &peer)));
+    assert!(is_worth_decoding(&few));
+    assert!(!is_worth_decoding(&many));
+    assert!(!is_worth_decoding(&beyond_a_log));
+
+    let host = Host::new();
+    let (hub, a, b) = paired(&host).await;
+    // Undecoded, it is not found to have bytes where its adverts belong.
+    let mut gossip = b"\xa2\x64type\x66gossip\x65peers\x5a".to_vec();
+    gossip.extend_from_slice(&u32::try_from(long.len()).expect("length").to_be_bytes());
+    gossip.extend_from_slice(&long);
+    assert!(!is_worth_decoding(&gossip));
+    hub.message(a.id, Message::Binary(gossip))
+        .await
+        .expect("message");
+    assert_eq!(a.socket.wire().closed, None);
+
+    let relayed = Frame::RelayData(RelayDataFrame {
+        payload: long,
+        to_device: None,
+        from_device: None,
+    });
+    b.socket.frames();
+    deliver(&hub, &a, &relayed).await;
+    assert_eq!(b.socket.frames().len(), 1);
 }
 
 fn restarts(hub: &HibernatingHub<FakeSocket>) -> u64 {

@@ -1,7 +1,7 @@
 use super::*;
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use wire_mesh_kernel::ports::CoreError;
 use wire_mesh_kernel::wire::value::CborValue;
@@ -50,25 +50,15 @@ impl HubSocket for Counted {
     }
 }
 
-struct SetClock(AtomicU64);
-
-impl Clock for SetClock {
-    fn now_unix_ms(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
 struct Hub {
     unsent: Unsent<Counted>,
     sockets: Vec<Arc<Counted>>,
-    clock: Arc<SetClock>,
 }
 
 impl Hub {
     /// A hub with a client at each of the addresses 192.0.2.`from`.
     fn new(from: &[u8]) -> Self {
-        let clock = Arc::new(SetClock(AtomicU64::new(1)));
-        let mut unsent = Unsent::new(Arc::clone(&clock) as Arc<dyn Clock>);
+        let mut unsent = Unsent::new();
         let sockets: Vec<_> = from
             .iter()
             .map(|host| {
@@ -83,11 +73,7 @@ impl Hub {
         for (id, socket) in (0..).zip(&sockets) {
             unsent.add(id, Arc::clone(socket));
         }
-        Self {
-            unsent,
-            sockets,
-            clock,
-        }
+        Self { unsent, sockets }
     }
 
     /// Sends to a client that takes nothing, if the limits let it.
@@ -298,18 +284,5 @@ fn what_waits_when_a_connection_ends_counts_until_the_runtime_lets_go() {
     hub.sockets[0].broken.store(true, Ordering::Relaxed);
     assert_eq!(hub.unsent.total(), 1 + MESSAGE_COST_BYTES);
     hub.sockets[0].released.store(true, Ordering::Relaxed);
-    assert_eq!(hub.unsent.total(), 0);
-}
-
-#[test]
-fn what_the_runtime_never_lets_go_of_counts_for_a_while() {
-    let mut hub = Hub::new(&[1]);
-    assert!(hub.send(0, 1));
-    hub.unsent.leave(0);
-    hub.unsent.ended(0);
-    let clock = Arc::clone(&hub.clock);
-    clock.0.fetch_add(ENDED_COUNTS_MS - 1, Ordering::Relaxed);
-    assert_eq!(hub.unsent.total(), 1 + MESSAGE_COST_BYTES);
-    clock.0.fetch_add(1, Ordering::Relaxed);
     assert_eq!(hub.unsent.total(), 0);
 }

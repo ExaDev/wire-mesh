@@ -162,9 +162,20 @@ impl Frame {
 
     /// Encode to bytes.
     pub fn encode_to_vec(&self) -> Vec<u8> {
-        minicbor::to_vec(self).unwrap_or_else(|_| unreachable!("Vec<u8> writes are infallible"))
+        // A buffer that grows as it fills ends up to twice as long as what is in it, beside the one it was copied from.
+        let payload = match self {
+            Frame::RelayData(frame) => frame.payload.len() + RELAY_DATA_BESIDES_PAYLOAD,
+            _ => 0,
+        };
+        let mut bytes = Vec::with_capacity(payload);
+        minicbor::encode(self, &mut bytes)
+            .unwrap_or_else(|_| unreachable!("Vec<u8> writes are infallible"));
+        bytes
     }
 }
+
+/// At least what a relay-data frame takes besides its payload: its keys, its type, the head of the payload and two device ids.
+const RELAY_DATA_BESIDES_PAYLOAD: usize = 160;
 
 /// Validation failure surfaced by [`Frame::validate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,8 +246,16 @@ impl Decode<'_, ()> for Frame {
     }
 }
 
-pub(crate) fn frame_from(d: &mut Decoder<'_>) -> Result<Frame, DecodeError> {
-    let start = d.position();
+/// The `type` of the frame that `bytes` begin with, read without decoding anything else of it.
+///
+/// # Errors
+///
+/// When they begin with no map that has one.
+pub fn frame_kind(bytes: &[u8]) -> Result<String, DecodeError> {
+    kind_from(&mut Decoder::new(bytes))
+}
+
+fn kind_from(d: &mut Decoder<'_>) -> Result<String, DecodeError> {
     let mut map = strict::MapDecoder::new(d)?;
     let mut kind: Option<String> = None;
     let mut type_seen = false;
@@ -251,7 +270,12 @@ pub(crate) fn frame_from(d: &mut Decoder<'_>) -> Result<Frame, DecodeError> {
             d.skip().map_err(DecodeError::from_minicbor)?;
         }
     }
-    let kind = kind.ok_or(DecodeError::MissingField("type"))?;
+    kind.ok_or(DecodeError::MissingField("type"))
+}
+
+pub(crate) fn frame_from(d: &mut Decoder<'_>) -> Result<Frame, DecodeError> {
+    let start = d.position();
+    let kind = kind_from(d)?;
     d.set_position(start);
     match kind.as_str() {
         HandshakeFrame::TYPE => Ok(Frame::Handshake(handshake_from(d)?)),
@@ -298,6 +322,22 @@ pub(crate) fn frame_from(d: &mut Decoder<'_>) -> Result<Frame, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_data_is_encoded_into_a_buffer_that_never_grows() {
+        let device = Some(crate::wire::identity::DeviceId([7; 32]));
+        let payload = vec![0; 1 << 20];
+        let length = payload.len();
+        let frame = Frame::RelayData(RelayDataFrame {
+            payload,
+            to_device: device,
+            from_device: device,
+        });
+        let bytes = frame.encode_to_vec();
+        assert!(bytes.len() <= length + RELAY_DATA_BESIDES_PAYLOAD);
+        assert_eq!(bytes.capacity(), length + RELAY_DATA_BESIDES_PAYLOAD);
+        assert_eq!(frame_kind(&bytes).as_deref(), Ok(RelayDataFrame::TYPE));
+    }
 
     #[test]
     fn every_variant_reports_its_kind() {
