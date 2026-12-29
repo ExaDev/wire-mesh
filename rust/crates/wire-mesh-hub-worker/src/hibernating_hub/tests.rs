@@ -188,8 +188,15 @@ struct States {
     stored: Mutex<HashMap<StateId, StoredState>>,
     even_at: Mutex<HashMap<SourceTag, u64>>,
     saves: AtomicU64,
+    restarts: Mutex<Restarts>,
+    /// How often those were written.
+    restarts_noted: AtomicU64,
     /// Whether it writes nothing, as when the account has no rows left.
     full: std::sync::atomic::AtomicBool,
+    /// How many of the next times the restarts are written fail.
+    restarts_failing: AtomicU64,
+    /// Whether the restarts cannot be read.
+    unreadable: std::sync::atomic::AtomicBool,
 }
 
 impl States {
@@ -234,6 +241,24 @@ impl StateStore for States {
     fn forget_even(&self, now_ms: u64) -> Result<(), CoreError> {
         let mut even_at = self.even_at.lock().expect("spent");
         even_at.retain(|_, at_ms| *at_ms > now_ms);
+        Ok(())
+    }
+
+    fn restarts(&self) -> Result<Restarts, CoreError> {
+        if self.unreadable.load(Ordering::Relaxed) {
+            return Err(CoreError::Storage("unreadable".to_owned()));
+        }
+        Ok(*self.restarts.lock().expect("restarts"))
+    }
+
+    fn set_restarts(&self, restarts: Restarts) -> Result<(), CoreError> {
+        self.restarts_noted.fetch_add(1, Ordering::Relaxed);
+        let failing = self.restarts_failing.load(Ordering::Relaxed);
+        if failing > 0 {
+            self.restarts_failing.store(failing - 1, Ordering::Relaxed);
+            return Err(CoreError::Storage("failed".to_owned()));
+        }
+        *self.restarts.lock().expect("restarts") = restarts;
         Ok(())
     }
 }
@@ -1727,4 +1752,113 @@ async fn a_message_longer_than_any_client_sends_closes_its_socket() {
             .expect("message");
         assert_eq!(a.socket.wire().closed, Some(code));
     }
+}
+
+fn restarts(hub: &HibernatingHub<FakeSocket>) -> u64 {
+    hub.restarts().expect("readable").count
+}
+
+#[tokio::test]
+async fn an_object_that_finds_no_socket_of_its_clients_counts_a_restart() {
+    let host = Host::new();
+    let (alice, bob) = (Peer::new(0), Peer::new(1));
+    let hub = host.wake(&[]);
+    open(&hub, &alice).await;
+    open(&hub, &bob).await;
+    assert_eq!(restarts(&hub), 0);
+
+    host.clock.pass(1_000);
+    let noticed_at_ms = host.clock.now_unix_ms();
+    let noticed = Some(Restarts {
+        has_clients: false,
+        changed_at_ms: noticed_at_ms,
+        count: 1,
+        noticed_at_ms,
+    });
+    assert_eq!(host.wake(&[]).restarts(), noticed);
+
+    host.clock.pass(1_000);
+    assert_eq!(host.wake(&[]).restarts(), noticed);
+}
+
+#[tokio::test]
+async fn an_object_that_only_hibernated_counts_no_restart() {
+    let host = Host::new();
+    let (alice, bob) = (Peer::new(0), Peer::new(1));
+    let hub = host.wake(&[]);
+    open(&hub, &alice).await;
+    open(&hub, &bob).await;
+
+    let hub = host.wake(&[&alice, &bob]);
+    hub.closed(alice.id, true);
+    // The runtime still hands over the socket whose end it has the object woken for.
+    let hub = host.wake(&[&bob]);
+    hub.closed(bob.id, true);
+    assert_eq!(restarts(&host.wake(&[])), 0);
+}
+
+#[tokio::test]
+async fn a_client_that_comes_and_goes_has_little_written() {
+    let host = Host::new();
+    let alice = Peer::new(0);
+    for _ in 0..100 {
+        let hub = host.wake(&[]);
+        open(&hub, &alice).await;
+        hub.closed(alice.id, true);
+    }
+    assert_eq!(host.states.restarts_noted.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn clients_that_came_too_soon_are_noted_at_a_later_event() {
+    let host = Host::new();
+    let alice = Peer::new(0);
+    let hub = host.wake(&[]);
+    open(&hub, &alice).await;
+    let hub = host.wake(&[]);
+    open(&hub, &alice).await;
+    assert_eq!(hub.restarts().map(|noted| noted.has_clients), Some(false));
+
+    host.clock.pass(CLIENTS_NOTE_INTERVAL_MS);
+    gossip(&hub, &[&alice]).await;
+    assert_eq!(restarts(&host.wake(&[])), 2);
+}
+
+#[tokio::test]
+async fn a_restart_count_outlives_storage_that_fails() {
+    let host = Host::new();
+    let alice = Peer::new(0);
+    open(&host.wake(&[]), &alice).await;
+    assert_eq!(restarts(&host.wake(&[])), 1);
+    host.clock.pass(CLIENTS_NOTE_INTERVAL_MS);
+
+    host.states.unreadable.store(true, Ordering::Relaxed);
+    let hub = host.wake(&[]);
+    open(&hub, &alice).await;
+    assert_eq!(hub.restarts(), None);
+    host.states.unreadable.store(false, Ordering::Relaxed);
+
+    host.states.restarts_failing.store(1, Ordering::Relaxed);
+    let noted = host.states.restarts_noted.load(Ordering::Relaxed);
+    let hub = host.wake(&[&alice]);
+    gossip(&hub, &[&alice, &alice]).await;
+    assert_eq!(hub.restarts().map(|noted| noted.has_clients), Some(false));
+    let tried = host.states.restarts_noted.load(Ordering::Relaxed);
+    assert_eq!(tried, noted + 1, "it is not tried at every message");
+    host.clock.pass(CLIENTS_NOTE_INTERVAL_MS);
+    gossip(&hub, &[&alice]).await;
+    assert_eq!(restarts(&host.wake(&[])), 2);
+}
+
+#[tokio::test]
+async fn a_restart_whose_first_write_fails_is_still_counted() {
+    let host = Host::new();
+    let alice = Peer::new(0);
+    open(&host.wake(&[]), &alice).await;
+    host.states.restarts_failing.store(1, Ordering::Relaxed);
+    let hub = host.wake(&[]);
+    assert_eq!(restarts(&hub), 1);
+    open(&hub, &alice).await;
+    hub.closed(alice.id, true);
+    assert_eq!(restarts(&host.wake(&[])), 1);
 }

@@ -27,7 +27,7 @@ use crate::hibernating_hub::{HibernatingHub, HubSocket, Kept, Message, SocketId,
 use crate::js_value::{from_js, to_js};
 use crate::limiter_key::limiter_key;
 use crate::mailbox_limits::{MAILBOX_LIMITS, PROVEN_LIMITS};
-use crate::state_store::SqlStateStore;
+use crate::state_store::{Restarts, SqlStateStore};
 
 /// The binding of the hub's Durable Object, and the name of the one object behind it. Its stored logs are found by this name.
 const HUB_BINDING: &str = "HUB";
@@ -69,6 +69,12 @@ struct Health {
     /// How many entries of the list of banned devices the hub's object cannot read, and so bans nothing for. Only the object says.
     #[serde(rename = "unreadableBans", skip_serializing_if = "Option::is_none")]
     unreadable_bans: Option<usize>,
+    /// How often the object started anew and found that all clients of the one before it had been cut off. Only the object says, when it can read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restarts: Option<u64>,
+    /// When it last found that, in Unix milliseconds, or 0. As above.
+    #[serde(rename = "restartNoticedAt", skip_serializing_if = "Option::is_none")]
+    restart_noticed_at: Option<u64>,
 }
 
 /// What only the hub's object can say of its health.
@@ -78,6 +84,7 @@ struct ObjectHealth {
     sees_unsent: bool,
     unsent_bytes: usize,
     unreadable_bans: usize,
+    restarts: Option<Restarts>,
 }
 
 fn address_of(request: &Request) -> Result<Option<IpAddr>> {
@@ -102,6 +109,7 @@ async fn is_over_limit(request: &Request, env: &Env) -> Result<bool> {
 }
 
 fn health(env: &Env, object: Option<ObjectHealth>) -> Result<Response> {
+    let restarts = object.and_then(|object| object.restarts);
     Response::from_json(&Health {
         ok: true,
         node: "wire-mesh-cloudflare-hub",
@@ -113,6 +121,8 @@ fn health(env: &Env, object: Option<ObjectHealth>) -> Result<Response> {
         sees_unsent: object.map(|object| object.sees_unsent),
         unsent_bytes: object.map(|object| object.unsent_bytes),
         unreadable_bans: object.map(|object| object.unreadable_bans),
+        restarts: restarts.map(|restarts| restarts.count),
+        restart_noticed_at: restarts.map(|restarts| restarts.noticed_at_ms),
     })
 }
 
@@ -392,6 +402,7 @@ impl DurableObject for RelayHubDurableObject {
                 sees_unsent: unsent(&WebSocketPair::new()?.server).is_some(),
                 unsent_bytes: self.hub.unsent(),
                 unreadable_bans: self.unreadable_bans,
+                restarts: self.hub.restarts(),
             };
             return health(&self.env, Some(object));
         }
