@@ -21,7 +21,7 @@ serde = { workspace = true }
 serde_bytes = { version = "0.11", default-features = false, features = ["alloc"] }
 tokio = { version = "1", default-features = false, features = ["sync"] }
 # Later releases need a newer compiler than this workspace's rust-version. worker-build is installed at the same version (see the justfile).
-worker = { version = "=0.8.6", default-features = false }
+worker = { version = "=0.9.0", default-features = false }
 # Named only by the code the worker crate's durable_object macro expands to.
 wasm-bindgen = { version = "0.2", default-features = false, features = ["std"] }
 
