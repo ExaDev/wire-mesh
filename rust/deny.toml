@@ -51,6 +51,7 @@ wildcards = "deny"
 allow-wildcard-paths = true
 skip = [
     { crate = "base16ct@0.2.0", reason = "older release kept by serdect" },
+    { crate = "base64@0.22.1", reason = "older release kept by cddl-cat in the conformance check" },
     { crate = "block-buffer@0.10.4", reason = "older release kept by digest" },
     { crate = "cpufeatures@0.2.17", reason = "older release kept by aes, curve25519-dalek, polyval, sha2" },
     { crate = "crypto-common@0.1.6", reason = "older release kept by aead, cipher, digest, universal-hash" },
